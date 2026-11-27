@@ -7899,6 +7899,20 @@ def return_pipers_to_initial(
         [read_output_qpos(pipers[side], max_feedback_age_s=max_feedback_age_s) for side in sides]
     ).astype(np.float32)
     joint_indices = np.asarray([i for i in range(len(current)) if i % 7 != 6])
+    # A measured start slightly outside the driver range (encoder zero offset,
+    # e.g. right J2 -3.2° against 0° on 2026-11-27) is accepted with the same
+    # tolerance as the enable hold. Only the planner bounds extend to the
+    # start; home stays clipped, so the return moves back inside the limits.
+    excess = np.maximum(lower[joint_indices] - current[joint_indices],
+                        current[joint_indices] - upper[joint_indices])
+    if float(np.max(excess)) > IK_FEEDBACK_LIMIT_TOLERANCE_RAD:
+        worst = int(joint_indices[int(np.argmax(excess))])
+        raise ExecutionBlocked(
+            f"{sides[worst // 7]} J{worst % 7 + 1} measured {math.degrees(float(current[worst])):.2f}° is "
+            f"too far outside driver limits [{math.degrees(float(lower[worst])):.1f}, "
+            f"{math.degrees(float(upper[worst])):.1f}]° to return safely; move it inside manually")
+    lower = np.minimum(lower, current)
+    upper = np.maximum(upper, current)
     if servo_backend == "ruckig":
         hz = max(float(hz), float(servo_hz))
         shaper = RuckigJointServo(current[joint_indices], lower[joint_indices], upper[joint_indices],

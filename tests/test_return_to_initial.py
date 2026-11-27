@@ -71,13 +71,14 @@ class ReturnToInitialTest(unittest.TestCase):
         self.assertIn("right", changes)
         np.testing.assert_allclose(clipped[[0, 2, 3, 5, 6]], pose[[0, 2, 3, 5, 6]])
 
-    def simulate(self, speed, timeout):
+    def simulate(self, speed, timeout, start_j2=.8, home_j2=0.):
         clock = [0.0]
-        current = np.array([0., .8, -.5, 0., 0., 0., 0.])
+        current = np.array([0., start_j2, -.5, 0., 0., 0., 0.])
         target = current.copy()
         home = current.copy()
-        home[1] = 0.
+        home[1] = home_j2
         lead = []
+        self.published = []
 
         def sleep(dt):
             current[:6] += np.clip(target[:6] - current[:6], -speed * dt, speed * dt)
@@ -85,6 +86,7 @@ class ReturnToInitialTest(unittest.TestCase):
 
         def publish(*raw):
             target[:6] = np.asarray(raw) / client.RAD_FACTOR
+            self.published.append(target[:6].copy())
             lead.append(float(np.max(np.abs(target[:6] - current[:6]))))
 
         robot = SimpleNamespace(ModeCtrl=Mock(), JointCtrl=publish, GripperCtrl=Mock())
@@ -108,6 +110,21 @@ class ReturnToInitialTest(unittest.TestCase):
         self.assertTrue(result['returned'])
         self.assertLess(abs(current[1]), .03)
         self.assertLess(lead, .12)
+
+    def test_start_slightly_below_driver_limit_returns_inside(self):
+        # 2026-11-27: right J2 read -3.2° against the 0° driver limit after a
+        # restart and Ruckig refused the initial state.
+        result, current, _ = self.simulate(.5, 25, start_j2=-.056, home_j2=-.0337)
+        self.assertTrue(result['returned'])
+        published = np.asarray(self.published)
+        self.assertGreaterEqual(published[-1, 1], 0.)  # home clipped inside the limit
+        self.assertGreaterEqual(published[:, 1].min(), -.056 - 1e-4)  # never goes further out
+        self.assertAlmostEqual(current[1], 0., delta=.03)
+
+    def test_start_far_outside_driver_limit_is_refused(self):
+        with self.assertRaisesRegex(client.ExecutionBlocked, "J2 .* too far outside"):
+            self.simulate(.5, 5, start_j2=-.2)
+        self.assertEqual(self.published, [])
 
     def test_stalled_arm_times_out_without_advancing_entire_home_path(self):
         with self.assertRaises(TimeoutError):
