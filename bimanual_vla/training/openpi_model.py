@@ -83,6 +83,7 @@ class PiperPi0Config(pi0_config.Pi0Config):
     # pipeline therefore writes LeRobot's per-row padding flag into the last
     # action channel, which is zero padding outside loss_action_dim.
     action_pad_mask: bool = False
+    match_action_padding: bool = True
 
     def create(self, rng):
         validate_delay_weights(self.rtc_training_delay_weights, self.rtc_training_max_delay)
@@ -125,6 +126,7 @@ class PiperPi0(pi0.Pi0):
         self.rtc_training_max_delay = config.rtc_training_max_delay
         self.rtc_training_delay_weights = config.rtc_training_delay_weights
         self.action_pad_mask = config.action_pad_mask
+        self.match_action_padding = config.match_action_padding
 
     def embed_suffix(self, obs, noisy_actions, timestep):
         if timestep.ndim == 1:
@@ -202,7 +204,8 @@ class PiperPi0(pi0.Pi0):
     def sample_actions(self, rng, observation, *, num_steps=5, noise=None,
                        prev_chunk_left_over=None, inference_delay=None,
                        previous_left_over_steps=None, **kwargs):
-        if not self.rtc_training_max_delay:
+        has_padding = self.loss_action_dim < self.action_dim
+        if not self.rtc_training_max_delay and not (has_padding and self.match_action_padding):
             return super().sample_actions(rng, observation, num_steps=num_steps, noise=noise)
         # Serving validates on the host. A scalar tracer lets the same compiled
         # while loop serve different step counts without a cold RPC per value.
@@ -214,14 +217,16 @@ class PiperPi0(pi0.Pi0):
             noise = jax.random.normal(rng, (batch, self.action_horizon, self.action_dim))
         if noise.shape != (batch, self.action_horizon, self.action_dim):
             raise ValueError("noise must match the batched action chunk shape")
-        delay = jnp.asarray(0 if inference_delay is None else inference_delay, dtype=jnp.int32)
-        previous = jnp.zeros_like(noise)
-        if prev_chunk_left_over is not None:
-            previous = jnp.asarray(prev_chunk_left_over, dtype=noise.dtype)
-            if previous.ndim == 2:
-                previous = previous[None, ...]
-            previous = jnp.broadcast_to(previous, noise.shape)
-        prefix = jnp.arange(self.action_horizon)[None, :] < delay
+        prefix = previous = None
+        if self.rtc_training_max_delay:
+            delay = jnp.asarray(0 if inference_delay is None else inference_delay, dtype=jnp.int32)
+            previous = jnp.zeros_like(noise)
+            if prev_chunk_left_over is not None:
+                previous = jnp.asarray(prev_chunk_left_over, dtype=noise.dtype)
+                if previous.ndim == 2:
+                    previous = previous[None, ...]
+                previous = jnp.broadcast_to(previous, noise.shape)
+            prefix = jnp.arange(self.action_horizon)[None, :] < delay
         prefix_tokens, prefix_mask, prefix_ar = self.embed_prefix(observation)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, cache = self.PaliGemma.llm([prefix_tokens, None],
@@ -230,16 +235,17 @@ class PiperPi0(pi0.Pi0):
 
         def step(carry):
             x_t, time = carry
-            x_t = jnp.where(prefix[..., None], previous, x_t)
-            if self.loss_action_dim < self.action_dim:
-                # PadStatesAndActions supplies a known zero target here, and
-                # these output channels have no velocity loss. Keep their
-                # inputs on the training interpolation instead of integrating
-                # arbitrary, untrained velocities into the physical channels.
-                padding = jnp.where(prefix[..., None], 0.0,
-                                    time * noise[:, :, self.loss_action_dim:])
-                x_t = x_t.at[:, :, self.loss_action_dim:].set(padding)
-            model_time = jnp.broadcast_to(jnp.where(prefix, 0.0, time), (batch, self.action_horizon))
+            if prefix is None:
+                model_time = jnp.broadcast_to(time, (batch,))
+            else:
+                x_t = jnp.where(prefix[..., None], previous, x_t)
+                model_time = jnp.broadcast_to(jnp.where(prefix, 0.0, time), (batch, self.action_horizon))
+            if has_padding:
+                # The padded action target is zero, giving x_t = t * noise.
+                padding = time * noise[..., self.loss_action_dim:]
+                if prefix is not None:
+                    padding = jnp.where(prefix[..., None], 0.0, padding)
+                x_t = x_t.at[..., self.loss_action_dim:].set(padding)
             tokens, mask, ar, cond = self.embed_suffix(observation, x_t, model_time)
             full_mask = jnp.concatenate([
                 jnp.broadcast_to(prefix_mask[:, None, :], (batch, self.action_horizon, prefix_mask.shape[1])),
@@ -248,10 +254,14 @@ class PiperPi0(pi0.Pi0):
             (_, output), _ = self.PaliGemma.llm([None, tokens], mask=full_mask,
                 positions=positions, kv_cache=cache, adarms_cond=[None, cond])
             velocity = self.action_out_proj(output[:, -self.action_horizon:])
-            return jnp.where(prefix[..., None], previous, x_t + dt * velocity), time + dt
+            updated = x_t + dt * velocity
+            if prefix is not None:
+                updated = jnp.where(prefix[..., None], previous, updated)
+            return updated, time + dt
 
+        initial_time = jnp.asarray(1.0, noise.dtype) if prefix is not None else 1.0
         result, _ = jax.lax.while_loop(lambda carry: carry[1] >= -dt / 2, step,
-                                     (noise, jnp.asarray(1.0, noise.dtype)))
-        if self.loss_action_dim < self.action_dim:
-            result = result.at[:, :, self.loss_action_dim:].set(0.0)
+                                     (noise, initial_time))
+        if has_padding:
+            result = result.at[..., self.loss_action_dim:].set(0.0)
         return result

@@ -628,6 +628,7 @@ def _rtc_sample_actions_jax(
     batch_size = observation.state.shape[0]
     if noise is None:
         noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+    padding_start = self.loss_action_dim if getattr(self, "match_action_padding", False) else self.action_dim
 
     prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
     prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
@@ -703,7 +704,7 @@ def _rtc_sample_actions_jax(
                 f"model action_dim={self.action_dim}"
             )
         action_mask = (
-            jnp.arange(self.action_dim) < int(physical_action_dim)
+            jnp.arange(self.action_dim) < min(int(physical_action_dim), padding_start)
         ).reshape(1, 1, self.action_dim).astype(noise.dtype)
     else:
         previous = None
@@ -711,6 +712,8 @@ def _rtc_sample_actions_jax(
         action_mask = None
 
     def denoise(x_t, time):
+        if padding_start < self.action_dim:
+            x_t = x_t.at[..., padding_start:].set(time * noise[..., padding_start:])
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
             observation, x_t, jnp.broadcast_to(time, batch_size)
         )
@@ -773,6 +776,8 @@ def _rtc_sample_actions_jax(
         return time >= -dt / 2
 
     x_0, _ = jax.lax.while_loop(cond, step, (noise, jnp.asarray(1.0, dtype=noise.dtype)))
+    if padding_start < self.action_dim:
+        x_0 = x_0.at[..., padding_start:].set(0.0)
     return x_0
 
 

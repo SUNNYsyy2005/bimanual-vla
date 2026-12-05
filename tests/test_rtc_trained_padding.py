@@ -10,7 +10,63 @@ pytest.importorskip("openpi", reason="requires the OpenPI training environment")
 import jax.numpy as jnp
 import numpy as np
 
+from bimanual_vla.deployment.rtc_policy import _rtc_sample_actions_jax
 from bimanual_vla.training.openpi_model import PiperPi0
+
+
+class NonRtcTrainingPaddingTest(unittest.TestCase):
+    def setUp(self):
+        def embed_suffix(obs, actions, time):
+            self.assertEqual(time.shape, (1,))
+            return actions, jnp.ones((1, 8), dtype=bool), jnp.arange(8) == 0, None
+
+        def predict_velocity(actions):
+            tail = actions[..., 14:]
+            physical = jnp.broadcast_to(tail.mean(axis=-1, keepdims=True), actions[..., :14].shape)
+            padding = jnp.ones_like(tail) * (3 + 0.5 * actions[..., :1])
+            return jnp.concatenate((physical, padding), axis=-1)
+
+        self.model = SimpleNamespace(
+            rtc_training_max_delay=0, action_horizon=8, action_dim=32,
+            loss_action_dim=14, match_action_padding=True,
+            embed_prefix=lambda obs: (jnp.zeros((1, 1, 32)),
+                jnp.ones((1, 1), dtype=bool), jnp.zeros((1,), dtype=bool)),
+            embed_suffix=embed_suffix,
+            PaliGemma=SimpleNamespace(llm=lambda embeddings, **kwargs: (embeddings, {})),
+            action_out_proj=predict_velocity,
+            _rtc_physical_action_dim=None, _rtc_max_guidance_weight=0.1,
+        )
+        self.observation = SimpleNamespace(state=jnp.zeros((1, 32)))
+        self.noise = jnp.ones((1, 8, 32))
+        preprocess = patch(
+            "bimanual_vla.training.openpi_model.model_lib.preprocess_observation",
+            side_effect=lambda rng, obs, train: obs,
+        )
+        preprocess.start()
+        self.addCleanup(preprocess.stop)
+
+    def sample(self, sampler, **kwargs):
+        return np.asarray(sampler(
+            self.model, jax.random.key(0), self.observation,
+            num_steps=5, noise=self.noise, **kwargs,
+        ))
+
+    def test_both_samplers_use_training_padding_at_every_step(self):
+        for sampler in (PiperPi0.sample_actions, _rtc_sample_actions_jax):
+            with self.subTest(sampler=sampler.__name__):
+                result = self.sample(sampler)
+                # The physical velocity reads the padding, which follows
+                # 1, .8, .6, .4, .2 even when its predicted velocity differs.
+                np.testing.assert_allclose(result[..., :14], 0.4, atol=1e-6)
+                np.testing.assert_array_equal(result[..., 14:], 0.0)
+
+    def test_guidance_uses_only_supervised_targets(self):
+        previous = np.zeros((8, 32), dtype=np.float32)
+        clean = self.sample(_rtc_sample_actions_jax, prev_chunk_left_over=previous)
+        previous[..., 14:] = 7.0
+        dirty = self.sample(_rtc_sample_actions_jax, prev_chunk_left_over=previous)
+        np.testing.assert_array_equal(clean, dirty)
+        self.assertGreater(float(np.max(np.abs(clean[..., :14] - 0.4))), 0.01)
 
 
 class TrainedPrefixPaddingTest(unittest.TestCase):

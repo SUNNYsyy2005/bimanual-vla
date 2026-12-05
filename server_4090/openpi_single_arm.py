@@ -1723,6 +1723,8 @@ def build_config(args: argparse.Namespace) -> training_config.TrainConfig:
         rtc_training_max_delay=settings.rtc_training_max_delay if settings.rtc_training else 0,
         rtc_training_delay_weights=settings.rtc_training_delay_weights if settings.rtc_training else None,
         action_pad_mask=settings.action_pad_mask,
+        # Unmarked legacy checkpoints may have supervised the full action head.
+        match_action_padding=args.command != "serve" or marker is not None,
     )
     params_path = base_checkpoint / "params"
     if args.command == "train" and not params_path.exists():
