@@ -3,6 +3,7 @@
   "port": 8090,
   "openpi_repo": "${HOME}/robotwin_ws/RoboTwin/policy/pi05",
   "openpi_python": "${HOME}/miniconda3/envs/openpi/bin/python",
+  "act_python": "",
   "dataset_root": "${HOME}/.cache/huggingface/lerobot",
   "dataset_read_roots": [
     "${HOME}/.cache/huggingface/lerobot"

@@ -1537,3 +1537,38 @@ RECAP 使用现有 `/api/tasks/train`，不新增独立训练服务。
 数据集必须包含 `meta/info.json.recap.version=1` 和逐回合标注，后端须在所选执行节点
 配置 `recap_backend`。仿真 Dashboard、未标注数据及改变 RECAP 设置的完整续训会被拒绝。
 详细安装、导出、断点恢复和验证边界见 [RECAP.md](../docs/RECAP.md)。
+
+### ACT training
+
+Configure `act_python` with the absolute path to the LeRobot 0.3.3 Conda
+interpreter on each enabled target. This can be a top-level Dashboard setting
+for the standalone 4090 or a setting under `cluster_targets.<target>` for a
+Slurm node. Stage the dataset on the chosen Slurm target using the existing
+dataset sync operation.
+
+- `GET /api/act/checkpoints` returns configured ACT training targets and the
+  paths of finalized ACT weights. Remote paths come from the Slurm training
+  logs.
+- `POST /api/act/train` submits one GPU training task and returns the normal
+  Dashboard task handle. Task status, logs and metrics use the existing
+  `/api/tasks/<task_id>` endpoints.
+
+```json
+{
+  "dataset_id": "mix1129_perfect_incomplete_dagger_20261204",
+  "exp_name": "folding-box-act",
+  "execution_target": "h100",
+  "mode": "new",
+  "num_train_steps": 30000,
+  "batch_size": 8,
+  "num_workers": 2,
+  "chunk_size": 50,
+  "save_interval": 1000
+}
+```
+
+Select the actual configured target ID and pass `gpu_ids: [0]` when choosing
+`local_4090`. Use `"mode": "resume"` with the same experiment, dataset,
+batch size and chunk size to extend a saved run. The first version supports
+single-task 14D bimanual joint data in LeRobot v2.1. See
+[ACT training and local inference](../docs/deployment/ACT.md).

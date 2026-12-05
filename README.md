@@ -62,7 +62,8 @@
 collect synchronized Piper demonstrations, validate and export LeRobot datasets,
 manage datasets and checkpoints across workstations and GPU clusters, fine-tune
 OpenPI `pi0` / `pi0.5` policies, and deploy action chunks through a latency-aware
-execution stack with local safety checks.
+execution stack with local safety checks. For ACT training and local GPU
+inference, see [ACT deployment](docs/deployment/ACT.md).
 
 ```text
 Piper + RGB Cameras  ->  Robot Demonstrations  ->  LeRobot Dataset

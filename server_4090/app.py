@@ -7885,6 +7885,126 @@ print(json.dumps(rows, ensure_ascii=False))
         reason=mismatch(model,dataset_contract)
         if reason:raise ValueError('所选 checkpoint 不兼容：'+reason)
 
+    def act_execution_targets() -> list[dict[str, str]]:
+        if config.get("dashboard_profile") != "real":
+            return []
+        targets = [
+            {"id": name, "label": str(target.get("label") or name)}
+            for name, target in config["cluster_targets"].items()
+            if target.get("act_python") and target.get("dashboard_repo")
+        ]
+        if config.get("act_python"):
+            targets.append({"id": "local_4090", "label": "4×4090 本地"})
+        return targets
+
+    @app.post("/api/act/train")
+    def start_act_train():
+        from bimanual_vla.training.act_contract import dataset_contract
+
+        payload = request.get_json(force=True)
+        dataset_id = safe_name(payload.get("dataset_id"), "dataset id")
+        dataset = dataset_path_for_id(dataset_id)
+        experiment = safe_name(payload.get("exp_name"), "experiment name")
+        target_id = str(payload.get("execution_target") or "")
+        if target_id not in {target["id"] for target in act_execution_targets()}:
+            raise ValueError("ACT training is not configured on the selected target (act_python)")
+        steps = safe_int(payload.get("num_train_steps", 30000), "num_train_steps", 1, 10_000_000)
+        save = safe_int(payload.get("save_interval", 1000), "save_interval", 1, 10_000_000)
+        batch = safe_int(payload.get("batch_size", 8), "batch_size", 1, 128)
+        workers = safe_int(payload.get("num_workers", 2), "num_workers", 0, 32)
+        chunk = safe_int(payload.get("chunk_size", 50), "chunk_size", 1, 100)
+        mode = str(payload.get("mode") or "new")
+        if mode not in {"new", "resume"}:
+            raise ValueError("ACT mode must be new or resume")
+        contract = dataset_contract(dataset, chunk)
+        target = runtime_config_for_target(target_id)
+        runtime = target or config
+        interpreter = expand_config_path(runtime["act_python"])
+        output = PurePosixPath(runtime["checkpoint_base_dir"]) / "act" / experiment
+        dataset_arg = PurePosixPath(runtime["dataset_root"]) / dataset_id if target else dataset
+        command = [
+            interpreter, "-m", "bimanual_vla.training.act", "--dataset", str(dataset_arg),
+            "--output", str(output), "--mode", mode,
+            "--steps", str(steps), "--save-interval", str(save),
+            "--batch-size", str(batch), "--workers", str(workers), "--chunk-size", str(chunk),
+        ]
+        if payload.get("random_backbone") is True:
+            command.append("--random-backbone")
+        if target is not None:
+            # Skip OpenPI's vendored LeRobot on the ACT worker. Use the dedicated
+            # interpreter and the Dashboard checkout staged for this target.
+            remote = ["env", f"PYTHONPATH={target['dashboard_repo']}", *command]
+            command = slurm_runner_command(
+                target_name=target_id, target_config={**target, "gpu_count": 1},
+                commands=[remote], labels=["train"], job_name=f"real_act_{experiment}",
+            )
+            gpu_ids = [0]
+            env = build_environment(config, None)
+        else:
+            if not Path(interpreter).is_file():
+                raise ValueError(f"ACT interpreter is missing: {interpreter}")
+            gpu_ids = parse_gpus(payload, one_only=True, minimum_free_mib=8000)
+            env = build_environment({**config, "openpi_python": interpreter}, gpu_ids)
+            # Keep this process on the dedicated PyTorch runtime's libraries.
+            env.pop("LD_PRELOAD", None)
+            env["LD_LIBRARY_PATH"] = str(Path(interpreter).resolve().parent.parent / "lib")
+        task = tasks.start("train", command, env=env, metadata={
+            "model_variant": "act", "dataset_id": dataset_id, "exp_name": experiment,
+            "execution_target": target_id, "runtime": "slurm" if target else "local_4090",
+            "cluster_target": target_id if target else None,
+            "gpu_ids": gpu_ids, "steps": steps, "save_interval": save, "batch_size": batch,
+            "num_workers": workers, "chunk_size": chunk, "mode": mode,
+            "checkpoint_dir": str(output), "random_backbone": payload.get("random_backbone") is True,
+            "arm_mode": "bimanual", "arm_side": "both", "schema": "joint",
+            "action_contract": contract,
+        })
+        return jsonify(task), 201
+
+    @app.get("/api/act/checkpoints")
+    def act_checkpoints():
+        from bimanual_vla.training.act_contract import checkpoint_directory, checkpoint_metadata
+
+        targets = act_execution_targets()
+        if config.get("dashboard_profile") != "real":
+            return jsonify({"checkpoints": [], "targets": targets})
+        root = (Path(config["checkpoint_base_dir"]) / "act").resolve()
+        checkpoints = []
+        for path in root.glob("*/checkpoints/*/pretrained_model"):
+            try:
+                weights = checkpoint_directory(path)
+                weights.relative_to(root)
+                contract = checkpoint_metadata(weights)
+                step = int(path.parent.name)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            checkpoints.append({
+                "path": str(weights), "step": step, "experiment": path.parents[2].name,
+                "dataset_id": contract.get("dataset_id"), "target": "local_4090",
+            })
+        # Remote files are left on their training nodes. The streamed Slurm log
+        # only announces a path after the trainer atomically published it.
+        known = set()
+        for task in tasks.list():
+            meta = task.get("metadata", {})
+            if (meta.get("model_variant") != "act" or meta.get("runtime") != "slurm"
+                    or not meta.get("checkpoint_dir") or not meta.get("execution_target")):
+                continue
+            run = PurePosixPath(meta["checkpoint_dir"])
+            for step, value in re.findall(r"ACT checkpoint step (\d+): (.+)", tasks.log_tail(task["id"])):
+                path = PurePosixPath(value.strip())
+                if (path.name != "pretrained_model" or path.parent.parent != run / "checkpoints"
+                        or not path.parent.name.isdecimal() or int(path.parent.name) != int(step)):
+                    continue
+                key = (meta["execution_target"], str(path))
+                if key not in known:
+                    known.add(key)
+                    checkpoints.append({
+                        "path": str(path), "step": int(step), "experiment": meta["exp_name"],
+                        "dataset_id": meta["dataset_id"], "target": key[0],
+                    })
+        checkpoints.sort(key=lambda row: (row["experiment"], -row["step"], row["target"]))
+        return jsonify({"checkpoints": checkpoints, "targets": targets})
+
     @app.post("/api/tasks/train")
     def start_train():
         payload = request.get_json(force=True)

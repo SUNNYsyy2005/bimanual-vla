@@ -1376,7 +1376,7 @@ def validate_policy_metadata(
     arm_side: str,
     arm_mode: str = "single",
     output_mode: str = "auto",
-    *, allow_execution: bool = True,
+    *, allow_execution: bool = True, expected_transport: str = "openpi_websocket_v1",
 ) -> PolicyProtocol:
     """Validate server dimensions/cameras before any robot command is possible.
 
@@ -1405,7 +1405,7 @@ def validate_policy_metadata(
         or metadata.get("action_dim")
     )
     common_expected = {
-        "transport": "openpi_websocket_v1",
+        "transport": expected_transport,
         "arm_mode": arm_mode,
         "action_dim": expected_action_dim,
         "arm_side": expected_side,
@@ -8331,6 +8331,20 @@ def run_rtc_client(args: argparse.Namespace) -> None:
     """
     from bimanual_vla.device_guard import arm_role_request, camera_role_request, check_devices
 
+    local_connection = None
+    local_checkpoint = getattr(args, "local_act_checkpoint", None)
+    if local_checkpoint:
+        from bimanual_vla.deployment.act_policy import LocalACTPolicy
+
+        local_policy = LocalACTPolicy(Path(local_checkpoint), args.local_act_device)
+        local_protocol = validate_policy_metadata(
+            local_policy.get_server_metadata(),
+            args.arm_side, args.arm_mode, getattr(args, "output_mode", "auto"),
+            allow_execution=bool(args.allow_execution), expected_transport="local_act",
+        )
+        local_connection = (local_policy, local_protocol)
+        logging.info("Loaded local ACT policy: %s (%s)", local_policy.path, args.local_act_device)
+
     requested_arms = arm_role_request(
         args.arm_mode, args.arm_side,
         single=args.can, left=args.left_can, right=args.right_can,
@@ -8536,7 +8550,8 @@ def run_rtc_client(args: argparse.Namespace) -> None:
         recorder.start(
             {
                 "source_name": source_name,
-                "policy_host": args.host,
+                "policy_host": "local_act" if local_connection else args.host,
+                "local_act_checkpoint": str(local_connection[0].path) if local_connection else None,
                 "policy_port": int(args.port),
                 "instruction": args.instruction,
                 "arm_mode": args.arm_mode,
@@ -8788,19 +8803,23 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                     if tick_started - last_reconnect_attempt >= args.reconnect_delay:
                         last_reconnect_attempt = tick_started
                         try:
-                            policy, protocol = connect_policy(
-                                args.host,
-                                args.port,
-                                args.arm_side,
-                                args.arm_mode,
-                                output_mode,
-                                allow_execution=bool(args.allow_execution),
-                            )
+                            if local_connection:
+                                policy, protocol = local_connection
+                            else:
+                                policy, protocol = connect_policy(
+                                    args.host,
+                                    args.port,
+                                    args.arm_side,
+                                    args.arm_mode,
+                                    output_mode,
+                                    allow_execution=bool(args.allow_execution),
+                                )
                             if protocol.image_resize_mode not in {"pad", "stretch"}:
                                 raise RuntimeError("unsupported policy image resize mode")
                             policy_image_hw = (
                                 (protocol.image_size, protocol.image_size)
-                                if protocol.image_resize_mode == "stretch" or args.preresize_policy_images
+                                if (local_connection or protocol.image_resize_mode == "stretch"
+                                    or args.preresize_policy_images)
                                 else None
                             )
                             if (cameras.resize_mode != protocol.image_resize_mode
@@ -9616,6 +9635,13 @@ def main() -> None:
     )
     parser.add_argument("--host", default=os.environ.get("BIMANUAL_VLA_POLICY_HOST", DEFAULT_POLICY_HOST))
     parser.add_argument("--port", type=int, default=int(os.environ.get("BIMANUAL_VLA_POLICY_PORT", DEFAULT_POLICY_PORT)))
+    parser.add_argument(
+        "--local-act-checkpoint", type=Path,
+        default=os.environ.get("BIMANUAL_VLA_LOCAL_ACT_CHECKPOINT"),
+        help="Load a local ACT checkpoint instead of connecting to a policy server",
+    )
+    parser.add_argument("--local-act-device", default=os.environ.get(
+        "BIMANUAL_VLA_LOCAL_ACT_DEVICE", "cuda"), help="PyTorch device for local ACT")
     parser.add_argument("--arm-mode", choices=("single", "bimanual"), default="single")
     parser.add_argument(
         "--output-mode",

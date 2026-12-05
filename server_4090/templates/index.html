@@ -855,6 +855,22 @@ ${item.path}
           </form>
           <p class="muted">Checkpoint 存储目录为单一写入位置；“允许扫描 / 读取的 checkpoint 目录”支持多个只读来源，存储目录会自动包含在其中。</p>
         </div>
+        {% if dashboard_profile != 'simulation' %}
+        <div class="card">
+          <h2>ACT 双臂训练</h2>
+          <form id="actTrainForm" class="compact-submission">
+            <div class="row"><div><label>数据集</label><select name="dataset_id" class="dataset-select" required></select></div><div><label>实验名</label><input name="exp_name" required></div></div>
+            <div class="row3"><div><label>执行目标</label><select id="actTarget" name="execution_target" required></select></div><div><label>本地 GPU ID</label><input name="gpu_ids" value="0"></div><div><label>启动方式</label><select name="mode"><option value="new">新训练</option><option value="resume">恢复训练</option></select></div></div>
+            <div class="row3"><div><label>训练步数</label><input name="num_train_steps" type="number" min="1" value="30000"></div><div><label>Batch</label><input name="batch_size" type="number" min="1" value="8"></div><div><label>动作块长度</label><input name="chunk_size" type="number" min="1" max="100" value="50"></div></div>
+            <div class="row"><div><label>保存间隔</label><input name="save_interval" type="number" min="1" value="1000"></div><div><label>Workers</label><input name="num_workers" type="number" min="0" value="2"></div></div>
+            <label><input name="random_backbone" type="checkbox"> 从随机权重初始化视觉骨干</label>
+            <p><button id="actSubmit" type="submit" disabled>提交 ACT 训练</button></p>
+          </form>
+          <label for="actCheckpoints">ACT checkpoint</label><select id="actCheckpoints"></select>
+          <p id="actCheckpointPath" class="muted"></p>
+          <button type="button" class="inline secondary" onclick="loadActOptions()">刷新 ACT checkpoint</button>
+        </div>
+        {% endif %}
         <div class="training-workspace">
         <div class="training-management-column">
         <section class="card training-process-card">
@@ -2508,7 +2524,7 @@ function shortTaskId(id) {
 
 function showModule(name, updateHash = true) {
   if(name==='transfers')loadTransferTasks();
-  if (name === 'training') {loadTrainingModelCatalog();loadArtifactRuns();loadRemoteCheckpoints(false);discoverCheckpointsNow(true);discoverTrainingNow();}
+  if (name === 'training') {loadTrainingModelCatalog();loadArtifactRuns();loadRemoteCheckpoints(false);discoverCheckpointsNow(true);discoverTrainingNow();loadActOptions();}
   if (name === 'rlinf') {loadTrainingDiscoverySources().catch(e=>show(e.message));loadRlinfModels();refreshRlinfModelRuns().catch(e=>show(e.message));}
   if (name === 'eval-videos') loadEvalVideoScopes();
   const moduleName = MODULES.has(name) ? name : 'overview';
@@ -2800,8 +2816,11 @@ function fillDatasets(items) {
   const trainable = items.filter(d => d.training_supported);
   document.querySelectorAll('.dataset-select').forEach(select => {
     const old = select.value;
-    select.innerHTML = trainable.map(d => `<option value="${esc(d.id)}">[${esc(datasetOriginLabel(d.dataset_origin))}] ${esc(d.id)} · ${esc(datasetSchemaLabel(d))}</option>`).join('') || '<option value="" disabled>没有兼容训练的数据集</option>';
-    if (trainable.some(d => d.id === old)) select.value = old;
+    const options = select.form?.id === 'actTrainForm'
+      ? trainable.filter(d => d.schema === 'joint' && d.arm_mode === 'bimanual' && d.raw_action_dim === 14)
+      : trainable;
+    select.innerHTML = options.map(d => `<option value="${esc(d.id)}">[${esc(datasetOriginLabel(d.dataset_origin))}] ${esc(d.id)} · ${esc(datasetSchemaLabel(d))}</option>`).join('') || '<option value="" disabled>没有兼容训练的数据集</option>';
+    if (options.some(d => d.id === old)) select.value = old;
     syncArmSideForDatasetSelect(select);
   });
   const editor = document.getElementById('editorDataset');
@@ -7770,6 +7789,60 @@ setInterval(() => {
   const module = document.getElementById('module-rlinf');
   if (module && !module.hidden && tokenInput.value) { loadRlinfRuns(true); loadRlinfEvaluations(true); }
 }, 20000);
+
+function renderActCheckpointPath() {
+  const select = document.getElementById('actCheckpoints');
+  if (!select) return;
+  const output = document.getElementById('actCheckpointPath');
+  output.textContent = select.value
+    ? `复制权重目录到客户端，再用 --local-act-checkpoint 指定客户端的本地路径。来源：${select.value}`
+    : '';
+}
+
+async function loadActOptions() {
+  const targets = document.getElementById('actTarget');
+  if (!targets || !tokenInput.value) return;
+  try {
+    const data = await api('/api/act/checkpoints');
+    const oldTarget = targets.value;
+    targets.innerHTML = data.targets.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('')
+      || '<option value="">未配置 ACT 运行环境</option>';
+    if (data.targets.some(t => t.id === oldTarget)) targets.value = oldTarget;
+    document.getElementById('actSubmit').disabled = !data.targets.length;
+    const checkpoints = document.getElementById('actCheckpoints');
+    const selected = checkpoints.value;
+    checkpoints.innerHTML = data.checkpoints.map(c => {
+      const path = `${c.target}: ${c.path}`;
+      return `<option value="${esc(path)}">${esc(c.experiment)} · ${esc(c.step)} · ${esc(c.dataset_id)} · ${esc(c.target)}</option>`;
+    }).join('') || '<option value="">暂无 ACT checkpoint</option>';
+    if (Array.from(checkpoints.options).some(o => o.value === selected)) checkpoints.value = selected;
+    renderActCheckpointPath();
+  } catch (error) {
+    show(error.message);
+  }
+}
+
+document.getElementById('actCheckpoints')?.addEventListener('change', renderActCheckpointPath);
+document.getElementById('actTrainForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = document.getElementById('actSubmit');
+  button.disabled = true;
+  try {
+    const payload = formJSON(event.target);
+    payload.gpu_ids = [String(payload.gpu_ids).trim()];
+    payload.random_backbone = event.target.elements.random_backbone.checked;
+    const task = await api('/api/act/train', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    show(`ACT 训练已提交：${task.id}`, false);
+    await refreshAll();
+    loadLog(task.id, 'training');
+  } catch (error) {
+    show(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 document.getElementById('trainForm').onsubmit = async event => {
   event.preventDefault();
