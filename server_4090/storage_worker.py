@@ -363,7 +363,15 @@ def validate_copy(copy, idle=True):
 def export_copy(request):
     copy=request['copy'];path=validate_copy(copy)
     capacity(request,projected_bytes(copy))
-    bundle=Path(request['bundle']);bundle.mkdir(parents=True,exist_ok=False)
+    bundle=Path(request['bundle'])
+    try:
+        bundle.parent.mkdir(parents=True,exist_ok=True)
+        probe=bundle.parent/('.dashboard-write-probe-'+uuid.uuid4().hex)
+        probe.mkdir()
+        probe.rmdir()
+    except OSError as exc:
+        raise ValueError(f"Replica staging root is not writable on source node: {bundle.parent} ({exc})") from exc
+    bundle.mkdir(parents=True,exist_ok=False)
     if shutil.disk_usage(bundle).free < copy['size_bytes']+1024**3:raise ValueError('Insufficient staging space')
     payload=bundle/'payload'
     kinds=request.get('kinds')

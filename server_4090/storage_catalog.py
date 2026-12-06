@@ -181,10 +181,13 @@ def storage_worker(location,request):
     trace_root=Path(tempfile.gettempdir())/'bimanual-storage-traces';trace_root.mkdir(exist_ok=True)
     trace=trace_root/(uuid.uuid4().hex+'.log')
     print('Storage Slurm trace: '+str(trace),flush=True)
+    child_env=os.environ.copy()
+    child_env['HOME']=child_env.get('HOME') or str(Path.home())
+    child_env['PATH']=child_env.get('PATH') or os.defpath
     with trace.open('w') as stream:
         result=subprocess.run([sys.executable,str(Path(__file__).with_name('slurm_job_runner.py')),'--target-json',encoded(target),
                     '--commands-json',encoded([command]),'--command-labels-json',encoded([request['action']]),
-                    '--job-name','storage_'+request['action']+'_'+uuid.uuid4().hex[:8],'--poll-interval','5']+(['--cancel-on-exit','--max-pending-seconds','60'] if read_only else []),stdout=stream,stderr=subprocess.STDOUT)
+                    '--job-name','storage_'+request['action']+'_'+uuid.uuid4().hex[:8],'--poll-interval','5']+(['--cancel-on-exit','--max-pending-seconds','60'] if read_only else []),stdout=stream,stderr=subprocess.STDOUT,env=child_env)
     receipt=None
     with trace.open() as stream:
         for line in stream:

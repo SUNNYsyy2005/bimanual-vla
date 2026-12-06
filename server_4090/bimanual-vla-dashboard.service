@@ -19,6 +19,10 @@ TimeoutStopSec=20
 KillMode=process
 
 Environment=PYTHONUNBUFFERED=1
+Environment=HOME=%h
+Environment=USER=%u
+Environment=LOGNAME=%u
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 LimitNOFILE=65536
 UMask=0077
 

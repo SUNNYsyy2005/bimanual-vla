@@ -43,8 +43,14 @@ def scan_checkpoints(root):
 
 
 def ssh(host, command, *, timeout=30, input=None):
+    env=os.environ.copy()
+    env['HOME']=env.get('HOME') or str(Path.home())
+    env['PATH']=env.get('PATH') or os.defpath
+    # Avoid passing Conda OpenSSL settings into system OpenSSH on login-server.
+    for key in ('LD_LIBRARY_PATH','LD_PRELOAD','OPENSSL_CONF','OPENSSL_MODULES'):
+        env.pop(key,None)
     result = subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',host,command],
-                            input=input,text=True,capture_output=True,timeout=timeout)
+                            input=input,text=True,capture_output=True,timeout=timeout,env=env)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout)[-1500:])
     return result.stdout
