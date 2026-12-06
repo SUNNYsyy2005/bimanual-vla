@@ -84,9 +84,20 @@ def sync_slurm(request):
     settings=subprocess.run(['ssh','-G',host],capture_output=True,text=True,check=True,env=clean_transport_env())
     options=dict(line.split(' ',1) for line in settings.stdout.splitlines() if ' ' in line)
     address=options['user']+'@'+options['hostname']
-    staging=str(Path(source.get('checkpoint_ssh_staging_root') or str(Path(source['remote_job_dir']).parent/'checkpoint_exports'))/bundle_id)
+    shared_staging_root=str(source.get('nas_dataset_staging_root') or '')
+    shared_staging=shared_staging_root=='/DATA/sync' or shared_staging_root.startswith('/DATA/sync/')
+    if shared_staging:
+        # H200 /DATA/sync is shared with login-server. Stage inference-only
+        # parts there so the Dashboard can fetch them through login-server;
+        # this avoids NAS ACLs and does not require outbound SSH credentials
+        # on the compute node.
+        staging=str(Path(shared_staging_root)/'checkpoint-exports'/bundle_id)
+        staging_host=None
+    else:
+        staging=str(Path(source.get('checkpoint_ssh_staging_root') or str(Path(source['remote_job_dir']).parent/'checkpoint_exports'))/bundle_id)
+        staging_host=address
     code=inspect.getsource(checkpoint_export)
-    code+='\nexport_checkpoint('+repr(source_path)+','+repr(staging)+','+str(int(request['parallelism']))+','+repr(address)+')\n'
+    code+='\nexport_checkpoint('+repr(source_path)+','+repr(staging)+','+str(int(request['parallelism']))+','+repr(staging_host)+')\n'
     python=source.get('openpi_python') or source.get('inventory_python')
     if not python:raise ValueError('checkpoint source must declare its Conda Python')
     target_config=dict(source,gpu_count=0,mem='8G',cpus_per_task=max(2,min(8,request['parallelism'])),
@@ -151,6 +162,10 @@ def sync_slurm(request):
     staging_s=export_done[0]-started
     transfer_s=time.monotonic()-started-plan_s
     manifest=install_bundle(cache,dest)
+    if shared_staging:
+        cleanup=subprocess.run([*SSH_OPTS,host,'rm -rf -- '+shlex.quote(staging)],capture_output=True,env=clean_transport_env(),timeout=60)
+        if cleanup.returncode:
+            print('[dashboard] shared checkpoint staging cleanup failed: '+(cleanup.stderr or cleanup.stdout).decode(errors='replace')[-500:],flush=True)
     timings=dict(staging_s=staging_s,transfer_s=transfer_s,plan_s=plan_s,pipelined=True,elapsed_s=time.monotonic()-started,
                  bytes=manifest['bytes'],effective_mib_s=manifest['bytes']/2**20/(time.monotonic()-started))
     shutil.rmtree(cache)

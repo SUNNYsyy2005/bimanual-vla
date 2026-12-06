@@ -7122,7 +7122,12 @@ print(json.dumps(rows, ensure_ascii=False))
                 "remote_job_dir": target.get("remote_job_dir"),
                 "log_dir": target.get("log_dir"),
                 "dataset_root": str(PurePosixPath(str(target["checkpoint_base_dir"]).rstrip("/")) / config_name),
-                "nas_dataset_staging_root": target.get("nas_checkpoint_staging_root") or config.get("nas_checkpoint_staging_root"),
+                "nas_dataset_staging_root": (
+                    target.get("nas_dataset_staging_root")
+                    or config.get("nas_dataset_staging_root")
+                    or target.get("nas_checkpoint_staging_root")
+                    or config.get("nas_checkpoint_staging_root")
+                ),
                 "available": True,
             }
         return locations
