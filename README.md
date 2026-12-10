@@ -17,18 +17,18 @@
 
 <p>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla"><strong>Code</strong></a> &nbsp;·&nbsp;
-  <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_20k/resolve/main/media/pick-place-real-robot-20261027.mp4"><strong>Video Demo</strong></a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4"><strong>Video Demo</strong></a> &nbsp;·&nbsp;
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/README.md"><strong>Documentation</strong></a> &nbsp;·&nbsp;
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/wiki"><strong>Wiki Guide</strong></a> &nbsp;·&nbsp;
   <a href="#released-models-and-datasets"><strong>Models & Datasets</strong></a> &nbsp;·&nbsp;
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><strong>Installation</strong></a>
 </p>
 
-<a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_20k/resolve/main/media/pick-place-real-robot-20261027.mp4">
+<a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4">
   <img src="assets/demo.gif" width="720" alt="Real-robot Piper bimanual pick-and-place demonstration">
 </a>
 <br>
-<sub>🎬 Real-robot pick-and-place: <em>"Pick up the small blue container and place it inside the large one."</em> (4× speed) · <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_20k/resolve/main/media/pick-place-real-robot-20261027.mp4">Watch original speed →</a></sub>
+<sub>🎬 Real-robot pick-and-place with the December 2026 checkpoints · (4× speed) · <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4">Watch original speed →</a></sub>
 
 </div>
 
@@ -62,8 +62,7 @@
 collect synchronized Piper demonstrations, validate and export LeRobot datasets,
 manage datasets and checkpoints across workstations and GPU clusters, fine-tune
 OpenPI `pi0` / `pi0.5` policies, and deploy action chunks through a latency-aware
-execution stack with local safety checks. For ACT training and local GPU
-inference, see [ACT deployment](docs/deployment/ACT.md).
+execution stack with local safety checks.
 
 ```text
 Piper + RGB Cameras  ->  Robot Demonstrations  ->  LeRobot Dataset
@@ -430,18 +429,20 @@ parameters, diagnostic definitions, and safety prerequisites.
 
 ## Released Models and Datasets
 
-The **20,000-step π0.5 checkpoints** and their matching real-robot datasets are
-available on Hugging Face in both joint-space and end-effector-space formats:
+The latest π0.5 checkpoints used for real-robot runs on 2026-12-10 are
+available on Hugging Face in joint-space and end-effector-space formats:
 
 | Representation | Dataset | Model Weights |
 |---|---|---|
-| Joint space — 14D | [pick_place_clean_joint_20261025](https://huggingface.co/datasets/SUNNYsyy2005/pick_place_clean_joint_20261025) | [π0.5 joint · 20k](https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_20k) |
-| End-effector (`delivery`) — 20D | [pick_place_clean_delivery_20261025](https://huggingface.co/datasets/SUNNYsyy2005/pick_place_clean_delivery_20261025) | [π0.5 EEF · 20k](https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_delivery_20261025_20k) |
+| Joint space — 14D | [pick_place_clean_joint_20261025](https://huggingface.co/datasets/SUNNYsyy2005/pick_place_clean_joint_20261025) | [π0.5 joint · 12k · RTC 12](https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206) |
+| End-effector (`delivery`) — 20D | [pick_place_clean_delivery_20261025](https://huggingface.co/datasets/SUNNYsyy2005/pick_place_clean_delivery_20261025) | [π0.5 EEF · 20k · repaired EMA](https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_delivery_20261025_20k_ema_frozen_repaired_20261111) |
 
-Each dataset contains **90 episodes / 69,905 frames at 30 FPS**, with overhead
-and left/right wrist RGB views in LeRobot v2.1 format (81 training / 9 held-out).
-Both policies use full vision-encoder and action-expert fine-tuning, language-model
-LoRA, and RTC training with delays up to 12 steps.
+Each source dataset contains **90 episodes / 69,905 frames at 30 FPS**, with
+overhead and left/right wrist RGB views in LeRobot v2.1 format. The EEF checkpoint
+uses its original 81/9 train/held-out split and full vision/action-expert plus
+language-model LoRA fine-tuning. The joint 12k checkpoint used all 90 episodes,
+with full vision, language-model, and action-expert fine-tuning (no language-model
+LoRA) and RTC delays up to 12 steps. These are different training runs.
 
 ## Dashboard
 
