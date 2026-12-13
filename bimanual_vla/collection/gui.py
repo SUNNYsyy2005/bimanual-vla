@@ -3204,7 +3204,9 @@ class CollectorGUI:
 
         ttk.Button(
             body, text="Configure hardware identity...",
-            command=self.open_hardware_identity_wizard,
+            command=lambda: self.open_hardware_identity_wizard(
+                on_identity_saved=sync_pending_hardware_identity,
+            ),
         ).grid(row=0, column=2, padx=(10, 0), pady=4, sticky="ew")
 
         rows = []
@@ -3234,6 +3236,38 @@ class CollectorGUI:
             )
         )
         pending = {label: tk.StringVar(value=variable.get()) for label, variable in rows}
+
+        def sync_pending_hardware_identity(role: str, selector: str) -> None:
+            role_variables = {
+                "left_can": self.left_can_var,
+                "right_can": self.right_can_var,
+                "overhead": self.high_var,
+                "left_wrist": self.left_wrist_var,
+                "right_wrist": self.right_wrist_var,
+            }
+            variable = role_variables.get(role)
+            if variable is None:
+                return
+            for label, row_variable in rows:
+                if row_variable is variable:
+                    pending[label].set(selector)
+            role_side = {
+                "left_can": "left",
+                "right_can": "right",
+                "left_wrist": "left",
+                "right_wrist": "right",
+            }.get(role)
+            if self.arm_mode == SINGLE_ARM and role_side == self.arm_side:
+                if role in {"left_can", "right_can"}:
+                    self.can_var.set(selector)
+                    if "Robot CAN (serial)" in pending:
+                        pending["Robot CAN (serial)"].set(selector)
+                elif role in {"left_wrist", "right_wrist"}:
+                    self.wrist_var.set(selector)
+                    if "Wrist camera" in pending:
+                        pending["Wrist camera"].set(selector)
+            self._update_device_summary()
+
         for row, (label, _variable) in enumerate(rows, start=1):
             ttk.Label(body, text=label, width=20).grid(row=row, column=0, sticky="w", pady=4)
             widget = (ttk.Combobox(body, textvariable=pending[label], width=58,
@@ -3296,7 +3330,7 @@ class CollectorGUI:
         dialog.bind("<Return>", lambda _event: apply_settings())
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
 
-    def open_hardware_identity_wizard(self) -> None:
+    def open_hardware_identity_wizard(self, *, on_identity_saved=None) -> None:
         """Guide first-time hardware binding by comparing before/after scans."""
         if (self.session is not None or self._inference_running() or self._replay_running()
                 or CollectorGUI._idle_quest_busy(self)):
@@ -3395,6 +3429,8 @@ class CollectorGUI:
                 variable.set(record["selector"])
             save_hardware_config(config)
             self.hardware_config = config
+            if on_identity_saved is not None:
+                on_identity_saved(role, f"serial:{serial}")
             self._save_gui_preferences()
             status_var.set("Saved to hardware.json")
 
