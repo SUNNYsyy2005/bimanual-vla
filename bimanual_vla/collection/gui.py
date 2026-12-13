@@ -662,7 +662,7 @@ def build_inference_bridge_command(
     cam_right_wrist_device: str,
     instruction: str,
     allow_execution: bool,
-    high_follow_enabled: bool = False,
+    mit_mode_enabled: bool = False,
     send_policy_telemetry: bool = True,
     preresize_policy_images: bool = False,
     control_hz: float = DEFAULT_ACTION_HZ,
@@ -868,7 +868,7 @@ def build_inference_bridge_command(
         command.append("--camera-preview")
     if allow_execution:
         command.append("--allow-execution")
-    command.append("--high-follow" if high_follow_enabled else "--no-high-follow")
+    command.append("--mit-mode" if mit_mode_enabled else "--no-mit-mode")
     command.append(
         "--send-policy-telemetry" if send_policy_telemetry
         else "--no-send-policy-telemetry"
@@ -1265,8 +1265,11 @@ class CollectorGUI:
         self.inference_camera_preview_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("inference_camera_preview", False))
         )
-        self.inference_high_follow_var = tk.BooleanVar(
-            value=bool(self.gui_preferences.get("inference_high_follow_enabled", False))
+        self.inference_mit_mode_var = tk.BooleanVar(
+            value=bool(self.gui_preferences.get(
+                "inference_mit_mode_enabled",
+                self.gui_preferences.get("inference_high_follow_enabled", False),
+            ))
         )
         self.inference_send_policy_telemetry_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("inference_send_policy_telemetry", True))
@@ -2165,8 +2168,8 @@ class CollectorGUI:
         ).pack(side="left", padx=(18, 0))
         ttk.Checkbutton(
             options,
-            text="Piper high-follow",
-            variable=self.inference_high_follow_var,
+            text="Piper MIT mode (0xAD)",
+            variable=self.inference_mit_mode_var,
         ).pack(side="left", padx=(18, 0))
         request_diagnostics = ttk.LabelFrame(
             config, text="Policy request diagnostics", padding=(10, 6)
@@ -3051,7 +3054,7 @@ class CollectorGUI:
             "inference_trigger_mode": self.inference_trigger_mode_var.get().strip(),
             "inference_trigger_step": self.inference_trigger_step_var.get().strip(),
             "inference_camera_preview": bool(self.inference_camera_preview_var.get()),
-            "inference_high_follow_enabled": bool(self.inference_high_follow_var.get()),
+            "inference_mit_mode_enabled": bool(self.inference_mit_mode_var.get()),
             "inference_send_policy_telemetry": bool(
                 self.inference_send_policy_telemetry_var.get()
             ),
@@ -3954,7 +3957,7 @@ class CollectorGUI:
             cam_right_wrist_device=self.right_wrist_var.get(),
             instruction=self.instruction_var.get(),
             allow_execution=bool(self.inference_allow_execution_var.get()),
-            high_follow_enabled=bool(self.inference_high_follow_var.get()),
+            mit_mode_enabled=bool(self.inference_mit_mode_var.get()),
             send_policy_telemetry=bool(self.inference_send_policy_telemetry_var.get()),
             preresize_policy_images=bool(self.inference_preresize_policy_images_var.get()),
             camera_preview=bool(self.inference_camera_preview_var.get()),
