@@ -8553,7 +8553,10 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                 return execution
 
             try:
-                recap = RecapRuntime(execution, args, recorder, monitoring, reset_recap_policy)
+                recap = RecapRuntime(
+                    execution, args, recorder, monitoring, reset_recap_policy,
+                    vr_enabled=bool(getattr(args, "recap_vr_enabled", False)),
+                )
             except Exception as exc:
                 # RECAP is an optional human takeover channel.  A transient
                 # Quest/ADB failure must not abort policy inference or discard
@@ -8570,6 +8573,7 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                     recorder,
                     monitoring,
                     reset_recap_policy,
+                    vr_enabled=bool(getattr(args, "recap_vr_enabled", False)),
                     vr_error=exc,
                 )
         cameras.open()
@@ -9012,7 +9016,8 @@ def run_rtc_client(args: argparse.Namespace) -> None:
 
                 if recap is not None:
                     try:
-                        if protocol is not None and protocol.schema != "delivery":
+                        if (recap.quest is not None and protocol is not None
+                                and protocol.schema != "delivery"):
                             raise RuntimeError("VR RECAP currently requires the delivery EEF data contract")
                         if recap.poll(protocol):
                             break
@@ -9021,6 +9026,11 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                             if completion is not None:
                                 handle_inference_completion(completion)
                             recap.step_human(protocol)
+                        elif recap.session.owner == "paused":
+                            completion = worker.poll()
+                            if completion is not None:
+                                handle_inference_completion(completion)
+                            recap.step_paused(protocol)
                         else:
                             recap.hold_until_policy()
                     except Exception as exc:
@@ -9897,8 +9907,10 @@ def main() -> None:
     parser.add_argument("--eef-control-mode", choices=("local_ik_joint", "piper_eef"), default="local_ik_joint",
                         help="delivery execution: local IK + JointCtrl, or firmware IK via MOVE P + EndPoseCtrl")
     parser.add_argument("--recap-control-dir", default=None,
-                        help="private GUI mailbox directory for explicit VR intervention")
+                        help="private local mailbox for inference pause and RECAP controls")
     parser.add_argument("--recap-session-id", default="")
+    parser.add_argument("--recap-vr-enabled", action="store_true",
+                        help="enable VR takeover controls for this inference session")
     parser.add_argument("--recap-quest-model-dir", default="")
     parser.add_argument("--recap-adb-serial", default="")
     parser.add_argument("--servo-hz", type=float, default=DEFAULT_SERVO_HZ,
@@ -10335,11 +10347,14 @@ def main() -> None:
     args.servo_backend = args.servo_backend or ("ruckig" if args.trajectory_shaping else "off")
     args.trajectory_shaping = args.servo_backend != "off"
     if args.recap_control_dir:
-        if (not args.allow_execution or args.no_recording or not args.recap_session_id
-                or args.eef_control_mode != "local_ik_joint" or args.servo_backend != "ruckig"):
-            parser.error("RECAP requires execution, recording, a session id, and local_ik_joint + ruckig policy mode")
+        if not args.recap_session_id:
+            parser.error("inference control requires a session id")
         if not Path(args.recap_control_dir).is_dir():
-            parser.error("RECAP control directory must already exist")
+            parser.error("inference control directory must already exist")
+    if args.recap_vr_enabled:
+        if (not args.recap_control_dir or not args.allow_execution or args.no_recording
+                or args.eef_control_mode != "local_ik_joint" or args.servo_backend != "ruckig"):
+            parser.error("VR RECAP requires inference control, execution, recording, and local_ik_joint + ruckig policy mode")
     try:
         PoseTrajectoryConfig(**{name: getattr(args, "pose_" + name)
                                 for name in vars(PoseTrajectoryConfig())})

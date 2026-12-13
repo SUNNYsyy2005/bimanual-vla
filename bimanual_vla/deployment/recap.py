@@ -56,17 +56,24 @@ class RecapSession:
     def request(self, command):
         if self.finished or self.error:
             raise RuntimeError("RECAP session is closed or faulted")
-        if command not in ("takeover", "resume", "success", "failure", "aborted", "stop_and_label"):
+        if command not in ("pause", "takeover", "resume", "success", "failure", "aborted", "stop_and_label"):
             raise ValueError("unknown RECAP command")
-        if command == "takeover" and self.owner == "human":
+        if command == "pause" and self.owner != "policy":
             return
-        if command == "resume" and self.owner == "policy":
+        if command == "resume" and self.owner not in ("human", "paused"):
+            return
+        if command == "takeover" and self.owner == "human":
             return
         old = self.owner
         self._transition("transition")
         try:
-            (self.stop_policy if old == "policy" else self.stop_human)()
-            if command in ("success", "failure", "aborted", "stop_and_label"):
+            if old == "policy":
+                self.stop_policy()
+            elif old == "human":
+                self.stop_human()
+            if command == "pause":
+                self._transition("paused")
+            elif command in ("success", "failure", "aborted", "stop_and_label"):
                 self.label_requested = command == "stop_and_label"
                 self.outcome = "unlabelled" if self.label_requested else command
                 self.finished = True
@@ -75,22 +82,20 @@ class RecapSession:
                 try:
                     self.start_human()
                 except BaseException as exc:
-                    # The policy has already been safely stopped, but VR may
-                    # lose a controller while the arms settle. Restore policy
-                    # ownership so a transient takeover failure never kills
-                    # the deployment or its recording.
-                    try:
+                    # Preserve the prior owner if VR tracking fails during handoff.
+                    if old == "policy":
                         self.start_policy()
-                    except BaseException:
-                        raise
+                        restored_owner = "policy"
+                    else:
+                        restored_owner = "paused"
                     self.error = None
-                    self._transition("policy")
-                    self.event(owner="policy", epoch=self.epoch,
+                    self._transition(restored_owner)
+                    self.event(owner=restored_owner, epoch=self.epoch,
                                monotonic=self.barrier, outcome=self.outcome,
                                takeover_unavailable=str(exc))
                     raise RecapTakeoverUnavailable(str(exc)) from exc
                 self._transition("human")
-            else:
+            elif command == "resume":
                 self.start_policy()
                 # Install the barrier AFTER handoff, so pre-settle observations
                 # and all in-flight policy results are rejected.

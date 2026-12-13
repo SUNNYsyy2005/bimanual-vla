@@ -1100,8 +1100,11 @@ def build_return_home_command(command, pose_path):
     for argument in command:
         if skip_value:
             skip_value = False
-        elif argument in ('--initial-pose-file', '--return-target-file'):
+        elif argument in ('--initial-pose-file', '--return-target-file', '--recap-control-dir',
+                          '--recap-session-id', '--recap-quest-model-dir', '--recap-adb-serial'):
             skip_value = True
+        elif argument == '--recap-vr-enabled':
+            continue
         elif argument != '--return-only':
             result.append(argument)
     result += ['--initial-pose-file', str(pose_path), '--return-only']
@@ -1133,6 +1136,8 @@ class CollectorGUI:
         self.inference_process: subprocess.Popen | None = None
         self.inference_process_thread: threading.Thread | None = None
         self.inference_stop_requested = False
+        self.inference_pause_button: ttk.Button | None = None
+        self.inference_control_owner: str | None = None
         self.inference_restart_requested = False
         self.inference_log_widget: tk.Text | None = None
         self.inference_mode_frame: ttk.Frame | None = None
@@ -2541,6 +2546,11 @@ class CollectorGUI:
             state="disabled",
         )
         self.inference_next_button.pack(side="left", padx=(8, 0))
+        self.inference_pause_button = ttk.Button(
+            buttons, text="Pause inference", command=self.toggle_inference_pause,
+            state="disabled",
+        )
+        self.inference_pause_button.pack(side="left", padx=(8, 0))
         recap_frame = ttk.LabelFrame(action, text="VR RECAP", padding=6)
         recap_frame.grid(row=3, column=0, sticky="ew", pady=6)
         self.recap_checkbutton = ttk.Checkbutton(
@@ -2849,8 +2859,11 @@ class CollectorGUI:
                 and not self.inference_auto_next_var.get()
             )
             self.inference_next_button.configure(
-                state="normal" if running and manual_mode else "disabled"
+                state=("normal" if running and manual_mode
+                       and self.inference_control_owner in (None, "policy") else "disabled")
             )
+        if self.inference_pause_button is not None:
+            self.inference_pause_button.configure(state="disabled")
         if self.inference_activate_can_button is not None:
             self.inference_activate_can_button.configure(
                 state="disabled" if running or idle_busy or self._can_activation_running() else "normal"
@@ -4020,13 +4033,16 @@ class CollectorGUI:
         if getattr(self, "recap_enabled_var", None) is not None and self.recap_enabled_var.get():
             if self.inference_eef_control_mode_var.get() != "local_ik_joint" or not ruckig:
                 raise ValueError("VR RECAP requires local_ik_joint and Ruckig for policy control; manual control bypasses Ruckig")
-            if self.recap_directory is not None:
-                self.recap_directory.cleanup()
-            self.recap_directory = tempfile.TemporaryDirectory(prefix="bimanual-recap-")
-            self.recap_session_id = uuid.uuid4().hex
-            self.recap_pending_id = None
-            command += ["--recap-control-dir", self.recap_directory.name,
-                        "--recap-session-id", self.recap_session_id,
+        if self.recap_directory is not None:
+            self.recap_directory.cleanup()
+        self.recap_directory = tempfile.TemporaryDirectory(prefix="bimanual-inference-control-")
+        self.recap_session_id = uuid.uuid4().hex
+        self.recap_pending_id = None
+        self.inference_control_owner = "unknown"
+        command += ["--recap-control-dir", self.recap_directory.name,
+                    "--recap-session-id", self.recap_session_id]
+        if self.recap_enabled_var.get():
+            command += ["--recap-vr-enabled",
                         "--recap-quest-model-dir", self.quest_model_dir_var.get().strip(),
                         "--recap-adb-serial", self.quest_adb_serial_var.get().strip()]
         if self.inference_async_enabled_var.get() and trigger_mode == "chunk_step":
@@ -4203,7 +4219,8 @@ class CollectorGUI:
 
     def trigger_next_inference(self) -> None:
         path = self.inference_manual_trigger_path
-        if path is None or not self._inference_running():
+        if (path is None or not self._inference_running()
+                or self.inference_control_owner not in (None, "policy")):
             return
         try:
             path.write_text(str(time.time()), encoding="utf-8")
@@ -4272,9 +4289,22 @@ class CollectorGUI:
         self.recap_pending_id = uuid.uuid4().hex
         atomic_json(pathlib.Path(self.recap_directory.name) / "request.json",
                     dict(session_id=self.recap_session_id, id=self.recap_pending_id, command=command))
-        self.recap_status_var.set("Waiting for the controller to complete the handoff...")
+        if self.inference_pause_button is not None:
+            self.inference_pause_button.configure(state="disabled")
+        status_text = {
+            "pause": "Pausing inference and settling the arm...",
+            "resume": "Resuming policy from a fresh observation...",
+            "takeover": "Waiting for the controller to complete the handoff...",
+        }.get(command, "Updating RECAP session...")
+        self.recap_status_var.set(status_text)
         for button in self.recap_buttons.values():
             button.configure(state="disabled")
+
+    def toggle_inference_pause(self):
+        if self.inference_control_owner == "policy":
+            self._request_recap("pause")
+        elif self.inference_control_owner == "paused":
+            self._request_recap("resume")
 
     def _on_recap_enabled(self):
         """Keep the launch-time RECAP switch explicit and explain its scope."""
@@ -4304,6 +4334,9 @@ class CollectorGUI:
 
     def _poll_recap(self):
         if not self._inference_running():
+            self.inference_control_owner = None
+            if self.inference_pause_button is not None:
+                self.inference_pause_button.configure(text="Pause inference", state="disabled")
             if CollectorGUI._idle_quest_busy(self):
                 self._poll_idle_quest()
                 return
@@ -4329,6 +4362,8 @@ class CollectorGUI:
                 self._refresh_quest_devices()
             return
         if getattr(self, "recap_directory", None) is None:
+            if self.inference_pause_button is not None:
+                self.inference_pause_button.configure(state="disabled")
             self._set_recap_device_status({"vr_connection": "starting RECAP"})
             if self._inference_running() and self.recap_enabled_var.get():
                 self.recap_status_var.set(
@@ -4338,9 +4373,15 @@ class CollectorGUI:
         try:
             status = json.loads((pathlib.Path(self.recap_directory.name) / "status.json").read_text())
         except (OSError, ValueError):
+            self.inference_control_owner = "unknown"
+            if self.inference_pause_button is not None:
+                self.inference_pause_button.configure(state="disabled")
             self._set_recap_device_status({"vr_connection": "waiting for RECAP status"})
             return
         if status.get("session_id") != self.recap_session_id:
+            self.inference_control_owner = "unknown"
+            if self.inference_pause_button is not None:
+                self.inference_pause_button.configure(state="disabled")
             return
         if time.time() - status.get("timestamp", 0) >= 2:
             status = {**status, "vr_connection": "RECAP status stale",
@@ -4348,31 +4389,53 @@ class CollectorGUI:
         self._set_recap_device_status(status)
         if status.get("request_id") == self.recap_pending_id:
             self.recap_pending_id = None
-        available = (self._inference_running() and not self.recap_pending_id
+        available = (self._inference_running() and not self.inference_return_only
+                     and not self.recap_pending_id
                      and time.time() - status.get("timestamp", 0) < 2
                      and status.get("ready", False)
                      and not status.get("error") and not status.get("finished"))
         owner = status.get("owner")
+        self.inference_control_owner = owner
+        if self.inference_pause_button is not None:
+            pause_label = {
+                "paused": "Resume inference",
+                "human": "Policy paused for VR",
+            }.get(owner, "Pause inference")
+            pause_enabled = available and owner in ("policy", "paused")
+            self.inference_pause_button.configure(
+                text=pause_label, state="normal" if pause_enabled else "disabled"
+            )
+        if self.inference_next_button is not None:
+            manual_mode = (not self.inference_async_enabled_var.get()
+                           and not self.inference_auto_next_var.get())
+            self.inference_next_button.configure(
+                state="normal" if available and owner == "policy" and manual_mode else "disabled"
+            )
         waiting_text = None
         if not status.get("ready", False) and not self.recap_pending_id:
             vr_status = status.get("vr_status") or "waiting for the first policy command"
             waiting_text = f"RECAP waiting: {vr_status}"
+        recap_available = available and self.recap_enabled_var.get()
         for command, button in self.recap_buttons.items():
-            if command in {"takeover", "resume"}:
+            if command == "takeover":
                 enabled = (
-                    available
+                    recap_available
                     and bool(status.get("vr_available", True))
-                    and ((command == "takeover" and owner == "policy")
-                         or (command == "resume" and owner == "human"))
+                    and owner in ("policy", "paused")
+                )
+            elif command == "resume":
+                enabled = recap_available and (
+                    owner == "paused"
+                    or (owner == "human" and bool(status.get("vr_available", True)))
                 )
             else:
-                enabled = available
+                enabled = recap_available
             button.configure(state="normal" if enabled else "disabled")
         if not self.recap_pending_id:
-            self.recap_status_var.set(
+            self.recap_status_var.set("RECAP disabled" if not self.recap_enabled_var.get() else (
                 waiting_text or f"Owner: {owner} | Outcome: {status.get('outcome')} | "
                 f"{status.get('error') or status.get('vr_status', '')}"
-            )
+            ))
 
     def _finish_inference(self, return_code: int | None, requested: bool) -> None:
         process = getattr(self, "inference_process", None)
@@ -4387,6 +4450,10 @@ class CollectorGUI:
         self.inference_process = None
         self.inference_process_thread = None
         self.inference_stop_requested = False
+        self.inference_control_owner = None
+        self.recap_pending_id = None
+        if self.inference_pause_button is not None:
+            self.inference_pause_button.configure(text="Pause inference", state="disabled")
         self.inference_restart_requested = False
         self.inference_pid_var.set("No inference process")
         if self.inference_manual_trigger_path is not None:

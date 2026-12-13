@@ -19,14 +19,15 @@ def _command_opening_fraction(opening_m):
 
 
 class RecapRuntime:
-    def __init__(self, execution, args, recorder, monitoring, reset_policy, *, vr_error=None):
+    def __init__(self, execution, args, recorder, monitoring, reset_policy, *,
+                 vr_enabled=False, vr_error=None):
         self.execution, self.args = execution, args
         self.recorder, self.monitoring = recorder, monitoring
         self.reset_policy = reset_policy
         self.sides = tuple(execution.pipers)
         self.vr_error = str(vr_error) if vr_error else None
         self.quest = None
-        if self.vr_error is None:
+        if vr_enabled and self.vr_error is None:
             self.quest = RecapQuest(
                 execution.pipers,
                 args.recap_quest_model_dir or DEFAULT_MODEL_DIR,
@@ -113,17 +114,19 @@ class RecapRuntime:
         if not controller.close_servo():
             raise RuntimeError("policy servo did not stop safely; RECAP takeover refused")
         controller.close_ik_workers()
-        if self.quest is None or self._finishing_for_label:
+        if self._finishing_for_label:
             return
         command = servo.last_published_command() if servo is not None else None
-        self.quest.hardware.read()
         if command is not None:
             self.targets = {s: np.r_[command[i*7:i*7+6], _command_opening_fraction(command[i*7+6])]
                             for i, s in enumerate(self.sides)}
-        elif self.targets is None:
+        elif self.targets is None and self.quest is not None:
             # No model command has ever been sent. Do not infer the holding
             # force/target from a contact-limited measured aperture.
             raise RuntimeError("RECAP takeover is available after the first policy command")
+        if self.quest is None:
+            return
+        self.quest.hardware.read()
         self.quest.hardware.enabled = set(controller.robot_enabled)
         if set(self.sides) != self.quest.hardware.enabled:
             raise RuntimeError("RECAP requires both configured arms enabled and healthy")
@@ -141,7 +144,8 @@ class RecapRuntime:
 
     def start_policy(self):
         self.execution = self.reset_policy()
-        openings = {side: float(target[6]) for side, target in self.targets.items()}
+        openings = ({side: float(target[6]) for side, target in self.targets.items()}
+                    if self.targets is not None else {})
         self.execution.resume_gripper_targets = openings.copy()
         self.execution._filtered_gripper_opening.update(openings)
 
@@ -211,7 +215,7 @@ class RecapRuntime:
                 return "stop_and_label"
         if not rising:
             return None
-        if self.session.owner == "policy":
+        if self.session.owner in ("policy", "paused"):
             return "takeover"
         if self.session.owner == "human":
             return "resume"
@@ -251,6 +255,31 @@ class RecapRuntime:
             self.targets = None
         elif self.targets is not None:
             self.quest.hold(self.targets)
+
+    def step_paused(self, protocol):
+        """Record feedback while the policy is paused and its arm is settled."""
+        if self.quest is not None and self.targets is not None:
+            self.quest.hold(self.targets)
+        from .client import read_output_qpos, read_output_state
+        if protocol.schema == "delivery":
+            states = [read_output_state(
+                self.execution.pipers[side], max_feedback_age_s=self.args.max_feedback_age_s
+            ) for side in self.sides]
+            delivery_state = np.concatenate([state[0] for state in states])
+            qpos = np.concatenate([state[1] for state in states])
+        else:
+            delivery_state = np.empty(0, dtype=np.float32)
+            qpos = np.concatenate([read_output_qpos(
+                self.execution.pipers[side], max_feedback_age_s=self.args.max_feedback_age_s
+            ) for side in self.sides])
+        self.recorder.record_control_tick(
+            timestamp=time.time(), monotonic_timestamp=time.monotonic(),
+            delivery_state=delivery_state, qpos=qpos,
+            command_sent=False, action_dim=protocol.action_dim,
+            absolute_dim=(10 if protocol.schema == "delivery" else 7) * len(self.sides),
+            command_hold=True, execution_state="inference_paused",
+            recap_owner="paused", recap_epoch=self.session.epoch, recap_valid=False,
+        )
 
     def close(self):
         try:
