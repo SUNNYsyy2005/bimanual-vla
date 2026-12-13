@@ -7972,7 +7972,10 @@ def return_pipers_to_initial(
         # each leg and wait for measured arrival before advancing, so a slow
         # actuator cannot accumulate the entire home-path tracking error.
         return_leg = min(0.1, max_tracking_error_rad * 0.25)
-        return_arrival = min(0.02, max_tracking_error_rad * 0.1)
+        return_arrival = max(
+            min(0.02, max_tracking_error_rad * 0.1),
+            min(float(hold_tolerance_rad), float(max_tracking_error_rad)),
+        )
         def next_return_target():
             delta = home[joint_indices] - shaper.position
             scale = min(1.0, return_leg / max(float(np.max(np.abs(delta))), 1e-12))
@@ -8060,9 +8063,11 @@ def return_pipers_to_initial(
                        "servo": shaper.metrics() if servo_backend == "ruckig" else None})
         joint_error = float(np.max(np.abs(current[joint_indices] - home[joint_indices])))
         gripper_error = float(np.max(np.abs(current[gripper_indices] - home[gripper_indices])))
+        # Ruckig may inset a requested endpoint near a mechanical stop by its
+        # boundary margin. The measured pose is checked against the saved home
+        # below, so planner position need not equal that raw endpoint exactly.
         trajectory_settled = (servo_backend != "ruckig" or (
-            np.max(np.abs(shaper.position - home[joint_indices])) < 1e-5
-            and np.max(np.abs(shaper.velocity)) < 1e-4
+            np.max(np.abs(shaper.velocity)) < 1e-4
             and np.max(np.abs(shaper.acceleration)) < 1e-3))
         # A gripper holding an object stops short of its commanded opening;
         # that is normal. Once the arms are home and the gripper command has
