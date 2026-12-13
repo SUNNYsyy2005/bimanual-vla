@@ -2858,6 +2858,12 @@ class CollectorGUI:
                 not self.inference_async_enabled_var.get()
                 and not self.inference_auto_next_var.get()
             )
+            if manual_mode and self.inference_next_button.winfo_manager() != "pack":
+                self.inference_next_button.pack(
+                    side="left", padx=(8, 0), before=self.inference_pause_button
+                )
+            elif not manual_mode and self.inference_next_button.winfo_manager() == "pack":
+                self.inference_next_button.pack_forget()
             self.inference_next_button.configure(
                 state=("normal" if running and manual_mode
                        and self.inference_control_owner in (None, "policy") else "disabled")
@@ -4389,11 +4395,14 @@ class CollectorGUI:
         self._set_recap_device_status(status)
         if status.get("request_id") == self.recap_pending_id:
             self.recap_pending_id = None
-        available = (self._inference_running() and not self.inference_return_only
-                     and not self.recap_pending_id
-                     and time.time() - status.get("timestamp", 0) < 2
-                     and status.get("ready", False)
-                     and not status.get("error") and not status.get("finished"))
+        status_fresh = time.time() - status.get("timestamp", 0) < 2
+        active_session = (self._inference_running() and not self.inference_return_only
+                          and not self.recap_pending_id and status_fresh
+                          and not status.get("error") and not status.get("finished"))
+        available = active_session and status.get("ready", False)
+        control_available = active_session and status.get(
+            "control_ready", status.get("ready", False)
+        )
         owner = status.get("owner")
         self.inference_control_owner = owner
         if self.inference_pause_button is not None:
@@ -4401,7 +4410,7 @@ class CollectorGUI:
                 "paused": "Resume inference",
                 "human": "Policy paused for VR",
             }.get(owner, "Pause inference")
-            pause_enabled = available and owner in ("policy", "paused")
+            pause_enabled = control_available and owner in ("policy", "paused")
             self.inference_pause_button.configure(
                 text=pause_label, state="normal" if pause_enabled else "disabled"
             )

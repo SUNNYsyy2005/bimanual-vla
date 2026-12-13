@@ -96,6 +96,7 @@ class RecapRuntime:
         )
         self.mailbox.publish(self.session, vr_status=vr_status,
                              vr_available=self.quest is not None,
+                             control_ready=self.protocol is not None,
                              vr_connection=connection["headset"],
                              controller_tracking={
                                  "left": connection["left_controller"],
@@ -120,21 +121,20 @@ class RecapRuntime:
         if command is not None:
             self.targets = {s: np.r_[command[i*7:i*7+6], _command_opening_fraction(command[i*7+6])]
                             for i, s in enumerate(self.sides)}
-        elif self.targets is None and self.quest is not None:
-            # No model command has ever been sent. Do not infer the holding
-            # force/target from a contact-limited measured aperture.
-            raise RuntimeError("RECAP takeover is available after the first policy command")
         if self.quest is None:
             return
         self.quest.hardware.read()
         self.quest.hardware.enabled = set(controller.robot_enabled)
         if set(self.sides) != self.quest.hardware.enabled:
             raise RuntimeError("RECAP requires both configured arms enabled and healthy")
-        self.quest.settle(self.targets)
+        if self.targets is not None:
+            self.quest.settle(self.targets)
 
     def start_human(self):
         if self.quest is None:
             raise RuntimeError("VR takeover is unavailable: " + str(self.vr_error))
+        if self.targets is None:
+            raise RuntimeError("VR takeover is available after the first policy command")
         self.quest.engage(self.targets)
 
     def stop_human(self):
