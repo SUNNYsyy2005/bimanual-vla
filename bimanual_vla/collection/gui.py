@@ -2868,8 +2868,6 @@ class CollectorGUI:
                 state=("normal" if running and manual_mode
                        and self.inference_control_owner in (None, "policy") else "disabled")
             )
-        if self.inference_pause_button is not None:
-            self.inference_pause_button.configure(state="disabled")
         if self.inference_activate_can_button is not None:
             self.inference_activate_can_button.configure(
                 state="disabled" if running or idle_busy or self._can_activation_running() else "normal"
