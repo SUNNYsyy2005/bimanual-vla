@@ -2835,6 +2835,7 @@ class ExecutionController:
         self.args = args
         self.arm_mode = getattr(args, "arm_mode", "single")
         self.arm_side = getattr(args, "arm_side", "right")
+        self.high_follow_enabled = bool(getattr(args, "high_follow", False))
         self.pipers = piper if isinstance(piper, dict) else {self.arm_side: piper}
         self.piper = next(iter(self.pipers.values()))
         self.robot_enabled: set[str] = set()
@@ -3450,6 +3451,10 @@ class ExecutionController:
                 "command_lookahead_rad": self.trajectory_command_lookahead_rad,
                 "max_tracking_error_rad": self.trajectory_max_tracking_error_rad,
             },
+            "piper_mode": {
+                "move_mode": "MOVE_J",
+                "high_follow_enabled": self.high_follow_enabled,
+            },
         }
 
     @property
@@ -3833,7 +3838,12 @@ class ExecutionController:
             def publish(command: np.ndarray) -> dict[str, Any]:
                 traces: dict[str, dict[str, Any]] = {side: {} for side in sides}
                 for side in sides:
-                    self.pipers[side].ModeCtrl(0x01, 0x01, int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)), 0x00)
+                    self.pipers[side].ModeCtrl(
+                        PIPER_CTRL_MODE_CAN,
+                        PIPER_MOVE_MODE_J,
+                        int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)),
+                        0xAD if self.high_follow_enabled else 0x00,
+                    )
                     traces[side]["mode_ctrl_monotonic"] = time.monotonic()
                 for index, side in enumerate(sides):
                     raw = np.rint(command[index * 7:index * 7 + 6] * RAD_FACTOR).astype(np.int64)
@@ -4337,6 +4347,10 @@ class ExecutionController:
                     else None
                 ),
             },
+            "piper_mode": {
+                "move_mode": "MOVE_J",
+                "high_follow_enabled": self.high_follow_enabled,
+            },
             "external_control_interlock": {
                 "enabled": bool(
                     getattr(self.args, "reject_external_control_streams", False)
@@ -4617,7 +4631,7 @@ class ExecutionController:
             PIPER_CTRL_MODE_CAN,
             PIPER_MOVE_MODE_J,
             int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)),
-            0x00,
+            0xAD if self.high_follow_enabled else 0x00,
         )
         piper.JointCtrl(*map(int, raw_joints))
         piper.GripperCtrl(
@@ -7261,7 +7275,9 @@ class ExecutionController:
                     started_at = time.time()
                     started_monotonic = time.monotonic()
                     piper.ModeCtrl(
-                        0x01, 0x01, int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)), 0x00
+                        0x01, 0x01,
+                        int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)),
+                        0xAD if self.high_follow_enabled else 0x00,
                     )
                     command_pipeline[side]["mode_ctrl_started_at"] = started_at
                     command_pipeline[side][
@@ -7885,6 +7901,7 @@ def return_pipers_to_initial(
     hold_tolerance_rad: float = DEFAULT_ARM_HOLD_TOLERANCE_RAD,
     gripper_tolerance_m: float = DEFAULT_RETURN_GRIPPER_TOLERANCE_M,
     control_gripper: bool = True,
+    high_follow_enabled: bool = False,
     servo_backend: str = "legacy",
     servo_hz: float = DEFAULT_SERVO_HZ,
     on_sample: Callable[[dict[str, Any]], None] | None = None,
@@ -8001,7 +8018,10 @@ def return_pipers_to_initial(
     def send_exact_home() -> None:
         """Leave the firmware with the exact captured target, without lookahead."""
         for side in sides:
-            pipers[side].ModeCtrl(0x01, 0x01, int(speed_pct), 0x00)
+            pipers[side].ModeCtrl(
+                PIPER_CTRL_MODE_CAN, PIPER_MOVE_MODE_J, int(speed_pct),
+                0xAD if high_follow_enabled else 0x00,
+            )
         for index, side in enumerate(sides):
             offset = index * 7
             pipers[side].JointCtrl(
@@ -8123,7 +8143,10 @@ def return_pipers_to_initial(
             )
             previous_gripper = gripper_target.copy()
         for side in sides:
-            pipers[side].ModeCtrl(0x01, 0x01, int(speed_pct), 0x00)
+            pipers[side].ModeCtrl(
+                PIPER_CTRL_MODE_CAN, PIPER_MOVE_MODE_J, int(speed_pct),
+                0xAD if high_follow_enabled else 0x00,
+            )
         for index, side in enumerate(sides):
             offset = index * 7
             pipers[side].JointCtrl(
@@ -8292,6 +8315,7 @@ def move_pipers_to_safe_startup_pose(
         hz=float(getattr(args, "return_hz", DEFAULT_RETURN_HZ)),
         timeout_s=float(getattr(args, "return_timeout_s", DEFAULT_RETURN_TIMEOUT_S)),
         max_feedback_age_s=float(args.max_feedback_age_s),
+        high_follow_enabled=bool(getattr(args, "high_follow", False)),
         servo_backend="ruckig",
         servo_hz=float(getattr(args, "servo_hz", DEFAULT_SERVO_HZ)),
         max_joint_speed_rad_s=float(
@@ -8353,6 +8377,7 @@ def run_return_only(args):
             pipers, home, arm_mode=args.arm_mode,
             speed_pct=args.return_speed_pct, hz=args.return_hz, timeout_s=args.return_timeout_s,
             max_feedback_age_s=args.max_feedback_age_s, servo_backend="ruckig", servo_hz=args.servo_hz,
+            high_follow_enabled=bool(getattr(args, "high_follow", False)),
             max_joint_speed_rad_s=args.trajectory_max_speed_rad_s,
             max_joint_acceleration_rad_s2=args.trajectory_max_acceleration_rad_s2,
             max_joint_jerk_rad_s3=args.trajectory_max_jerk_rad_s3,
@@ -9581,6 +9606,7 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                         getattr(args, "return_timeout_s", DEFAULT_RETURN_TIMEOUT_S)
                     ),
                     max_feedback_age_s=float(args.max_feedback_age_s),
+                    high_follow_enabled=execution.high_follow_enabled,
                     max_gripper_speed_m_s=0.08,
                     max_joint_speed_rad_s=float(
                         getattr(
@@ -9687,6 +9713,12 @@ def main() -> None:
     parser.add_argument("--local-act-device", default=os.environ.get(
         "BIMANUAL_VLA_LOCAL_ACT_DEVICE", "cuda"), help="PyTorch device for local ACT")
     parser.add_argument("--arm-mode", choices=("single", "bimanual"), default="single")
+    parser.add_argument(
+        "--high-follow",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="enable Piper high-follow while retaining MOVE_J mode (default: disabled)",
+    )
     parser.add_argument(
         "--output-mode",
         "--policy-schema",
