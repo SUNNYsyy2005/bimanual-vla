@@ -30,10 +30,8 @@ JOINT_POSITION_NUMERICAL_TOLERANCE_RAD = 1e-7
 # is the active bound at a 100 Hz publication clock, while remaining a normal
 # finite value for Ruckig's numerical routines.
 RUCKIG_UNLIMITED_JERK_RAD_S3 = 10_000.0
-# Keep a target that was projected exactly onto a hard stop a little inside the
-# stop while Ruckig brakes.  The command and hardware limits remain unchanged;
-# this prevents a synchronized trajectory from briefly crossing the stop while
-# turning around at the boundary.
+# Keep targets near hard stops inside by a small margin so synchronized
+# motion does not numerically cross a stop while braking or turning.
 JOINT_BOUNDARY_TARGET_MARGIN_RAD = 0.005
 
 
@@ -253,16 +251,16 @@ class RuckigJointPlanner:
         planning_target = target.copy()
         finite_lower = np.isfinite(self.physical_lower)
         finite_upper = np.isfinite(self.physical_upper)
-        lower_at_stop = finite_lower & np.isclose(
-            target, self.physical_lower, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+        lower_at_stop = finite_lower & (
+            target <= self.physical_lower + JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
-        upper_at_stop = finite_upper & np.isclose(
-            target, self.physical_upper, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+        upper_at_stop = finite_upper & (
+            target >= self.physical_upper - JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
-        planning_target[lower_at_stop] = np.minimum(
+        planning_target[lower_at_stop] = np.maximum(
             target[lower_at_stop], self.physical_lower[lower_at_stop] + JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
-        planning_target[upper_at_stop] = np.maximum(
+        planning_target[upper_at_stop] = np.minimum(
             target[upper_at_stop], self.physical_upper[upper_at_stop] - JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
         self.input.target_position = planning_target.tolist()
