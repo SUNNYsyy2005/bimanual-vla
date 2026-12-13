@@ -7854,11 +7854,12 @@ def return_pipers_to_initial(
     max_tracking_error_rad: float = DEFAULT_TRAJECTORY_MAX_TRACKING_ERROR_RAD,
     hold_tolerance_rad: float = DEFAULT_ARM_HOLD_TOLERANCE_RAD,
     gripper_tolerance_m: float = DEFAULT_RETURN_GRIPPER_TOLERANCE_M,
+    control_gripper: bool = True,
     servo_backend: str = "legacy",
     servo_hz: float = DEFAULT_SERVO_HZ,
     on_sample: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Move all commanded arms back to their captured startup pose safely."""
+    """Move arms back to a captured pose, optionally leaving grippers untouched."""
     if arm_mode not in {"single", "bimanual"}:
         raise ValueError(f"unsupported arm_mode for return: {arm_mode!r}")
     expected_sides = {"left", "right"} if arm_mode == "bimanual" else None
@@ -7979,13 +7980,14 @@ def return_pipers_to_initial(
                     for value in home[offset : offset + 6]
                 ]
             )
-        for index, side in enumerate(sides):
-            pipers[side].GripperCtrl(
-                int(round(float(home[index * 7 + 6]) * GRIPPER_FACTOR)),
-                1000,
-                0x01,
-                0,
-            )
+        if control_gripper:
+            for index, side in enumerate(sides):
+                pipers[side].GripperCtrl(
+                    int(round(float(home[index * 7 + 6]) * GRIPPER_FACTOR)),
+                    1000,
+                    0x01,
+                    0,
+                )
 
     while time.monotonic() - started < float(timeout_s):
         tick = time.monotonic()
@@ -8016,8 +8018,12 @@ def return_pipers_to_initial(
         # arrived, a stalled opening completes the return as gripper contact
         # instead of resending a closing force until the timeout.
         arms_arrived = trajectory_settled and joint_error <= float(hold_tolerance_rad)
-        gripper_command_arrived = np.max(np.abs(previous_gripper-home[gripper_indices])) <= 1e-5
-        if arms_arrived and gripper_command_arrived and gripper_error > float(gripper_tolerance_m):
+        gripper_command_arrived = (
+            not control_gripper
+            or np.max(np.abs(previous_gripper-home[gripper_indices])) <= 1e-5
+        )
+        if (control_gripper and arms_arrived and gripper_command_arrived
+                and gripper_error > float(gripper_tolerance_m)):
             opening = current[gripper_indices]
             if (gripper_stall_reference is None
                     or np.max(np.abs(opening-gripper_stall_reference)) > .0001):
@@ -8032,7 +8038,8 @@ def return_pipers_to_initial(
         else:
             gripper_stall_since = gripper_stall_reference = None
         if (trajectory_settled and joint_error <= float(hold_tolerance_rad)
-                and (gripper_contact or gripper_error <= float(gripper_tolerance_m))):
+                and (not control_gripper or gripper_contact
+                     or gripper_error <= float(gripper_tolerance_m))):
             send_exact_home()
             sent += 1
             time.sleep(min(0.15, 2.0 * period))
@@ -8052,13 +8059,15 @@ def return_pipers_to_initial(
                 np.max(np.abs(final[gripper_indices] - home[gripper_indices]))
             )
             if joint_error <= float(hold_tolerance_rad) and (
-                    gripper_contact or gripper_error <= float(gripper_tolerance_m)):
+                    not control_gripper or gripper_contact
+                    or gripper_error <= float(gripper_tolerance_m)):
                 return {
                     "returned": True,
                     "elapsed_s": time.monotonic() - started,
                     "sent_commands": sent,
                     "joint_error_rad": joint_error,
                     "gripper_error_m": gripper_error,
+                    "gripper_controlled": bool(control_gripper),
                     "gripper_contact": gripper_contact,
                 }
             current = final
@@ -8074,14 +8083,15 @@ def return_pipers_to_initial(
             shaped[joint_indices] = shaper.update(current[joint_indices])
         else:
             shaped, _ = shaper.update(current, home, dt)
-        gripper_target = rate_limit_grippers(
-            current[gripper_indices],
-            home[gripper_indices],
-            max_speed_m_s=max_gripper_speed_m_s,
-            dt=dt,
-            previous_target_m=previous_gripper,
-        )
-        previous_gripper = gripper_target.copy()
+        if control_gripper:
+            gripper_target = rate_limit_grippers(
+                current[gripper_indices],
+                home[gripper_indices],
+                max_speed_m_s=max_gripper_speed_m_s,
+                dt=dt,
+                previous_target_m=previous_gripper,
+            )
+            previous_gripper = gripper_target.copy()
         for side in sides:
             pipers[side].ModeCtrl(0x01, 0x01, int(speed_pct), 0x00)
         for index, side in enumerate(sides):
@@ -8089,13 +8099,14 @@ def return_pipers_to_initial(
             pipers[side].JointCtrl(
                 *[int(round(float(value) * RAD_FACTOR)) for value in shaped[offset : offset + 6]]
             )
-        for index, side in enumerate(sides):
-            pipers[side].GripperCtrl(
-                int(round(float(gripper_target[index]) * GRIPPER_FACTOR)),
-                1000,
-                0x01,
-                0,
-            )
+        if control_gripper:
+            for index, side in enumerate(sides):
+                pipers[side].GripperCtrl(
+                    int(round(float(gripper_target[index]) * GRIPPER_FACTOR)),
+                    1000,
+                    0x01,
+                    0,
+                )
         sent += 1
         if servo_backend == "ruckig":
             next_tick += period
@@ -8221,6 +8232,8 @@ def move_pipers_to_safe_startup_pose(
         arm_side=args.arm_side,
         joint_margin_rad=NATIVE_STARTUP_MARGIN_RAD if native else 0.,
     )
+    if clipped:
+        logging.warning("EEF startup target clipped to driver limits: %s", clipped)
     recover_return_faults(pipers, driver_enable_status_dict)
     if controller is None:
         controller = ExecutionController(pipers, args)
@@ -8236,7 +8249,7 @@ def move_pipers_to_safe_startup_pose(
         controller._enable_robot(side, pipers[side], hold_qpos)
     wait_for_return_stationary(pipers, args)
     logging.info(
-        "EEF startup safe pose: moving to clipped target%s",
+        "EEF startup safe pose: moving arm joints to clipped target%s; gripper unchanged",
         " (limits clipped)" if clipped else "",
     )
     if native:
@@ -8270,6 +8283,7 @@ def move_pipers_to_safe_startup_pose(
         hold_tolerance_rad=arrival_tolerance,
         gripper_tolerance_m=float(getattr(args, "return_gripper_tolerance_m",
                                           DEFAULT_RETURN_GRIPPER_TOLERANCE_M)),
+        control_gripper=False,
     )
     wait_for_return_stationary(pipers, args)
     if native:
