@@ -25,6 +25,16 @@ import numpy as np
 # 1e-7 rad is ~0.00000573 degrees: < 1/170 of Piper's 0.001-degree
 # command quantum. Keep q/v/a intact instead of clipping generated states.
 JOINT_POSITION_NUMERICAL_TOLERANCE_RAD = 1e-7
+# Ruckig needs a finite positive jerk value even when the user disables the
+# jerk constraint.  This is high enough that the configured acceleration limit
+# is the active bound at a 100 Hz publication clock, while remaining a normal
+# finite value for Ruckig's numerical routines.
+RUCKIG_UNLIMITED_JERK_RAD_S3 = 10_000.0
+# Keep a target that was projected exactly onto a hard stop a little inside the
+# stop while Ruckig brakes.  The command and hardware limits remain unchanged;
+# this prevents a synchronized trajectory from briefly crossing the stop while
+# turning around at the boundary.
+JOINT_BOUNDARY_TARGET_MARGIN_RAD = 0.005
 
 
 class ServoError(RuntimeError):
@@ -56,10 +66,11 @@ class ServoConfig:
     max_gripper_velocity: float = 0.08
     follow_waypoint_velocity: bool = False
     independent_arms: bool = False
+    jerk_limit_enabled: bool = True
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if name in {"follow_waypoint_velocity", "independent_arms"}:
+            if name in {"follow_waypoint_velocity", "independent_arms", "jerk_limit_enabled"}:
                 continue
             if not math.isfinite(float(value)) or float(value) <= 0:
                 raise ValueError(f"servo {name} must be finite and positive")
@@ -117,7 +128,9 @@ class RuckigJointPlanner:
         self.input.current_acceleration = self.acceleration.tolist()
         self.input.max_velocity = [config.max_velocity] * len(self.position)
         self.input.max_acceleration = [config.max_acceleration] * len(self.position)
-        self.input.max_jerk = [config.max_jerk] * len(self.position)
+        self._max_jerk = (config.max_jerk if config.jerk_limit_enabled
+                          else RUCKIG_UNLIMITED_JERK_RAD_S3)
+        self.input.max_jerk = [self._max_jerk] * len(self.position)
         self.input.synchronization = ruckig.Synchronization.Time
         self.input.duration_discretization = ruckig.DurationDiscretization.Discrete
         self.target = self.position.copy()
@@ -207,9 +220,24 @@ class RuckigJointPlanner:
         # limits. Restore the configured limits for every fresh target.
         self.input.max_velocity = [self.config.max_velocity] * len(target)
         self.input.max_acceleration = [self.config.max_acceleration] * len(target)
-        self.input.max_jerk = [self.config.max_jerk] * len(target)
+        self.input.max_jerk = [self._max_jerk] * len(target)
         self.input.control_interface = self._ruckig.ControlInterface.Position
-        self.input.target_position = target.tolist()
+        planning_target = target.copy()
+        finite_lower = np.isfinite(self.lower)
+        finite_upper = np.isfinite(self.upper)
+        lower_at_stop = finite_lower & np.isclose(
+            target, self.lower, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+        )
+        upper_at_stop = finite_upper & np.isclose(
+            target, self.upper, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+        )
+        planning_target[lower_at_stop] = np.minimum(
+            target[lower_at_stop], self.lower[lower_at_stop] + JOINT_BOUNDARY_TARGET_MARGIN_RAD
+        )
+        planning_target[upper_at_stop] = np.maximum(
+            target[upper_at_stop], self.upper[upper_at_stop] - JOINT_BOUNDARY_TARGET_MARGIN_RAD
+        )
+        self.input.target_position = planning_target.tolist()
         self.input.target_velocity = terminal_velocity.tolist()
         self.input.target_acceleration = [0.0] * len(target)
         # A legal endpoint and a bounded terminal speed do not guarantee a
@@ -239,7 +267,7 @@ class RuckigJointPlanner:
             )
             self.input.max_velocity = [min(self.config.max_velocity, 0.60)] * len(target)
             self.input.max_acceleration = [min(self.config.max_acceleration, 3.0)] * len(target)
-            self.input.max_jerk = [min(self.config.max_jerk, 20.0)] * len(target)
+            self.input.max_jerk = [min(self._max_jerk, 20.0)] * len(target)
             try:
                 self._checked_trajectory = self._check_planned_bounds()
             except ServoError:
@@ -305,7 +333,9 @@ class RuckigJointPlanner:
 
     def metrics(self) -> dict[str, Any]:
         return {"position": self.position.tolist(), "velocity": self.velocity.tolist(),
-                "acceleration": self.acceleration.tolist(), "braking": self.braking}
+                "acceleration": self.acceleration.tolist(), "braking": self.braking,
+                "jerk_limit_enabled": self.config.jerk_limit_enabled,
+                "max_jerk_rad_s3": self._max_jerk}
 
 
 class IndependentArmJointPlanner:
@@ -387,7 +417,10 @@ class IndependentArmJointPlanner:
     def metrics(self):
         return dict(position=self.position.tolist(), velocity=self.velocity.tolist(),
                     acceleration=self.acceleration.tolist(), braking=self.braking,
-                    synchronization="per_arm")
+                    synchronization="per_arm",
+                    jerk_limit_enabled=self.config.jerk_limit_enabled,
+                    max_jerk_rad_s3=(self.config.max_jerk if self.config.jerk_limit_enabled
+                                      else RUCKIG_UNLIMITED_JERK_RAD_S3))
 
 
 class RuckigJointServo(RuckigJointPlanner):

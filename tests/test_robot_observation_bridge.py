@@ -1328,12 +1328,12 @@ class TargetSafetyTest(unittest.TestCase):
         from bimanual_vla.deployment.client import DEFAULT_JOINT_LIMIT_TOLERANCE_RAD
         target = self.qpos.copy()
         target[6] = .5
-        for value in (-.07312, -.1):
+        for value in (-.07312, -.12):
             target[1] = value
             joints, _ = build_checked_joint_target(self.qpos, target,
                 max_joint_step_rad=2., joint_limit_tolerance_rad=DEFAULT_JOINT_LIMIT_TOLERANCE_RAD)
             self.assertEqual(joints[1], 0.)
-        target[1] = -.101
+        target[1] = -.121
         with self.assertRaisesRegex(ExecutionBlocked, 'joint2 target'):
             build_checked_joint_target(self.qpos, target, max_joint_step_rad=2.,
                 joint_limit_tolerance_rad=DEFAULT_JOINT_LIMIT_TOLERANCE_RAD)

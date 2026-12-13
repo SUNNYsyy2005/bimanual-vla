@@ -2410,16 +2410,32 @@ class CollectorGUI:
             ("Reference output frequency", self.inference_servo_hz_var, "Hz"),
             ("Maximum speed", self.inference_joint_max_speed_var, "rad/s"),
             ("Maximum acceleration", self.inference_joint_max_acceleration_var, "rad/s²"),
-            ("Maximum jerk", self.inference_joint_max_jerk_var, "rad/s³"),
         )):
             ttk.Label(ruckig_panel, text=label).grid(row=row, column=0, sticky="w", pady=3)
             ttk.Label(ruckig_panel, text=unit).grid(row=row, column=1, sticky="e", padx=7)
             entry = ttk.Entry(ruckig_panel, textvariable=variable, width=9)
             entry.grid(row=row, column=2, sticky="e")
             enable_when(entry, (self.inference_trajectory_shaping_var, True))
+        ruckig_jerk_check = ttk.Checkbutton(
+            ruckig_panel, text="Jerk limit", variable=self.inference_joint_jerk_limit_var
+        )
+        ruckig_jerk_check.grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Label(ruckig_panel, text="rad/s³", foreground="#68707d").grid(
+            row=3, column=1, sticky="e", padx=7
+        )
+        ruckig_jerk_entry = ttk.Entry(
+            ruckig_panel, textvariable=self.inference_joint_max_jerk_var, width=9
+        )
+        ruckig_jerk_entry.grid(row=3, column=2, sticky="e")
+        enable_when(ruckig_jerk_check, (self.inference_trajectory_shaping_var, True))
+        enable_when(
+            ruckig_jerk_entry,
+            (self.inference_trajectory_shaping_var, True),
+            (self.inference_joint_jerk_limit_var, True),
+        )
         ttk.Label(ruckig_panel, text=f"Piper firmware speed: {DEFAULT_INFERENCE_SPEED_PCT}%.\n"
                   "Policy targets → continuous position references.\n"
-                  "Planner limits speed, acceleration and jerk;\n"
+                  "Planner limits speed and acceleration; jerk is optional.\n"
                   "Piper tracks commands. Feedback deviation is monitored.\n"
                   "Trained joint RTC uses the planned trajectory as its prefix.",
                   foreground="#68707d", justify="left").grid(
@@ -3878,7 +3894,8 @@ class CollectorGUI:
             joint_max_acceleration = numeric_setting(self.inference_joint_max_acceleration_var,
                 ruckig or (legacy and self.inference_joint_acceleration_limit_var.get()), 3.0, float)
             joint_max_jerk = numeric_setting(self.inference_joint_max_jerk_var,
-                ruckig or (legacy and self.inference_joint_jerk_limit_var.get()), 20.0, float)
+                (ruckig and self.inference_joint_jerk_limit_var.get())
+                or (legacy and self.inference_joint_jerk_limit_var.get()), 20.0, float)
             joint_tracking_time = numeric_setting(self.inference_joint_tracking_time_var,
                 legacy and self.inference_joint_tracking_var.get(), 0.25, float)
             joint_lookahead_rad = numeric_setting(self.inference_joint_lookahead_rad_var,

@@ -166,7 +166,10 @@ MAX_CONSECUTIVE_IK_GOAL_ABANDONS = 2
 # A closed Piper gripper may stall a few millimetres from its startup reading
 # (or report slightly negative opening); that still counts as returned.
 DEFAULT_RETURN_GRIPPER_TOLERANCE_M = 0.003
-DEFAULT_JOINT_LIMIT_TOLERANCE_RAD = 0.10
+# Joint policy chunks occasionally overshoot Piper's hard stops by about
+# 0.10 rad (right J3 reached +0.10051 rad on 2026-12-13). Accept only this
+# bounded prediction margin, then project the commanded target to the limit.
+DEFAULT_JOINT_LIMIT_TOLERANCE_RAD = 0.12
 DEFAULT_TRAJECTORY_SMOOTHING_CUTOFF_HZ = 3.0
 DEFAULT_TRAJECTORY_TRACKING_TIME_CONSTANT_S = 0.25
 DEFAULT_TRAJECTORY_COMMAND_LOOKAHEAD_RAD = 0.02
@@ -2772,6 +2775,7 @@ def build_checked_joint_target(
     gripper_range_tolerance: float = DEFAULT_GRIPPER_RANGE_TOLERANCE,
     gripper_semantics: str = GRIPPER_OPENING_FRACTION,
     joint_limits: np.ndarray | None = None,
+    projected_joint_indices: list[int] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Validate absolute joints + opening fraction and return Piper units in SI."""
     qpos = np.asarray(qpos, dtype=np.float64)
@@ -2794,6 +2798,8 @@ def build_checked_joint_target(
             )
         # Project bounded model prediction overshoot onto the legal target
         # range before planning. This tolerance never expands command bounds.
+        if projected_joint_indices is not None and value != float(np.clip(value, bounds[0], bounds[1])):
+            projected_joint_indices.append(index - 1)
         checked_joints[index - 1] = np.clip(value, bounds[0], bounds[1])
     opening_fraction = _opening_fraction(
         action[6],
@@ -3098,7 +3104,9 @@ class ExecutionController:
             if not math.isfinite(value) or value < 0:
                 raise ValueError("tracking lag windows and IK target lead must be finite and non-negative")
         # (command_monotonic, {side: (commanded joints, policy EEF target)})
-        self._tracking_lag_history: deque[tuple[float, dict[str, tuple[Any, Any]]]] = deque(maxlen=32)
+        self._tracking_lag_history: deque[
+            tuple[float, dict[str, tuple[Any, Any, frozenset[int]]]]
+        ] = deque(maxlen=32)
         self.tracking_lag_last_feedback_at = None
         self.tracking_lag_settle_cycles = 0
         self.tracking_lag_settle_joints = None
@@ -3426,7 +3434,8 @@ class ExecutionController:
                 "passes": 2,
             },
             "trajectory_shaper": {
-                "enabled": self.trajectory_shaping and self.servo_backend == "legacy",
+                "enabled": bool(self.trajectory_shaping),
+                "backend": self.servo_backend,
                 "lowpass_enabled": self.trajectory_lowpass,
                 "tracking_enabled": self.trajectory_tracking,
                 "speed_limit_enabled": self.trajectory_speed_limit,
@@ -3541,6 +3550,7 @@ class ExecutionController:
             max_acceleration=self.trajectory_max_acceleration_rad_s2,
             max_jerk=self.trajectory_max_jerk_rad_s3,
             max_tracking_error=self.trajectory_max_tracking_error_rad,
+            jerk_limit_enabled=self.trajectory_jerk_limit,
             target_timeout_s=float(getattr(self.args, "servo_target_timeout_s", 0.15)),
             follow_waypoint_velocity=bool(getattr(self.args, "servo_waypoint_velocity", False)),
             independent_arms=(self._local_ik_delivery
@@ -4304,7 +4314,8 @@ class ExecutionController:
                 "backend": self.servo_backend, "configured_hz": self._servo_config().hz,
             }),
             "trajectory_shaper": {
-                "enabled": self.trajectory_shaping and self.servo_backend == "legacy",
+                "enabled": bool(self.trajectory_shaping),
+                "backend": self.servo_backend,
                 "lowpass_enabled": self.trajectory_lowpass,
                 "tracking_enabled": self.trajectory_tracking,
                 "speed_limit_enabled": self.trajectory_speed_limit,
@@ -5918,19 +5929,26 @@ class ExecutionController:
 
         Returns (joint error or None, position error, rotation error, exempt sides).
         """
-        snapshot: dict[str, tuple[Any, Any]] = {}
+        snapshot: dict[str, tuple[Any, Any, frozenset[int]]] = {}
         exempt: list[str] = []
         for side in current_sides:
             issued = pending["sides"][side]
             issued = issued if isinstance(issued, dict) else {}
             joints = np.asarray(issued.get("commanded_joints_rad"), dtype=float)
             target = np.asarray(issued.get("policy_eef_target"), dtype=float)
+            projected = issued.get("joint_limit_projected_indices", ())
+            if not isinstance(projected, (list, tuple, set, frozenset)):
+                projected = ()
+            projected = frozenset(
+                int(index) for index in projected if isinstance(index, (int, np.integer)) and 0 <= int(index) < 6
+            )
             if (issued.get("ik_diagnostics") or {}).get("selection_method") == "best_effort_hold":
                 exempt.append(side)
             snapshot[side] = (
                 joints.copy() if joints.shape == (6,) and np.isfinite(joints).all() else None,
                 target.copy() if (protocol.schema == "delivery" and target.shape == (10,)
                                   and np.isfinite(target).all()) else None,
+                projected,
             )
         command_monotonic = self._finite_timing_value(pending.get("command_monotonic"))
         if command_monotonic is None:
@@ -5957,9 +5975,18 @@ class ExecutionController:
             pose_candidates: list[tuple[float, float]] = []
             for issued_at, entry in history:
                 age = command_monotonic - issued_at
-                joints, target = entry.get(side, (None, None))
+                values = entry.get(side, (None, None, frozenset()))
+                if len(values) == 2:  # old in-memory telemetry shape
+                    joints, target = values
+                    projected = frozenset()
+                else:
+                    joints, target, projected = values
                 if joints is not None and age <= self.tracking_joint_lag_window_s + 1e-9:
-                    joint_candidates.append(float(np.max(np.abs(measured_joints - joints))))
+                    errors = np.abs(measured_joints - joints)
+                    if projected:
+                        errors = np.delete(errors, sorted(projected))
+                    if errors.size:
+                        joint_candidates.append(float(np.max(errors)))
                 if (target is not None and side not in exempt
                         and age <= self.tracking_reference_lag_window_s + 1e-9):
                     if measured_rotation is None:
@@ -7027,6 +7054,7 @@ class ExecutionController:
                         queued.absolute_target[index * 7 : (index + 1) * 7],
                         dtype=np.float64,
                     )
+                    projected_joint_indices: list[int] = []
                     target_joints, target_gripper_m = build_checked_joint_target(
                         qpos_slice,
                         target,
@@ -7051,6 +7079,7 @@ class ExecutionController:
                             )
                         ),
                         gripper_semantics=protocol.gripper_semantics,
+                        projected_joint_indices=projected_joint_indices,
                     )
                     prepared[side] = (target_joints, target_gripper_m)
                     command_pipeline[side] = {
@@ -7063,6 +7092,7 @@ class ExecutionController:
                         "pre_ik_eef_target": None,
                         "full_ik_solution_joints_rad": None,
                         "commanded_joints_rad": target_joints.tolist(),
+                        "joint_limit_projected_indices": projected_joint_indices,
                         "commanded_gripper_m": float(target_gripper_m),
                         "ik_rate_limited": None,
                         "ik_diagnostics": None,
@@ -9865,7 +9895,7 @@ def main() -> None:
         ("trajectory-tracking", "second-order joint reference tracking"),
         ("trajectory-speed-limit", "joint shaper speed limit"),
         ("trajectory-acceleration-limit", "joint shaper acceleration limit"),
-        ("trajectory-jerk-limit", "joint shaper jerk limit"),
+        ("trajectory-jerk-limit", "joint planner jerk limit"),
         ("trajectory-lookahead", "velocity-based joint command lookahead"),
     ):
         parser.add_argument(
@@ -10100,7 +10130,7 @@ def main() -> None:
         "--joint-limit-tolerance-rad",
         type=float,
         default=DEFAULT_JOINT_LIMIT_TOLERANCE_RAD,
-        help="project model target overshoot within this margin onto joint limits before planning (default 0.10 rad)",
+        help="project model target overshoot within this margin onto joint limits before planning (default 0.12 rad)",
     )
     parser.add_argument(
         "--max-joint-gripper-step",
