@@ -34,6 +34,23 @@ def normalize_ema(params, ema_params, trainable_filter):
     return nnx.State.merge(params.filter(nnx.Not(trainable_filter)), trainable)
 
 
+def _replace_train_state(state, **changes):
+    """Replace fields without revalidating JAX's abstract resume template.
+
+    OpenPI builds a TrainState containing ShapeDtypeStruct leaves while tracing
+    a full-state restore. Recent jaxtyping rejects that abstract ``step`` value
+    when dataclasses.replace calls the checked constructor, even though the
+    template is valid for Orbax restore. Keep ordinary concrete states on the
+    normal checked path.
+    """
+    if not isinstance(getattr(state, "step", None), jax.ShapeDtypeStruct):
+        return dataclasses.replace(state, **changes)
+    clone = object.__new__(type(state))
+    for field in dataclasses.fields(state):
+        object.__setattr__(clone, field.name, changes.get(field.name, getattr(state, field.name)))
+    return clone
+
+
 def update_ema(params, ema_params, trainable_filter, decay):
     if not 0 <= decay < 1:
         raise ValueError("EMA decay must be in [0, 1)")
@@ -63,7 +80,7 @@ def install_training_ema(module, config):
     def normalize(state):
         if state.ema_decay is None:
             return state
-        return dataclasses.replace(state, ema_params=normalize_ema(
+        return _replace_train_state(state, ema_params=normalize_ema(
             state.params, state.ema_params, config.trainable_filter))
 
     @functools.wraps(original_init)
