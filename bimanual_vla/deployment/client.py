@@ -3561,6 +3561,7 @@ class ExecutionController:
             independent_arms=(self._local_ik_delivery
                               and bool(getattr(self.args, "ik_independent_arms", True))),
             max_gripper_velocity=gripper_speed,
+            initial_position_limit_tolerance_rad=IK_FEEDBACK_LIMIT_TOLERANCE_RAD,
         )
 
     def close_servo(self) -> bool:

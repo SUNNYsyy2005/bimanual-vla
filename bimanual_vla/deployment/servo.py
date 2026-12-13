@@ -67,6 +67,7 @@ class ServoConfig:
     follow_waypoint_velocity: bool = False
     independent_arms: bool = False
     jerk_limit_enabled: bool = True
+    initial_position_limit_tolerance_rad: float = JOINT_POSITION_NUMERICAL_TOLERANCE_RAD
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
@@ -109,14 +110,29 @@ class RuckigJointPlanner:
             raise ServoError("Ruckig servo requires ruckig==0.12.2 in the robot Conda environment") from exc
         self._ruckig = ruckig
         self.config = config
-        self.lower = np.asarray(lower, dtype=np.float64)
-        self.upper = np.asarray(upper, dtype=np.float64)
+        self.physical_lower = np.asarray(lower, dtype=np.float64).copy()
+        self.physical_upper = np.asarray(upper, dtype=np.float64).copy()
         self.position = np.asarray(initial, dtype=np.float64).copy()
-        if self.position.ndim != 1 or self.lower.shape != self.position.shape or self.upper.shape != self.position.shape:
+        if (self.position.ndim != 1 or self.physical_lower.shape != self.position.shape
+                or self.physical_upper.shape != self.position.shape):
             raise ValueError("servo initial/lower/upper must be matching joint vectors")
-        if (not np.isfinite(self.position).all() or np.isnan(self.lower).any()
-                or np.isnan(self.upper).any() or np.any(self.lower > self.upper)):
+        if (not np.isfinite(self.position).all() or np.isnan(self.physical_lower).any()
+                or np.isnan(self.physical_upper).any()
+                or np.any(self.physical_lower > self.physical_upper)):
             raise ValueError("invalid servo state or bounds")
+        excess = np.maximum(self.physical_lower - self.position,
+                            self.position - self.physical_upper)
+        if float(np.max(excess)) > config.initial_position_limit_tolerance_rad:
+            raise ServoError(
+                "initial state exceeds physical position bounds beyond measured-pose tolerance: "
+                f"max_excess={float(np.max(excess)):.9f}rad "
+                f"tolerance={config.initial_position_limit_tolerance_rad:.9f}rad"
+            )
+        # Feedback can sit slightly outside a nominal stop because of Piper's
+        # encoder zero offset. Keep that measured start as the planner bound so
+        # Ruckig can move it back inward without clipping or rejecting it.
+        self.lower = np.minimum(self.physical_lower, self.position)
+        self.upper = np.maximum(self.physical_upper, self.position)
         self._check_bounds(self.position, stage="initial state")
         self.velocity = np.zeros_like(self.position)
         self.acceleration = np.zeros_like(self.position)
@@ -133,7 +149,7 @@ class RuckigJointPlanner:
         self.input.max_jerk = [self._max_jerk] * len(self.position)
         self.input.synchronization = ruckig.Synchronization.Time
         self.input.duration_discretization = ruckig.DurationDiscretization.Discrete
-        self.target = self.position.copy()
+        self.target = np.clip(self.position, self.physical_lower, self.physical_upper)
         self.retarget(self.target)
         self.braking = False
 
@@ -148,6 +164,18 @@ class RuckigJointPlanner:
                              f"q={position[index]:.9f}rad "
                              f"bounds=[{self.lower[index]:.9f}, {self.upper[index]:.9f}] "
                              f"numerical_tolerance={tolerance:.1e}rad")
+
+    def _check_target_bounds(self, position: np.ndarray, *, stage: str = "target") -> None:
+        position = np.asarray(position, dtype=np.float64)
+        invalid = (~np.isfinite(position)
+                   | (position < self.physical_lower - JOINT_POSITION_NUMERICAL_TOLERANCE_RAD)
+                   | (position > self.physical_upper + JOINT_POSITION_NUMERICAL_TOLERANCE_RAD))
+        if invalid.any():
+            index = int(np.flatnonzero(invalid)[0])
+            raise ServoError(f"{stage} exceeds physical position bounds: "
+                             f"joint={index + 1} q={position[index]:.9f}rad "
+                             f"bounds=[{self.physical_lower[index]:.9f}, "
+                             f"{self.physical_upper[index]:.9f}]")
 
     def _check_planned_bounds(self):
         trajectory = self._ruckig.Trajectory(len(self.position))
@@ -190,12 +218,12 @@ class RuckigJointPlanner:
         target = np.asarray(position, dtype=np.float64)
         if target.shape != self.position.shape:
             raise ServoError("servo target dimensions changed")
-        self._check_bounds(target, stage="target")
+        self._check_target_bounds(target)
         terminal_velocity = np.zeros_like(target) if velocity is None else np.asarray(velocity, dtype=np.float64)
         if terminal_velocity.shape != target.shape or not np.isfinite(terminal_velocity).all():
             raise ServoError("invalid servo terminal velocity")
         # Avoid a nonzero terminal speed towards a nearby mechanical stop.
-        distance = np.minimum(target - self.lower, self.upper - target)
+        distance = np.minimum(target - self.physical_lower, self.physical_upper - target)
         # Keep the endpoint approach envelope conservative even when the
         # normal trajectory limits are raised for the new dataset.  A target
         # close to a hard stop must never arrive with a speed that leaves no
@@ -212,8 +240,8 @@ class RuckigJointPlanner:
         # stopped endpoint for a short nearby move.  This prevents Ruckig from
         # choosing a nonzero terminal speed that can first overshoot the stop
         # during its synchronized initial segment.
-        at_boundary = ((self.position <= self.lower + JOINT_POSITION_NUMERICAL_TOLERANCE_RAD)
-                       | (self.position >= self.upper - JOINT_POSITION_NUMERICAL_TOLERANCE_RAD))
+        at_boundary = ((self.position <= self.physical_lower + JOINT_POSITION_NUMERICAL_TOLERANCE_RAD)
+                       | (self.position >= self.physical_upper - JOINT_POSITION_NUMERICAL_TOLERANCE_RAD))
         limit = np.where(at_boundary & (distance < 0.05), 0.0, limit)
         terminal_velocity = np.clip(terminal_velocity, -limit, limit)
         # A previous short-bridge fallback may have lowered the Ruckig input
@@ -223,19 +251,19 @@ class RuckigJointPlanner:
         self.input.max_jerk = [self._max_jerk] * len(target)
         self.input.control_interface = self._ruckig.ControlInterface.Position
         planning_target = target.copy()
-        finite_lower = np.isfinite(self.lower)
-        finite_upper = np.isfinite(self.upper)
+        finite_lower = np.isfinite(self.physical_lower)
+        finite_upper = np.isfinite(self.physical_upper)
         lower_at_stop = finite_lower & np.isclose(
-            target, self.lower, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+            target, self.physical_lower, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
         )
         upper_at_stop = finite_upper & np.isclose(
-            target, self.upper, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
+            target, self.physical_upper, atol=JOINT_POSITION_NUMERICAL_TOLERANCE_RAD, rtol=0.0
         )
         planning_target[lower_at_stop] = np.minimum(
-            target[lower_at_stop], self.lower[lower_at_stop] + JOINT_BOUNDARY_TARGET_MARGIN_RAD
+            target[lower_at_stop], self.physical_lower[lower_at_stop] + JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
         planning_target[upper_at_stop] = np.maximum(
-            target[upper_at_stop], self.upper[upper_at_stop] - JOINT_BOUNDARY_TARGET_MARGIN_RAD
+            target[upper_at_stop], self.physical_upper[upper_at_stop] - JOINT_BOUNDARY_TARGET_MARGIN_RAD
         )
         self.input.target_position = planning_target.tolist()
         self.input.target_velocity = terminal_velocity.tolist()
@@ -387,7 +415,7 @@ class IndependentArmJointPlanner:
         # Validate both endpoints before mutating either planner. Planning
         # failures leave generated q/v/a untouched and are fatal to the writer.
         for index, arm in enumerate(self.arms):
-            arm._check_bounds(target[index*6:index*6+6], stage=f"arm {index} target")
+            arm._check_target_bounds(target[index*6:index*6+6], stage=f"arm {index} target")
         for index, arm in enumerate(self.arms):
             try:
                 arm.retarget(target[index*6:index*6+6], speed[index*6:index*6+6])
