@@ -1266,10 +1266,7 @@ class CollectorGUI:
             value=bool(self.gui_preferences.get("inference_camera_preview", False))
         )
         self.inference_mit_mode_var = tk.BooleanVar(
-            value=bool(self.gui_preferences.get(
-                "inference_mit_mode_enabled",
-                self.gui_preferences.get("inference_high_follow_enabled", False),
-            ))
+            value=bool(self.gui_preferences.get("inference_mit_mode_enabled", False))
         )
         self.inference_send_policy_telemetry_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("inference_send_policy_telemetry", True))

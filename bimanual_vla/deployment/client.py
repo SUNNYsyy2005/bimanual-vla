@@ -2835,7 +2835,7 @@ class ExecutionController:
         self.args = args
         self.arm_mode = getattr(args, "arm_mode", "single")
         self.arm_side = getattr(args, "arm_side", "right")
-        self.mit_mode_enabled = bool(getattr(args, "mit_mode", getattr(args, "high_follow", False)))
+        self.mit_mode_enabled = bool(getattr(args, "mit_mode", False))
         self.pipers = piper if isinstance(piper, dict) else {self.arm_side: piper}
         self.piper = next(iter(self.pipers.values()))
         self.robot_enabled: set[str] = set()
@@ -8316,7 +8316,7 @@ def move_pipers_to_safe_startup_pose(
         hz=float(getattr(args, "return_hz", DEFAULT_RETURN_HZ)),
         timeout_s=float(getattr(args, "return_timeout_s", DEFAULT_RETURN_TIMEOUT_S)),
         max_feedback_age_s=float(args.max_feedback_age_s),
-        mit_mode_enabled=bool(getattr(args, "mit_mode", getattr(args, "high_follow", False))),
+        mit_mode_enabled=bool(getattr(args, "mit_mode", False)),
         servo_backend="ruckig",
         servo_hz=float(getattr(args, "servo_hz", DEFAULT_SERVO_HZ)),
         max_joint_speed_rad_s=float(
@@ -8378,7 +8378,7 @@ def run_return_only(args):
             pipers, home, arm_mode=args.arm_mode,
             speed_pct=args.return_speed_pct, hz=args.return_hz, timeout_s=args.return_timeout_s,
             max_feedback_age_s=args.max_feedback_age_s, servo_backend="ruckig", servo_hz=args.servo_hz,
-            mit_mode_enabled=bool(getattr(args, "mit_mode", getattr(args, "high_follow", False))),
+            mit_mode_enabled=bool(getattr(args, "mit_mode", False)),
             max_joint_speed_rad_s=args.trajectory_max_speed_rad_s,
             max_joint_acceleration_rad_s2=args.trajectory_max_acceleration_rad_s2,
             max_joint_jerk_rad_s3=args.trajectory_max_jerk_rad_s3,
@@ -9716,11 +9716,10 @@ def main() -> None:
     parser.add_argument("--arm-mode", choices=("single", "bimanual"), default="single")
     parser.add_argument(
         "--mit-mode",
-        "--high-follow",
         action=argparse.BooleanOptionalAction,
         default=False,
         dest="mit_mode",
-        help="set Piper ModeCtrl is_mit_mode=0xAD while retaining MOVE_J (legacy alias: --high-follow; default: disabled)",
+        help="set Piper ModeCtrl is_mit_mode=0xAD while retaining MOVE_J (default: disabled)",
     )
     parser.add_argument(
         "--output-mode",
