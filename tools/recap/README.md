@@ -1,5 +1,7 @@
 # RECAP 独立环境与合成数据训练检查
 
+真实数据的价值模型单独训练与视频／曲线核验见 [Value-only RECAP validation](../../docs/RECAP_VALUE_VALIDATION.md)。
+
 本目录提供 RLinf RECAP 的四阶段检查：回报计算、价值模型 SFT、优势标注、CFG 策略训练，以及 checkpoint 恢复与保存后推理。使用独立 Conda 环境、源码副本和输出目录，Dashboard 的 Python 环境不参与安装。
 
 ## 已部署路径
