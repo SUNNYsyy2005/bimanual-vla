@@ -713,11 +713,12 @@ Content-Type: application/json
 ```json
 {
   "dataset_id":"put_bottles_dustbin_piper_100_25hz_realqpos_v3_order_aligned",
+  "execution_target":"h100",
   "arm_side":"both",
   "model_variant":"pi05",
   "base_checkpoint":"/home/sunny/.cache/openpi/openpi-assets/checkpoints/pi05_base",
-  "batch_size":16,
-  "num_workers":2,
+  "batch_size":128,
+  "num_workers":12,
   "test_ratio":0.1,
   "split_seed":42,
   "max_frames":null
@@ -730,6 +731,8 @@ Content-Type: application/json
 - `arm_side`：单臂用 `left`/`right`，双臂自动为 `both`；
 - `model_variant`：`pi05` 或 `pi0`；
 - `base_checkpoint` 可省略，使用默认基础模型；
+- `execution_target` 可选 `h100` / `h200-ali-01` / `h200-ali-02`；集群目标会先同步缺失数据，再用 CPU-only Slurm job 运行 Norm（JAX CPU backend），不申请 GPU；
+- `batch_size` / `num_workers`：Norm 吞吐参数；集群默认 128 / 12，本地默认 16 / 2；
 - `test_ratio` / `split_seed` 会写入并复用 train/test split。
 
 返回 `norm` task。
@@ -819,13 +822,14 @@ H100/H200 Slurm 示例：
 - `fsdp_devices` 必须整除 GPU 数；
 - `keep_period`：传给 Orbax checkpoint manager，额外保护 step 能被该值整除的 checkpoint；例如 `save_interval=2000` 且 `keep_period=2000` 会保留 `4000/6000/8000/10000` 等 2k 倍数 checkpoint。传 `0`/空值可禁用周期保护（只保留最新 checkpoint）。
 - `eval_interval_steps` 必须能被 `save_interval` 整除，且当前要求是 5000 的倍数；
-- 若 norm 不存在，本地训练会自动先创建 norm task，并在 norm 完成后训练；Slurm 训练会在一个 Slurm job 内先 norm 后 train。
+- 若 norm 不存在，本地训练会自动先创建 norm task，并在 norm 完成后训练；H100/H200 训练会先提交 CPU-only Slurm norm（默认 batch 128、12 workers、16 CPU、64 GiB），完成后再提交 GPU 训练作业，避免 Norm 阶段占用 GPU。集群请求可用 `norm_batch_size` / `norm_num_workers` 覆盖吞吐参数；本地 4×4090 仍使用 16 / 2 默认值。
 - H100/H200 重试可显式传 `reuse_norm_stats=true` 跳过 norm，前提是目标节点已有当前数据集的统计结果；训练启动仍检查 split manifest 和动作契约。数据内容变更后应重新计算，不应复用。
 - 独立存储节点（`access_mode=slurm_only`）使用节点配置中的基础模型路径，并在 Slurm 作业内检查 `params`；不要求 4090 同时保存基础模型。NAS 不可用时，可设置节点的 `log_transport=sattach`，通过 Slurm 回传后续训练输出；`log_dir` 仍需是计算节点上已存在的目录。此方式不补传连接前的输出，也不替代数据集或 checkpoint 同步。
 - 节点可设置 `checkpoint_chunk_pause_s`（0–60 秒），覆盖分块保存的等待时间。H200 可设为 `0` 以保留分块保存并取消额外等待；此配置仅影响新启动的 Slurm 作业。
-- `execution_target` 为 H100/H200 时，Dashboard 会先根据远端 inventory 判断数据集是否存在；不存在或 inventory 不可用时，默认先执行一次幂等数据集同步（`auto_sync_dataset=true`，目标已存在则跳过），然后再提交 Slurm norm/train。
+- `execution_target` 为 H100/H200 时，Dashboard 会先核对远端数据集；H100 SSH 目标每次都运行幂等 manifest 同步（完整目标会跳过，部分目标会续传），再进入 CPU-only Norm 和 Slurm train。H200 Slurm-only 目标在 inventory 缺失或不可用时同步。`auto_sync_dataset=true` 为默认值。
+- 集群训练成功后，Dashboard 自动刷新该节点的 checkpoint 清单，并把该实验最新的完整 step 经 NAS staging 同步回 4×4090；关联训练任务 ID，Dashboard 重启后不会重复提交。H200 与 `login-server` 的 `/DATA/sync` 不共享，因此 checkpoint staging 使用 `/DATA/NAS/GPUServer/<用户>/dashboard_checkpoint_sync`。可在“传输任务”查看进度；手动单步同步仍可用于补传。
 - 本地 Dashboard 训练默认使用 `training_task_launch_backend=nohup`：训练 runner 通过 `nohup` 和独立会话脱离 Dashboard/终端生命周期；任务状态仍由 `task_runner.py` 的 `exit.json` 和日志维护。该设置不等价于绕过内核/显存 OOM 或磁盘配额限制。
-- Policy 推理只能在 4×4090 启动；H100/H200 训练出的 checkpoint 需要通过 `POST /api/checkpoints/sync` 同步回 4×4090 的本地 checkpoint root 后才能在实机 Policy 中选择。
+- Policy 推理只能在 4×4090 启动；H100/H200 checkpoint 完成自动或手动同步回本地 checkpoint root 后才能在实机 Policy 中选择。
 
 返回 `train` task。若自动 norm，返回的 train task 可能处于 `waiting_norm`。
 
@@ -1360,7 +1364,7 @@ H100 在共享提交节点读取目录；H200 通过 CPU-only Slurm 作业读取
 {"source":"h100","target":"local_4090","config_name":"pi05_piper_bimanual_lora","exp_name":"fix_nopad_rtc_empirical_d10_20261019","step":20000,"parallelism":4,"skip_existing":true}
 ```
 
-先读取远端列表，确认该 step 已完成。同步包含该步的参数、训练状态、assets，以及实验的动作契约/finetuning marker。不同契约拒绝覆盖；重复请求返回已有活跃任务，失败后可以续传。H200 checkpoint 数据传输仍使用既有 NAS staging（与不依赖NAS的列表查询不同）。完成后本地 checkpoint 列表/Policy 选择器自动可见。
+手动补传前先读取远端列表，确认该 step 已完成。自动回传在训练任务成功后选择最新完整 step。同步包含该步的参数、训练状态、assets，以及实验的动作契约/finetuning marker。不同契约拒绝覆盖；重复请求返回已有活跃任务，失败后可以续传。H200 checkpoint 数据传输使用 NAS staging（与不依赖 NAS 的列表查询不同）；H200 独立的 `/DATA/sync` 不用于跨节点共享。完成后本地 checkpoint 列表/Policy 选择器自动可见。
 
 ### 统一训练历史与 rollout 产物（2026-10-23）
 

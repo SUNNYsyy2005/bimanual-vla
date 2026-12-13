@@ -4934,7 +4934,7 @@ async function loadRemoteCheckpoints(force = false) {
           const f = c.finetuning;
           const key = `${location.source}/${c.config_name}/${c.experiment}/${c.step}`;
           const local = (latestStatus?.checkpoints || []).some(x => x.config_name === c.config_name && x.experiment === c.experiment && x.step === c.step);
-          rows.push(`<tr><td>${esc(location.label)}</td><td><strong>${esc(c.experiment)}</strong><br>step ${esc(c.step)} · ${esc(modelVariantLabel(c.model_variant))}</td><td>${esc((c.dataset_ids || []).join(', ') || '-')}<br>${f ? `Expert ${esc(f.action_expert_tuning)} · LLM ${f.llm_lora ? 'LoRA' : '冻结'} · RTC ${f.rtc_training ? '开启' : '关闭'}` : '微调配置未记录'}</td><td>${local ? '<span class="ok">4090 已有</span>' : `<button type="button" class="inline secondary" onclick="syncRemoteCheckpoint(${index},this)" ${checkpointSyncPending.has(key) || location.state !== 'ready' ? 'disabled' : ''}>${checkpointSyncPending.has(key) ? '同步任务已提交' : '同步此 step 到 4090'}</button>`}</td></tr>`);
+          rows.push(`<tr><td>${esc(location.label)}</td><td><strong>${esc(c.experiment)}</strong><br>step ${esc(c.step)} · ${esc(modelVariantLabel(c.model_variant))}</td><td>${esc((c.dataset_ids || []).join(', ') || '-')}<br>${f ? `${esc(finetuningSummary(f))} · RTC ${f.rtc_training ? '开启' : '关闭'}` : '微调配置未记录'}</td><td>${local ? '<span class="ok">4090 已有</span>' : `<button type="button" class="inline secondary" onclick="syncRemoteCheckpoint(${index},this)" ${checkpointSyncPending.has(key) || location.state !== 'ready' ? 'disabled' : ''}>${checkpointSyncPending.has(key) ? '同步任务已提交' : '同步此 step 到 4090'}</button>`}</td></tr>`);
         }
       }
       document.getElementById('remoteCheckpointStatus').textContent = states.join(' · ');
@@ -6184,6 +6184,15 @@ function fillEvaluationTasks(items) {
   updateTaskBulkControls();
 }
 
+function finetuningSummary(f) {
+  const expert = `Expert ${f.action_expert_tuning === 'full' ? '全量' : f.action_expert_tuning === 'lora' ? 'LoRA' : '未知'}`;
+  const vision = f.train_vision === true ? 'Vision 全量' : f.train_vision === false ? 'Vision 冻结' : null;
+  const llm = f.train_llm === true ? 'LLM 全量'
+    : f.llm_lora === true ? 'LLM LoRA'
+      : f.llm_lora === false ? 'LLM 冻结' : 'LLM 未知';
+  return [expert, vision, llm].filter(Boolean).join(' · ');
+}
+
 function trainingJobParameters(task) {
   const m = task.metadata || {};
   const f = m.finetuning;
@@ -6191,9 +6200,7 @@ function trainingJobParameters(task) {
   const device = cluster
     ? `${esc(m.execution_target || m.cluster_target || m.slurm_target || '集群')} · ${esc(m.cluster_gpus || (m.gpu_ids || []).length || '?')} 卡`
     : `GPU ${esc((m.gpu_ids || []).join(',') || '-')}`;
-  const tuning = f
-    ? `Expert ${f.action_expert_tuning === 'full' ? '全量' : f.action_expert_tuning === 'lora' ? 'LoRA' : '未知'} · LLM ${f.llm_lora === true ? 'LoRA' : f.llm_lora === false ? '冻结' : '未知'}`
-    : '微调配置：未记录';
+  const tuning = f ? finetuningSummary(f) : '微调配置：未记录';
   const rtc = f ? (f.rtc_training
     ? `RTC ≤${esc(f.rtc_training_max_delay)} 步 · ${f.rtc_training_delay_weights ? '加权采样' : '均匀采样'}`
     : 'RTC 关闭') : 'RTC：未记录';
@@ -6208,6 +6215,8 @@ function trainingJobParameters(task) {
     `夹爪：${esc(m.raw_gripper_semantics || '-')} → ${esc(m.gripper_semantics || m.wire_gripper_semantics || '-')}`,
   ];
   if (m.norm_batch_size != null) details.push(`Norm batch：${esc(m.norm_batch_size)}`);
+  if (m.norm_num_workers != null) details.push(`Norm workers：${esc(m.norm_num_workers)}`);
+  if (m.norm_execution) details.push(`Norm 执行方式：${esc(m.norm_execution)}`);
   if (f?.rtc_training_delay_weights) details.push(`RTC 权重（0–${esc(f.rtc_training_max_delay)} 步）：${esc(JSON.stringify(f.rtc_training_delay_weights))}`);
   if (m.auto_eval) details.push(m.auto_eval.enabled
     ? `评估请求：每 ${esc(m.auto_eval.every_steps)} 步 · batch ${esc(m.auto_eval.batch_size)} × ${esc(m.auto_eval.max_batches)}`
@@ -6253,7 +6262,7 @@ function fillTasks(items) {
       const result = t.result || {};
       const loss = result.eval_loss_model;
       const external = m.external ? `<br><span class="pill">外部评测进程</span> task=${esc(m.task_name || '-')} · config=${esc(m.task_config || '-')}<br>ckpt_setting=<code class="path" title="${esc(m.ckpt_setting || '')}">${esc(shortPath(m.ckpt_setting || '-'))}</code>${m.external_log_path ? `<br>log=<code class="path" title="${esc(m.external_log_path)}">${esc(shortPath(m.external_log_path))}</code>` : ''}` : '';
-      params = `${m.finetuning ? `expert=${esc(m.finetuning.action_expert_tuning)} · LLM LoRA=${m.finetuning.llm_lora ? 'on' : 'off'} · training RTC=${m.finetuning.rtc_training ? 'on' : 'off'}<br>` : ''}dataset=${esc(m.dataset_id || '-')} · checkpoint step <strong>${esc(m.checkpoint_step || m.checkpoint_id || '-')}</strong> · GPU ${esc((m.gpu_ids || []).join(',') || '-')}<br>` +
+      params = `${m.finetuning ? `${esc(finetuningSummary(m.finetuning))} · training RTC=${m.finetuning.rtc_training ? 'on' : 'off'}<br>` : ''}dataset=${esc(m.dataset_id || '-')} · checkpoint step <strong>${esc(m.checkpoint_step || m.checkpoint_id || '-')}</strong> · GPU ${esc((m.gpu_ids || []).join(',') || '-')}<br>` +
         `<code class="path" title="${esc(m.checkpoint || m.model_name || '')}">${esc(shortPath(m.checkpoint || m.model_name || '-'))}</code>${external}<br>` +
         `test=${esc(m.test_episodes || (m.test_episode_indexes || []).length || '-')} episodes · batch=${esc(m.batch_size || '-')} × ${esc(m.max_batches || '-')} max` +
         (loss == null ? '' : `<br><span class="ok">eval loss=${esc(compactNumber(loss))}</span> · objective=${esc(compactNumber(result.eval_loss_objective))} · ${esc(result.evaluated_batches || '-')} batches`) +

@@ -2179,7 +2179,9 @@ def run_train(args: argparse.Namespace) -> None:
     dataset_info = json.loads((_dataset_root() / args.dataset_id / "meta/info.json").read_text())
     if dataset_info.get("recap") and not config.policy_metadata.get("recap"):
         raise ValueError("annotated RECAP rollouts require RECAP conditioning settings")
-    if config.checkpoint_dir.exists() and not (args.resume or args.overwrite):
+    if config.checkpoint_dir.exists() and not (
+        args.resume or args.overwrite or getattr(args, "resume_checkpoint", None)
+    ):
         raise FileExistsError(
             f"checkpoint directory already exists: {config.checkpoint_dir}; use --resume or --overwrite"
         )
