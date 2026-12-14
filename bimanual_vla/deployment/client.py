@@ -2926,6 +2926,9 @@ class ExecutionController:
         self._pose_trajectories: dict[str, PoseTrajectory] = {}
         self._pose_reference_at: dict[str, float] = {}
         self.planner_prefix_enabled = False
+        self._queue_prefix_epoch = 0
+        self._queue_prefix_counter = 0
+        self._queue_prefix_reservations: dict[str, int] = {}
         # If local planner splicing fails, the remote server must not reuse an
         # unexecuted model chunk from the old observation time frame.
         self.planner_prefix_fallback_reason: str | None = None
@@ -3155,16 +3158,7 @@ class ExecutionController:
             getattr(self.args, "rtc_enabled", True) and protocol.rtc_enabled
         )
         self.planner_prefix_enabled = bool(self.rtc_enabled and protocol.schema == "joint"
-                                           and protocol.rtc_mode == "trained"
-                                           and self.servo_backend == "ruckig")
-        if (self.rtc_enabled and protocol.schema == "joint"
-                and protocol.rtc_mode == "trained"
-                and self.servo_backend != "ruckig"):
-            raise RuntimeHardwareFault(
-                "trained joint RTC requires the Ruckig servo planner; "
-                "use --servo-backend ruckig with trajectory shaping, "
-                "or disable RTC with --no-rtc-enabled"
-            )
+                                           and protocol.rtc_mode == "trained")
         self.planner_prefix_fallback_reason = None
         self.planner_prefix_fallback_generation = None
         if self.planner_prefix_enabled and not protocol.rtc_client_planner_prefix:
@@ -4550,19 +4544,72 @@ class ExecutionController:
             payload["prefix_source"] = "client_planner"
             payload["planned_prefix"] = None
             payload["previous_chunk_generation"] = None
-            if self.servo_loop is not None and observation_monotonic is not None:
-                prefix = self.servo_loop.rtc_prefix(observation_monotonic,
-                                                    self.rtc_inference_delay_steps, self.policy_action_hz)
+            if observation_monotonic is not None:
+                prefix = self.rtc_prefix(
+                    observation_monotonic, self.rtc_inference_delay_steps,
+                    self.policy_action_hz,
+                )
                 if prefix is not None:
                     positions = prefix.pop("positions")
                     for index in range(6, positions.shape[1], 7):
                         positions[:, index] = [
-                            _gripper_value_from_opening_fraction(v / GRIPPER_MAX_M,
-                                                                semantics=protocol.gripper_semantics)
-                            for v in positions[:, index]]
+                            _gripper_value_from_opening_fraction(
+                                v / GRIPPER_MAX_M,
+                                semantics=protocol.gripper_semantics,
+                            )
+                            for v in positions[:, index]
+                        ]
                     prefix["actions"] = positions.tolist()
                     payload["planned_prefix"] = prefix
         return payload
+
+    def rtc_prefix(self, capture: float, steps: int, action_hz: float) -> dict[str, Any] | None:
+        """Reserve an executable prefix for trained RTC.
+
+        Ruckig supplies a continuously sampled prefix.  The direct MOVE_J
+        backend has no planner, so its queued absolute targets are the
+        executable prefix and are sampled on the same action clock.
+        """
+        if self.servo_loop is not None:
+            return self.servo_loop.rtc_prefix(capture, steps, action_hz)
+        if not self.planner_prefix_enabled or steps <= 0 or action_hz <= 0:
+            return None
+        rows = list(self.pending_actions)
+        if not rows:
+            return None
+        requested = float(capture) + (np.arange(steps, dtype=np.float64) + 1.0) / float(action_hz)
+        target_times = np.asarray([row.target_monotonic for row in rows], dtype=np.float64)
+        indices = np.searchsorted(target_times, requested, side="left")
+        if np.any(indices >= len(rows)):
+            return None
+        positions = np.stack([rows[int(index)].absolute_target for index in indices]).astype(
+            np.float32, copy=True
+        )
+        self._queue_prefix_counter += 1
+        plan_id = f"queue:{self._queue_prefix_epoch}:{self._queue_prefix_counter}"
+        self._queue_prefix_reservations[plan_id] = self._queue_prefix_epoch
+        if len(self._queue_prefix_reservations) > 128:
+            self._queue_prefix_reservations.pop(next(iter(self._queue_prefix_reservations)))
+        return {
+            "plan_id": plan_id,
+            "sample_offsets_s": ((np.arange(steps) + 1) / float(action_hz)).tolist(),
+            "positions": positions,
+            "action_hz": float(action_hz),
+        }
+
+    def rtc_prefix_is_valid(self, plan_id: str) -> bool:
+        if self.servo_loop is not None:
+            return self.servo_loop.prefix_is_valid(plan_id)
+        return bool(
+            self.planner_prefix_enabled
+            and not self.unsafe_active
+            and not self.hold_active
+            and self._queue_prefix_reservations.get(plan_id) == self._queue_prefix_epoch
+        )
+
+    def _invalidate_rtc_prefixes(self) -> None:
+        self._queue_prefix_epoch += 1
+        self._queue_prefix_reservations.clear()
 
     def _block(self, state: str, reason: str) -> bool:
         # A safety gate always cancels a partially executed recovery target.
@@ -6219,8 +6266,8 @@ class ExecutionController:
                 return self._reject_result(launch.generation, "policy did not acknowledge planner RTC prefix", arrived_at)
             if prefix is not None:
                 plan_id = prefix["plan_id"]
-                if (response_rtc.get("client_plan_id") != plan_id or self.servo_loop is None
-                        or not self.servo_loop.prefix_is_valid(plan_id)):
+                if (response_rtc.get("client_plan_id") != plan_id
+                        or not self.rtc_prefix_is_valid(plan_id)):
                     return self._reject_result(launch.generation,
                                                "RTC planner prefix invalidated by hold, fault or plan replacement", arrived_at)
 
@@ -6432,6 +6479,7 @@ class ExecutionController:
 
         # All decoding/blending checks finished. The control thread
         # performs one atomic list replacement; inference never mutates this queue.
+        self._invalidate_rtc_prefixes()
         self.pending_actions = candidate
         self.timeline_resync_active = retime_from_arrival
         self.active_generation = launch.generation
@@ -6530,6 +6578,7 @@ class ExecutionController:
         return len(self.pending_actions) if accepted else 0
 
     def discard_pending_actions(self, reason: str, *, kind: str = "other") -> None:
+        self._invalidate_rtc_prefixes()
         count = len(self.pending_actions)
         self._record_queue_drop(count, reason, kind=kind)
         self.pending_actions.clear()
