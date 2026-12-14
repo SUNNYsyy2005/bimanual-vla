@@ -3157,6 +3157,14 @@ class ExecutionController:
         self.planner_prefix_enabled = bool(self.rtc_enabled and protocol.schema == "joint"
                                            and protocol.rtc_mode == "trained"
                                            and self.servo_backend == "ruckig")
+        if (self.rtc_enabled and protocol.schema == "joint"
+                and protocol.rtc_mode == "trained"
+                and self.servo_backend != "ruckig"):
+            raise RuntimeHardwareFault(
+                "trained joint RTC requires the Ruckig servo planner; "
+                "use --servo-backend ruckig with trajectory shaping, "
+                "or disable RTC with --no-rtc-enabled"
+            )
         self.planner_prefix_fallback_reason = None
         self.planner_prefix_fallback_generation = None
         if self.planner_prefix_enabled and not protocol.rtc_client_planner_prefix:
