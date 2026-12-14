@@ -6379,8 +6379,18 @@ class ExecutionController:
             # captured.  If execution lagged behind wall time, place the
             # retained rows on a fresh timeline so execute_next won't discard
             # them again on the following control tick.
-            skip_steps = (future_index if self.rtc_enabled else
-                          min(future_index, self.inference_progress_steps))
+            if self.rtc_enabled:
+                # A trained RTC response starts with the client-planner
+                # prefix.  Wall-clock arrival can be earlier than the
+                # configured physical delay (especially on a fast local
+                # network), but those prefix rows are still already reserved
+                # for the old chunk.  Replaying them makes direct JointCtrl
+                # grippers open/close at every chunk boundary.  Skip at least
+                # the trained delay and skip further when transport latency
+                # has already advanced the action clock beyond it.
+                skip_steps = max(future_index, int(self.rtc_inference_delay_steps))
+            else:
+                skip_steps = min(future_index, self.inference_progress_steps)
             retime_from_arrival = skip_steps < future_index
         self.inference_skip_steps = skip_steps
         fresh_actions = decoded[skip_steps:]
