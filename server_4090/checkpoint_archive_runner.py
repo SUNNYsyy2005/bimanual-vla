@@ -174,7 +174,9 @@ def sync_final(request: dict[str, Any], row: dict[str, Any], source: dict[str, A
         / request["exp_name"]
     )
     source_location["nas_dataset_staging_root"] = (
-        request.get("nas_checkpoint_staging_root")
+        request.get("checkpoint_staging_root")
+        or request.get("intermediate_root")
+        or request.get("nas_checkpoint_staging_root")
         or source.get("nas_checkpoint_staging_root")
         or source.get("nas_dataset_staging_root")
     )
