@@ -5,7 +5,7 @@ import subprocess
 
 # Remote paths are validated lexically, never resolved on the Dashboard host.
 PATH_FIELDS = ('workdir','dashboard_repo','openpi_repo','openpi_python','inventory_python',
-               'conda_sh','dataset_root','assets_base_dir','checkpoint_base_dir','base_checkpoint',
+               'conda_sh','dataset_root','assets_base_dir','checkpoint_base_dir','checkpoint_archive_root','base_checkpoint',
                'cache_root','log_dir','remote_job_dir','openpi_src','openpi_client_src','lerobot_src',
                'inventory_cache_path','inventory_source_path','nas_dataset_staging_root',
                'nas_checkpoint_staging_root','tmpdir','hf_home','xdg_cache_home','pip_cache_dir')

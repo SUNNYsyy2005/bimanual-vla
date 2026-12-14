@@ -83,6 +83,7 @@
       "dataset_root": "/DATA/disk0/${USER}/.cache/huggingface/lerobot",
       "assets_base_dir": "/DATA/disk0/${USER}/openpi_h100/src/pi05/assets",
       "checkpoint_base_dir": "/DATA/disk0/${USER}/openpi_h100/checkpoints",
+      "checkpoint_archive_root": "/DATA/sync/${USER}/openpi_h100/checkpoints",
       "base_checkpoint": "/DATA/disk0/${USER}/.cache/openpi/openpi-assets/checkpoints/pi05_base",
       "eval_video_roots": [
         "/DATA/disk0/${USER}/robotwin_eval/RoboTwin/eval_result"
@@ -113,6 +114,7 @@
       "dataset_root": "/DATA/disk0/${USER}/.cache/huggingface/lerobot",
       "assets_base_dir": "/DATA/disk0/${USER}/openpi_h100/src/pi05/assets",
       "checkpoint_base_dir": "/DATA/disk0/${USER}/openpi_h100/checkpoints",
+      "checkpoint_archive_root": "/DATA/sync/${USER}/openpi_h100/checkpoints",
       "base_checkpoint": "/DATA/disk0/${USER}/.cache/openpi/openpi-assets/checkpoints/pi05_base",
       "eval_video_roots": [],
       "cache_root": "/DATA/disk0/${USER}/.cache",
@@ -145,6 +147,7 @@
       "dataset_root": "/DATA/disk0/${USER}/.cache/huggingface/lerobot",
       "assets_base_dir": "/DATA/disk0/${USER}/openpi_h100/src/pi05/assets",
       "checkpoint_base_dir": "/DATA/disk0/${USER}/openpi_h100/checkpoints",
+      "checkpoint_archive_root": "/DATA/sync/${USER}/openpi_h100/checkpoints",
       "base_checkpoint": "/DATA/disk0/${USER}/.cache/openpi/openpi-assets/checkpoints/pi05_base",
       "eval_video_roots": [],
       "cache_root": "/DATA/disk0/${USER}/.cache",
@@ -161,6 +164,8 @@
     }
   },
   "transfer_parallelism": 4,
+  "checkpoint_archive_enabled": true,
+  "checkpoint_archive_delete_remote_final": true,
   "nas_dataset_staging_root": "/DATA/NAS/GPUServer/${USER}/dashboard_dataset_sync",
   "nas_checkpoint_staging_root": "/DATA/NAS/GPUServer/${USER}/dashboard_checkpoint_sync",
   "rlinf_dashboard": {

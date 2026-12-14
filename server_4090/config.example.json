@@ -35,6 +35,8 @@
   "policy_port_min": 8000,
   "policy_port_max": 8099,
   "training_task_launch_backend": "nohup",
+  "checkpoint_archive_enabled": true,
+  "checkpoint_archive_delete_remote_final": true,
   "checkpoint_allowed_roots": [
     "${HOME}/robotwin_ws/RoboTwin/policy/pi05/checkpoints",
     "${HOME}/.cache/openpi/openpi-assets/checkpoints"

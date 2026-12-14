@@ -175,6 +175,13 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+def encoded_json_arg(value: Any) -> str:
+    """Encode a JSON request for a Dashboard helper subprocess."""
+    return base64.urlsafe_b64encode(
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    ).decode("ascii")
+
+
 def parse_training_metrics(log_text: str, *, max_points: int = 1200) -> dict[str, Any]:
     """Extract OpenPI's ``Step N: key=value`` progress records from a task log."""
     clean = ANSI_ESCAPE.sub("", log_text).replace("\r", "\n")
@@ -1602,6 +1609,7 @@ def load_config(path: Path) -> dict[str, Any]:
             "dataset_read_roots",
             "assets_base_dir",
             "checkpoint_base_dir",
+            "checkpoint_archive_root",
             "base_checkpoint",
             "eval_video_roots",
             "inventory_cache_path",
@@ -1662,6 +1670,7 @@ class TaskManager:
                 with self.lock:
                     current = self._refresh_all_locked()
                     self._reconcile_auto_evals_locked(current)
+                    self._reconcile_checkpoint_archives_locked(current)
             except Exception:
                 logging.getLogger(__name__).exception("task dependency monitor failed")
 
@@ -2562,6 +2571,104 @@ class TaskManager:
                 )
             task_list.append(created)
             existing_keys.add(created.get("metadata", {}).get("dedupe_key"))
+
+    @staticmethod
+    def _default_checkpoint_archive_root(target: dict[str, Any]) -> str:
+        """Choose the node-local /DATA/sync root for intermediate checkpoints."""
+        configured = target.get("checkpoint_archive_root")
+        if configured:
+            return str(configured).rstrip("/")
+        base = str(target.get("checkpoint_base_dir") or "").rstrip("/")
+        marker = "/DATA/disk0/"
+        if base.startswith(marker):
+            return "/DATA/sync/" + base[len(marker):]
+        # A non-cluster-specific configuration should opt in explicitly. This
+        # fallback remains on the same configured storage volume and is only
+        # used when a cluster target has no /DATA/disk0 path.
+        return str(PurePosixPath(base).parent / "checkpoint_archive")
+
+    def _reconcile_checkpoint_archives_locked(self, task_list: list[dict[str, Any]]) -> None:
+        """Create one idempotent post-training archive task per cluster run."""
+        existing = {
+            task.get("metadata", {}).get("dedupe_key"): task
+            for task in task_list
+            if task.get("type") == "transfer"
+        }
+        for train_task in sorted(
+            (task for task in task_list if task.get("type") == "train"),
+            key=lambda item: item.get("created_at", ""),
+        ):
+            if train_task.get("state") != "completed":
+                continue
+            metadata = train_task.get("metadata", {})
+            payload = metadata.get("checkpoint_archive_payload")
+            if not isinstance(payload, dict) or not payload.get("enabled"):
+                continue
+            source_name = str(payload.get("source") or metadata.get("execution_target") or "")
+            target_name = str(payload.get("target") or "local_4090")
+            target_config = self.config.get("cluster_targets", {}).get(source_name)
+            if not isinstance(target_config, dict) or not target_config.get("checkpoint_base_dir"):
+                continue
+            config_name = str(payload.get("config_name") or "")
+            exp_name = str(payload.get("exp_name") or metadata.get("exp_name") or "")
+            if not config_name or not exp_name:
+                continue
+            dedupe_key = f"{train_task['id']}:checkpoint_archive:v1"
+            previous = existing.get(dedupe_key)
+            if previous is not None:
+                continue
+            target = {
+                "name": target_name,
+                "kind": "local",
+                "checkpoint_base_dir": self.config.get("checkpoint_base_dir"),
+            }
+            request = {
+                "source": {**target_config, "name": source_name},
+                "target": target,
+                "config_name": config_name,
+                "exp_name": exp_name,
+                "intermediate_root": str(
+                    payload.get("intermediate_root")
+                    or self._default_checkpoint_archive_root(target_config)
+                ),
+                "delete_remote_final": bool(payload.get("delete_remote_final", True)),
+                "nas_checkpoint_staging_root": (
+                    payload.get("nas_checkpoint_staging_root")
+                    or self.config.get("nas_checkpoint_staging_root")
+                ),
+                "parallelism": int(payload.get("parallelism", self.config.get("transfer_parallelism", 4))),
+            }
+            command = [
+                str(self.config["openpi_python"]),
+                str(APP_DIR / "checkpoint_archive_runner.py"),
+                "--request-json",
+                encoded_json_arg(request),
+            ]
+            task = self.start(
+                "transfer",
+                command,
+                env=build_environment(self.config, None),
+                metadata={
+                    "transfer_kind": "checkpoint_archive",
+                    "automatic": True,
+                    "trigger": "train_completed",
+                    "parent_train_task_id": train_task["id"],
+                    "depends_on": train_task["id"],
+                    "dedupe_key": dedupe_key,
+                    "source": source_name,
+                    "target": target_name,
+                    "config_name": config_name,
+                    "exp_name": exp_name,
+                    "intermediate_root": request["intermediate_root"],
+                    "delete_remote_final": request["delete_remote_final"],
+                },
+            )
+            self._append_log(
+                task,
+                f"created automatic checkpoint archive for completed train {train_task['id']}",
+            )
+            task_list.append(task)
+            existing[dedupe_key] = task
 
     def list(self) -> list[dict[str, Any]]:
         with self.lock:
@@ -8509,6 +8616,26 @@ print(json.dumps(rows, ensure_ascii=False))
                     "exp_name": exp_name,
                     "overwrite": False,
                     "skip_existing": True,
+                }
+                if is_cluster_target
+                else None
+            ),
+            "checkpoint_archive_payload": (
+                {
+                    "enabled": bool(config.get("checkpoint_archive_enabled", True)),
+                    "source": execution_target,
+                    "target": "local_4090",
+                    "config_name": policy_config_name(arm_mode, model_variant),
+                    "exp_name": exp_name,
+                    "intermediate_root": str(
+                        cluster_target_config.get("checkpoint_archive_root")
+                        or TaskManager._default_checkpoint_archive_root(cluster_target_config)
+                    ),
+                    "delete_remote_final": bool(
+                        config.get("checkpoint_archive_delete_remote_final", True)
+                    ),
+                    "parallelism": int(config.get("transfer_parallelism", 4)),
+                    "nas_checkpoint_staging_root": config.get("nas_checkpoint_staging_root"),
                 }
                 if is_cluster_target
                 else None

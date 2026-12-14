@@ -25,6 +25,23 @@ metadata, then installs the checkpoint atomically on 4090. The action contract
 must match the destination experiment. Failed downloads can resume partial
 parts within the same transfer task.
 
+## Automatic training archive
+
+Cluster training metadata enables a post-completion `checkpoint_archive` task.
+The task discovers the newest complete checkpoint, copies every older complete
+step to the target node's `checkpoint_archive_root` (the examples use
+`/DATA/sync/${USER}/openpi_h100/checkpoints`), validates the checkpoint markers,
+and then removes the copied source directories from `/DATA/disk0`. The newest
+step is exported to 4×4090 through the verified single-step sync path. Only
+after that installation and action-contract verification succeed is the source
+final step removed. A failed transfer or validation leaves source files
+untouched.
+
+Set `checkpoint_archive_enabled` to `false` to disable this behavior for a
+deployment. `checkpoint_archive_delete_remote_final` controls final-step
+cleanup independently. Older task records without
+`checkpoint_archive_payload` are not retroactively deleted.
+
 The default staging directory is `checkpoint_exports` beside the source's
 `remote_job_dir`; `checkpoint_ssh_staging_root` can override it. Compute nodes
 must be able to SSH to the submit host with the existing account key. Packing
