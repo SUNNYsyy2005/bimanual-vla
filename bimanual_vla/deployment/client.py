@@ -4609,6 +4609,25 @@ class ExecutionController:
             positions = np.stack(
                 [effective_rows[int(index)].absolute_target for index in indices]
             ).astype(np.float32, copy=True)
+            if protocol is not None and self.servo_backend != "ruckig":
+                # MOVE_J queues store the gripper in policy wire units
+                # (normally an opening fraction), while the shared RTC
+                # prefix encoder below expects physical opening metres.
+                # Normalize before converting so a fraction such as 0.07 is
+                # not interpreted as 7 cm and re-expanded to nearly open.
+                for index in range(6, positions.shape[1], 7):
+                    positions[:, index] = [
+                        _opening_fraction(
+                            value,
+                            semantics=protocol.gripper_semantics,
+                            tolerance=float(getattr(
+                                self.args,
+                                "gripper_range_tolerance",
+                                DEFAULT_GRIPPER_RANGE_TOLERANCE,
+                            )),
+                        ) * GRIPPER_MAX_M
+                        for value in positions[:, index]
+                    ]
         finally:
             (
                 self._filtered_gripper_opening,
