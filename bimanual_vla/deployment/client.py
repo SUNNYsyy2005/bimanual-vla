@@ -2867,6 +2867,9 @@ class ExecutionController:
         self.trajectory_acceleration_limit = bool(getattr(args, "trajectory_acceleration_limit", True))
         self.trajectory_jerk_limit = bool(getattr(args, "trajectory_jerk_limit", True))
         self.trajectory_lookahead = bool(getattr(args, "trajectory_lookahead", True))
+        self.trajectory_chunk_smoothing = bool(
+            getattr(args, "trajectory_chunk_smoothing", True)
+        )
         self.trajectory_max_speed_rad_s = float(
             getattr(args, "trajectory_max_speed_rad_s", DEFAULT_TRAJECTORY_MAX_SPEED_RAD_S)
         )
@@ -3445,6 +3448,7 @@ class ExecutionController:
                 "speed_limit_enabled": self.trajectory_speed_limit,
                 "acceleration_limit_enabled": self.trajectory_acceleration_limit,
                 "jerk_limit_enabled": self.trajectory_jerk_limit,
+                "chunk_smoothing_enabled": self.trajectory_chunk_smoothing,
                 "lookahead_enabled": self.trajectory_lookahead,
                 "max_speed_rad_s": self.trajectory_max_speed_rad_s,
                 "max_acceleration_rad_s2": self.trajectory_max_acceleration_rad_s2,
@@ -3559,6 +3563,7 @@ class ExecutionController:
             max_jerk=self.trajectory_max_jerk_rad_s3,
             max_tracking_error=self.trajectory_max_tracking_error_rad,
             jerk_limit_enabled=self.trajectory_jerk_limit,
+            chunk_smoothing_enabled=self.trajectory_chunk_smoothing,
             target_timeout_s=float(getattr(self.args, "servo_target_timeout_s", 0.15)),
             follow_waypoint_velocity=bool(getattr(self.args, "servo_waypoint_velocity", False)),
             independent_arms=(self._local_ik_delivery
@@ -4335,6 +4340,7 @@ class ExecutionController:
                 "speed_limit_enabled": self.trajectory_speed_limit,
                 "acceleration_limit_enabled": self.trajectory_acceleration_limit,
                 "jerk_limit_enabled": self.trajectory_jerk_limit,
+                "chunk_smoothing_enabled": self.trajectory_chunk_smoothing,
                 "lookahead_enabled": self.trajectory_lookahead,
                 "blend_profile": self.blend_profile,
                 "max_speed_rad_s": self.trajectory_max_speed_rad_s,
@@ -10023,6 +10029,12 @@ def main() -> None:
             "suppress isolated joint acceleration spikes inside the short RTC "
             "execution horizon (default: disabled)"
         ),
+    )
+    parser.add_argument(
+        "--trajectory-chunk-smoothing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="smooth joint targets inside each Ruckig chunk before planning (default: enabled)",
     )
     for option, description in (
         ("trajectory-lowpass", "joint reference low-pass filter"),

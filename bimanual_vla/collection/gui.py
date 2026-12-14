@@ -692,6 +692,7 @@ def build_inference_bridge_command(
     joint_speed_limit_enabled: bool = True,
     joint_acceleration_limit_enabled: bool = True,
     joint_spike_suppression_enabled: bool = False,
+    joint_chunk_smoothing_enabled: bool = True,
     joint_jerk_limit_enabled: bool = True,
     joint_lookahead_enabled: bool = True,
     joint_max_speed_rad_s: float = DEFAULT_TRAJECTORY_MAX_SPEED_RAD_S,
@@ -914,6 +915,7 @@ def build_inference_bridge_command(
         "trajectory-speed-limit": joint_speed_limit_enabled,
         "trajectory-acceleration-limit": joint_acceleration_limit_enabled,
         "trajectory-spike-suppression": joint_spike_suppression_enabled and backend == "legacy",
+        "trajectory-chunk-smoothing": joint_chunk_smoothing_enabled and backend == "ruckig",
         "trajectory-jerk-limit": joint_jerk_limit_enabled,
         "trajectory-lookahead": joint_lookahead_enabled,
         "gripper-lowpass": gripper_lowpass,
@@ -1383,6 +1385,9 @@ class CollectorGUI:
         )
         self.inference_joint_spike_suppression_var = tk.BooleanVar(
             value=bool(preferences.get("inference_joint_spike_suppression_enabled", False))
+        )
+        self.inference_joint_chunk_smoothing_var = tk.BooleanVar(
+            value=bool(preferences.get("inference_joint_chunk_smoothing_enabled", True))
         )
         self.inference_joint_jerk_limit_var = tk.BooleanVar(
             value=bool(preferences.get("inference_joint_jerk_limit_enabled", True))
@@ -2448,13 +2453,20 @@ class CollectorGUI:
             (self.inference_trajectory_shaping_var, True),
             (self.inference_joint_jerk_limit_var, True),
         )
+        chunk_smoothing_check = ttk.Checkbutton(
+            ruckig_panel,
+            text="Chunk target smoothing",
+            variable=self.inference_joint_chunk_smoothing_var,
+        )
+        chunk_smoothing_check.grid(row=4, column=0, columnspan=3, sticky="w", pady=3)
+        enable_when(chunk_smoothing_check, (self.inference_trajectory_shaping_var, True))
         ttk.Label(ruckig_panel, text=f"Piper firmware speed: {DEFAULT_INFERENCE_SPEED_PCT}%.\n"
                   "Policy targets → continuous position references.\n"
                   "Planner limits speed and acceleration; jerk is optional.\n"
                   "Piper tracks commands. Feedback deviation is monitored.\n"
                   "Trained joint RTC uses the planned trajectory as its prefix.",
                   foreground="#68707d", justify="left").grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
         legacy_panel = ttk.Frame(joint_tab)
         legacy_panel.grid(row=2, column=0, columnspan=3, sticky="ew")
         legacy_panel.columnconfigure(1, weight=1)
@@ -3097,6 +3109,7 @@ class CollectorGUI:
             "inference_joint_speed_limit_enabled": self.inference_joint_speed_limit_var.get(),
             "inference_joint_acceleration_limit_enabled": self.inference_joint_acceleration_limit_var.get(),
             "inference_joint_spike_suppression_enabled": self.inference_joint_spike_suppression_var.get(),
+            "inference_joint_chunk_smoothing_enabled": self.inference_joint_chunk_smoothing_var.get(),
             "inference_joint_jerk_limit_enabled": self.inference_joint_jerk_limit_var.get(),
             "inference_joint_lookahead_enabled": self.inference_joint_lookahead_var.get(),
             "inference_joint_tracking_time_constant_s": self.inference_joint_tracking_time_var.get().strip(),
@@ -4000,6 +4013,7 @@ class CollectorGUI:
             joint_speed_limit_enabled=self.inference_joint_speed_limit_var.get(),
             joint_acceleration_limit_enabled=self.inference_joint_acceleration_limit_var.get(),
             joint_spike_suppression_enabled=self.inference_joint_spike_suppression_var.get(),
+            joint_chunk_smoothing_enabled=self.inference_joint_chunk_smoothing_var.get(),
             joint_jerk_limit_enabled=self.inference_joint_jerk_limit_var.get(),
             joint_lookahead_enabled=self.inference_joint_lookahead_var.get(),
             joint_max_speed_rad_s=joint_max_speed,

@@ -147,7 +147,7 @@ def compile_chunk(initial, velocity, acceleration, lower, upper, config: ServoCo
             or np.any(targets > np.asarray(upper) + tolerance)):
         raise ServoError("chunk target exceeds physical position bounds")
     smooth = targets[:, joints].copy()
-    if len(smooth) >= 3:
+    if config.chunk_smoothing_enabled and len(smooth) >= 3:
         smooth[1:-1] = (smooth[:-2] + 2 * smooth[1:-1] + smooth[2:]) / 4
     curve = PchipInterpolator(target_times, smooth, axis=0, extrapolate=False)
     period = 1 / config.hz

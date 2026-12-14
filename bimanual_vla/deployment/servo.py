@@ -65,11 +65,17 @@ class ServoConfig:
     follow_waypoint_velocity: bool = False
     independent_arms: bool = False
     jerk_limit_enabled: bool = True
+    chunk_smoothing_enabled: bool = True
     initial_position_limit_tolerance_rad: float = JOINT_POSITION_NUMERICAL_TOLERANCE_RAD
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if name in {"follow_waypoint_velocity", "independent_arms", "jerk_limit_enabled"}:
+            if name in {
+                "follow_waypoint_velocity",
+                "independent_arms",
+                "jerk_limit_enabled",
+                "chunk_smoothing_enabled",
+            }:
                 continue
             if not math.isfinite(float(value)) or float(value) <= 0:
                 raise ValueError(f"servo {name} must be finite and positive")

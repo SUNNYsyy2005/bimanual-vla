@@ -407,6 +407,9 @@ interlocks:
   with velocity, acceleration, jerk, tracking-error, and joint-position limits.
   Use `--servo-backend legacy` for the older low-pass/tracking pipeline or
   `--no-trajectory-shaping` for controlled comparisons.
+- Ruckig chunk target smoothing is enabled by default and can be disabled with
+  `--no-trajectory-chunk-smoothing`. The separate gripper low-pass can be
+  disabled with `--no-gripper-lowpass`.
 - `--pose-trajectory` optionally shapes EEF pose references before IK and is
   disabled by default. It requires the Ruckig backend.
 - `--blend-profile smootherstep` controls the optional action-boundary blend.

@@ -308,6 +308,11 @@ used for joint or delivery policies:
   state to the two arms and limits joint velocity, acceleration, jerk, and
   MOVE_J lookahead. Disable it only for an intentional A/B comparison with
   `--no-trajectory-shaping`.
+- Ruckig chunk targets receive a three-point joint smoothing pass by default.
+  `--no-trajectory-chunk-smoothing` disables that pass while keeping Ruckig's
+  trajectory planning and limits active. `--no-trajectory-lowpass` controls
+  the separate legacy reference filter. Gripper filtering is independent and
+  can be disabled with `--no-gripper-lowpass`.
 - `--blend-profile smootherstep` removes the velocity jump at an accepted
   chunk boundary. RTC already performs model-side overlap guidance, so the
   default extra client blend is zero while RTC is active; opt in with
