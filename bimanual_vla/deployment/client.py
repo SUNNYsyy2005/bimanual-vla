@@ -2999,6 +2999,7 @@ class ExecutionController:
         self.last_wire_action: list[float] | None = None
         self.last_decoded_absolute_target: dict[str, Any] | None = None
         self.last_feedback_at: float | None = None
+        self._last_qpos_m: np.ndarray | None = None
         self.dropped_action_count = 0
         self.unsafe_drop_count = 0
         self.expired_drop_count = 0
@@ -4547,7 +4548,7 @@ class ExecutionController:
             if observation_monotonic is not None:
                 prefix = self.rtc_prefix(
                     observation_monotonic, self.rtc_inference_delay_steps,
-                    self.policy_action_hz,
+                    self.policy_action_hz, protocol=protocol,
                 )
                 if prefix is not None:
                     positions = prefix.pop("positions")
@@ -4563,7 +4564,8 @@ class ExecutionController:
                     payload["planned_prefix"] = prefix
         return payload
 
-    def rtc_prefix(self, capture: float, steps: int, action_hz: float) -> dict[str, Any] | None:
+    def rtc_prefix(self, capture: float, steps: int, action_hz: float, *,
+                   protocol: PolicyProtocol | None = None) -> dict[str, Any] | None:
         """Reserve an executable prefix for trained RTC.
 
         Ruckig supplies a continuously sampled prefix.  The direct MOVE_J
@@ -4582,9 +4584,32 @@ class ExecutionController:
         indices = np.searchsorted(target_times, requested, side="left")
         if np.any(indices >= len(rows)):
             return None
-        positions = np.stack([rows[int(index)].absolute_target for index in indices]).astype(
-            np.float32, copy=True
+        filter_snapshot = (
+            dict(self._filtered_gripper_opening),
+            dict(self._gripper_extreme_candidate),
+            dict(self._gripper_extreme_count),
+            dict(self._gripper_extreme_latch),
         )
+        try:
+            effective_rows = rows
+            if protocol is not None and self.servo_backend != "ruckig":
+                qpos = self._last_qpos_m
+                if qpos is None or np.asarray(qpos).shape != rows[0].absolute_target.shape:
+                    qpos = np.asarray(rows[0].absolute_target, dtype=np.float64)
+                effective_rows = [
+                    self._filter_gripper_target(row, qpos, protocol)
+                    for row in rows[: int(indices[-1]) + 1]
+                ]
+            positions = np.stack(
+                [effective_rows[int(index)].absolute_target for index in indices]
+            ).astype(np.float32, copy=True)
+        finally:
+            (
+                self._filtered_gripper_opening,
+                self._gripper_extreme_candidate,
+                self._gripper_extreme_count,
+                self._gripper_extreme_latch,
+            ) = filter_snapshot
         self._queue_prefix_counter += 1
         plan_id = f"queue:{self._queue_prefix_epoch}:{self._queue_prefix_counter}"
         self._queue_prefix_reservations[plan_id] = self._queue_prefix_epoch
@@ -6379,18 +6404,8 @@ class ExecutionController:
             # captured.  If execution lagged behind wall time, place the
             # retained rows on a fresh timeline so execute_next won't discard
             # them again on the following control tick.
-            if self.rtc_enabled:
-                # A trained RTC response starts with the client-planner
-                # prefix.  Wall-clock arrival can be earlier than the
-                # configured physical delay (especially on a fast local
-                # network), but those prefix rows are still already reserved
-                # for the old chunk.  Replaying them makes direct JointCtrl
-                # grippers open/close at every chunk boundary.  Skip at least
-                # the trained delay and skip further when transport latency
-                # has already advanced the action clock beyond it.
-                skip_steps = max(future_index, int(self.rtc_inference_delay_steps))
-            else:
-                skip_steps = min(future_index, self.inference_progress_steps)
+            skip_steps = (future_index if self.rtc_enabled else
+                          min(future_index, self.inference_progress_steps))
             retime_from_arrival = skip_steps < future_index
         self.inference_skip_steps = skip_steps
         fresh_actions = decoded[skip_steps:]
@@ -6626,6 +6641,7 @@ class ExecutionController:
         """Execute one time-selected target or hold the last safe absolute target."""
         feedback_at = time.time() if feedback_captured_at is None else float(feedback_captured_at)
         self.last_feedback_at = feedback_at
+        self._last_qpos_m = np.asarray(qpos_m, dtype=np.float64).copy()
         self._complete_pending_command_feedback(
             raw_delivery_state,
             qpos_m,
@@ -6954,7 +6970,7 @@ class ExecutionController:
         goal_gate = False
         try:
             target_prevalidation = True
-            if not self.planner_prefix_enabled:
+            if self.servo_backend != "ruckig":
                 queued = self._filter_gripper_target(queued, qpos_m, protocol)
             prepared: dict[str, tuple[Any, ...]] = {}
             command_pipeline: dict[str, dict[str, Any]] = {}
