@@ -15,6 +15,19 @@ NOMINAL_JOINT_LIMITS_RAD = np.deg2rad([
     [-150., 150.], [0., 180.], [-170., 0.], [-100., 100.], [-70., 70.], [-180., 180.],
 ])
 
+def _firmware_text(firmware):
+    """Return the printable firmware response without CAN NUL padding."""
+    if isinstance(firmware, (bytes, bytearray)):
+        text = bytes(firmware).decode("utf-8", errors="ignore")
+    else:
+        text = str(firmware).strip()
+    return text.replace("\x00", "").strip()
+
+
+def _is_truncated_v1_response(firmware):
+    """The SDK can expose only the ``S-V1`` prefix from a short CAN reply."""
+    return _firmware_text(firmware) == "S-V1"
+
 
 def install_can_send_guard(piper, *, error_type=RuntimeError):
     """Latch SDK transmit failures instead of treating logged errors as success.
@@ -62,7 +75,7 @@ def joint_speed_unit(firmware):
     SDK 0.6.1's docstrings omit this version distinction. Return None for
     unknown versions so the deployment assumption is logged explicitly.
     """
-    match = re.fullmatch(r"(?:S-)?V(\d+)\.(\d+)-(\d+)", str(firmware).strip())
+    match = re.fullmatch(r"(?:S-)?V(\d+)\.(\d+)-(\d+)", _firmware_text(firmware))
     if match is None:
         return None
     version = tuple(map(int, match.groups()))
@@ -75,6 +88,13 @@ def query_limits(piper, timeout=2.0):
     firmware_query = getattr(piper, 'SearchPiperFirmwareVersion', None)
     if callable(firmware_query):
         firmware_query()
+    # Firmware text is returned over one or more 0x4AF frames. The SDK
+    # exposes the first frame immediately, so a read may temporarily look
+    # like ``S-V1\\x00...`` before the remaining version bytes arrive. Give
+    # that response time to complete, then reissue the query if the frame
+    # stream was lost. Reissuing too quickly would clear the SDK buffer while
+    # a multi-frame response is still being assembled.
+    next_firmware_query = time.monotonic() + .15
     piper.SearchAllMotorMaxAngleSpd()
     deadline = time.monotonic() + timeout
     previous = None
@@ -91,10 +111,18 @@ def query_limits(piper, timeout=2.0):
                          for i in range(1, 7))
         if msg.time_stamp >= started and all(row[0] == i for i, row in enumerate(snapshot, 1)):
             firmware = firmware_reader() if callable(firmware_reader) else None
+            firmware_text = _firmware_text(firmware)
             unit = joint_speed_unit(firmware)
-            if unit is None and callable(firmware_reader) and time.monotonic() + .06 < deadline:
-                time.sleep(.02)
-                continue
+            if unit is None and callable(firmware_reader):
+                now = time.monotonic()
+                if now + .06 < deadline:
+                    if callable(firmware_query) and now >= next_firmware_query:
+                        firmware_query()
+                        next_firmware_query = now + .15
+                        time.sleep(.03)
+                    else:
+                        time.sleep(.02)
+                    continue
             verified_unit = unit is not None
             if not verified_unit:
                 unit = ASSUMED_JOINT_SPEED_UNIT
@@ -107,25 +135,29 @@ def query_limits(piper, timeout=2.0):
             if invalid.any():
                 diagnostic = (f'invalid driver joint limits: '
                               f'raw (joint,min,max,speed)={[snapshot[i] for i in np.flatnonzero(invalid)]}; '
-                              f'firmware={firmware!r} unit={unit}')
+                              f'firmware={firmware_text!r} unit={unit}')
                 previous = None
             elif previous != snapshot:
                 previous = snapshot
                 diagnostic = 'driver joint limits not yet stable'
             else:
                 if not verified_unit:
-                    logging.warning('Piper firmware version unavailable/unrecognized (%r); '
-                                    'using operator-selected V1.5-8+ assumption: '
-                                    '0.01 rad/s/raw (300 = 3.0 rad/s); firmware unit is unverified.',
-                                    firmware)
+                    message = ('using operator-selected V1.5-8+ assumption: '
+                               '0.01 rad/s/raw (300 = 3.0 rad/s); firmware unit is unverified.')
+                    if _is_truncated_v1_response(firmware):
+                        logging.info('Piper firmware response was truncated to %r; %s',
+                                     firmware_text, message)
+                    else:
+                        logging.warning('Piper firmware version unavailable/unrecognized (%r); %s',
+                                        firmware_text, message)
                 piper._vla_joint_limits = limits
                 piper._vla_joint_speeds = speeds
                 piper._vla_speed_unit_verified = verified_unit
-                piper._vla_firmware_version = firmware
+                piper._vla_firmware_version = firmware_text
                 logging.info('Driver limits deg=%s configured speed rad/s=%s '
                              'raw=%s firmware=%r unit=%s verified=%s',
                              np.rad2deg(limits).tolist(), speeds.tolist(), raw_speeds.tolist(),
-                             firmware, unit, verified_unit)
+                             firmware_text, unit, verified_unit)
                 return limits, speeds
         else:
             previous = None
