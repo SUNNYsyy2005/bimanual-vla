@@ -131,8 +131,10 @@ class DeploymentRunRecorderTest(unittest.TestCase):
                 plot_var=SimpleNamespace(get=lambda: "Boundary position jump"),
             )
             chart_series, chart_x, units = DataProcessPanel._make_series(panel, 0, 5)
-            self.assertEqual(len(chart_series), 2)
-            self.assertEqual(len(chart_x), 2)
+            # Boundary jitter is plotted for the executed command stream; the
+            # raw forecast is intentionally excluded from this actuator chart.
+            self.assertEqual(len(chart_series), 1)
+            self.assertEqual(len(chart_x), 1)
             self.assertEqual(units, "rad L2")
 
             # Older recordings have the arrays but no stream-tagged jitter events.

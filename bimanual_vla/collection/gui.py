@@ -2796,9 +2796,6 @@ class CollectorGUI:
             return
         if mode not in {"collection", "inference", "data_process"} or mode == self.app_mode:
             return
-        if CollectorGUI._idle_quest_busy(self):
-            messagebox.showwarning("Mode locked", "Disconnect idle VR before switching modes.")
-            return
         if self.recording:
             messagebox.showwarning("Mode locked", "Stop and save the current episode first.")
             return
@@ -2817,6 +2814,12 @@ class CollectorGUI:
                 "Disconnect collection devices before opening Data process.",
             )
             return
+        if self.app_mode == "inference":
+            # Idle VR belongs to the inference page: leaving it disconnects VR
+            # (refused while Y/B is held) and it does not reconnect on its own.
+            if not CollectorGUI._release_idle_quest_for(self, "Mode locked"):
+                return
+            self._idle_quest_wanted = False
         self.app_mode = mode
         if mode == "collection":
             self.inference_mode_frame.pack_forget()
@@ -2838,6 +2841,9 @@ class CollectorGUI:
         running = self._inference_running()
         idle_busy = CollectorGUI._idle_quest_busy(self)
         connecting = getattr(self, "_idle_quest_connecting", False)
+        # Standby idle VR leaves the panel usable; connecting, Y/B held or a
+        # release fault means VR owns the arms and panel hardware actions lock.
+        locked = CollectorGUI._idle_quest_locks_panel(self)
         if hasattr(self, "inference_eef_mode_selector"):
             self.inference_eef_mode_selector.configure(state="disabled" if running else "readonly")
         collection_active = self.app_mode == "collection"
@@ -2857,13 +2863,13 @@ class CollectorGUI:
                 fg="#25315b" if data_process_active else "#ffffff",
             )
         if self.inference_start_button is not None:
-            self.inference_start_button.configure(state="disabled" if running or connecting else "normal")
+            self.inference_start_button.configure(state="disabled" if running or locked else "normal")
         if self.inference_stop_button is not None:
             self.inference_stop_button.configure(state="normal" if running and not self.inference_stop_requested else "disabled")
         if getattr(self, "inference_return_button", None) is not None:
             available = (RETURN_POSE_PATH.is_file()
                          and not self.inference_stop_requested and not self.inference_return_only
-                         and not self.recording and self.piper is None and not connecting)
+                         and not self.recording and self.piper is None and not locked)
             self.inference_return_button.configure(state="normal" if available else "disabled")
         if self.inference_next_button is not None:
             manual_mode = (
@@ -2882,13 +2888,14 @@ class CollectorGUI:
             )
         if self.inference_activate_can_button is not None:
             self.inference_activate_can_button.configure(
-                state="disabled" if running or idle_busy or self._can_activation_running() else "normal"
+                state="disabled" if running or locked or self._can_activation_running() else "normal"
             )
         if self.inference_connect_button is not None:
-            self.inference_connect_button.configure(state="disabled" if running or idle_busy else "normal")
+            self.inference_connect_button.configure(state="disabled" if running or locked else "normal")
         if self.inference_device_settings_button is not None:
-            self.inference_device_settings_button.configure(state="disabled" if running or idle_busy else "normal")
+            self.inference_device_settings_button.configure(state="disabled" if running or locked else "normal")
         if self.inference_vr_settings_button is not None:
+            # VR settings change the live VR connection itself, so any idle VR blocks them.
             self.inference_vr_settings_button.configure(state="disabled" if running or idle_busy else "normal")
         if self.inference_vr_connect_button is not None:
             self.inference_vr_connect_button.configure(
@@ -2901,14 +2908,15 @@ class CollectorGUI:
             self.inference_swap_camera_button.configure(
                 state=(
                     "normal"
-                    if self.arm_mode == BIMANUAL and self.app_mode == "inference" and not idle_busy
+                    if self.arm_mode == BIMANUAL and self.app_mode == "inference" and not locked
                     else "disabled"
                 )
             )
 
     def _set_connection_config_enabled(self, enabled: bool) -> None:
-        enabled = (bool(enabled) and not self._inference_running() and not self._replay_running()
-                   and not CollectorGUI._idle_quest_busy(self))
+        requested = bool(enabled)
+        enabled = (requested and not self._inference_running() and not self._replay_running()
+                   and not CollectorGUI._idle_quest_locks_panel(self))
         selector_state = "readonly" if enabled else "disabled"
         for selector in self.mode_selectors:
             selector.configure(state=selector_state)
@@ -2920,10 +2928,15 @@ class CollectorGUI:
         if self.inference_device_settings_button is not None:
             self.inference_device_settings_button.configure(state="normal" if enabled else "disabled")
         if self.inference_vr_settings_button is not None:
-            self.inference_vr_settings_button.configure(state="normal" if enabled else "disabled")
+            self.inference_vr_settings_button.configure(
+                state="normal" if enabled and not CollectorGUI._idle_quest_busy(self) else "disabled")
         if self.inference_vr_connect_button is not None:
+            # Disconnect VR stays usable while Y/B is held or after a release
+            # fault; only an in-progress connection blocks the toggle.
+            vr_toggle = (requested and not self._inference_running() and not self._replay_running()
+                         and not getattr(self, "_idle_quest_connecting", False))
             self.inference_vr_connect_button.configure(
-                state="normal" if enabled and not self._quest_scan_busy else "disabled"
+                state="normal" if vr_toggle and not self._quest_scan_busy else "disabled"
             )
         dataset_state = "disabled" if self.recording else "readonly"
         self.dataset_name_entry.configure(state=dataset_state)
@@ -3236,9 +3249,6 @@ class CollectorGUI:
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
 
     def open_device_settings(self) -> None:
-        if CollectorGUI._idle_quest_busy(self):
-            messagebox.showinfo("Device settings", "Disconnect idle VR before changing hardware settings.")
-            return
         if self._replay_running():
             messagebox.showwarning("Replay active", "Stop hardware replay before changing devices.")
             return
@@ -3249,8 +3259,13 @@ class CollectorGUI:
         if self.session is not None or self._inference_running():
             messagebox.showinfo("Device settings", "Disconnect devices before changing hardware settings.")
             return
+        # Standby idle VR holds the arms/cameras with the current mapping: release
+        # it now and reconnect with the new settings once this dialog closes.
+        if not CollectorGUI._release_idle_quest_for(self, "Device settings"):
+            return
         dialog = tk.Toplevel(self.root)
         self.device_settings_window = dialog
+        CollectorGUI._hold_idle_quest_for_dialog(self, dialog)
         dialog.title("Device settings")
         dialog.transient(self.root)
         dialog.resizable(False, False)
@@ -3389,11 +3404,15 @@ class CollectorGUI:
 
     def open_hardware_identity_wizard(self, *, on_identity_saved=None) -> None:
         """Guide first-time hardware binding by comparing before/after scans."""
-        if (self.session is not None or self._inference_running() or self._replay_running()
-                or CollectorGUI._idle_quest_busy(self)):
+        if self.session is not None or self._inference_running() or self._replay_running():
             messagebox.showinfo("Hardware identity", "Disconnect devices and stop inference before configuring hardware.")
             return
+        # Scans must not race the idle VR writer for CAN/cameras/ADB: release
+        # standby VR and reconnect when the wizard closes by any path.
+        if not CollectorGUI._release_idle_quest_for(self, "Hardware identity"):
+            return
         dialog = tk.Toplevel(self.root)
+        CollectorGUI._hold_idle_quest_for_dialog(self, dialog)
         dialog.title("Configure hardware identity")
         dialog.transient(self.root)
         dialog.resizable(False, False)
@@ -3548,8 +3567,15 @@ class CollectorGUI:
     def swap_camera_roles(self) -> None:
         """Swap wrist roles without dropping the active robot connection."""
         if CollectorGUI._idle_quest_busy(self):
-            self.swap_wrist_cameras_var.set(not self.swap_wrist_cameras_var.get())
-            messagebox.showwarning("Camera roles locked", "Disconnect idle VR before changing hardware mappings.")
+            # Idle VR has the wrist cameras open with the old roles: release standby
+            # VR, swap, then reconnect so it picks up the new mapping.
+            if not CollectorGUI._release_idle_quest_for(self, "Camera roles locked"):
+                self.swap_wrist_cameras_var.set(not self.swap_wrist_cameras_var.get())
+                return
+            try:
+                CollectorGUI.swap_camera_roles(self)
+            finally:
+                CollectorGUI._resume_idle_quest(self)
             return
         if self.arm_mode != BIMANUAL:
             self.swap_wrist_cameras_var.set(False)
@@ -3744,8 +3770,10 @@ class CollectorGUI:
         return result["password"]
 
     def activate_can(self) -> None:
-        if CollectorGUI._idle_quest_busy(self):
-            messagebox.showwarning("Cannot activate CAN", "Disconnect idle VR before reconfiguring CAN interfaces.")
+        if CollectorGUI._idle_quest_locks_panel(self):
+            # Refuse before the password prompt; standby VR is released later.
+            messagebox.showwarning("Cannot activate CAN",
+                                   "Release Y/B and wait for the VR connection before reconfiguring CAN.")
             return
         if self._replay_running():
             messagebox.showwarning("Cannot activate CAN", "Stop hardware replay first.")
@@ -3770,6 +3798,10 @@ class CollectorGUI:
             return
         password = self._ask_can_activation_password(can_names)
         if password is None:
+            return
+        # Standby idle VR hands the arms over for the reconfiguration and
+        # reconnects only if activation succeeds (see _finish_can_activation).
+        if not CollectorGUI._release_idle_quest_for(self, "Cannot activate CAN"):
             return
 
         self.status_var.set(f"Activating CAN interfaces: {', '.join(can_names)}...")
@@ -4129,7 +4161,7 @@ class CollectorGUI:
         self._launch_inference_process(command, endpoint, device_check=device_check)
 
     def _launch_inference_process(self, command, endpoint, *, device_check=None):
-        if CollectorGUI._idle_quest_busy(self) and not self._stop_idle_quest():
+        if not CollectorGUI._release_idle_quest_for(self, "Cannot start inference"):
             self.inference_return_only = False
             return
         if self.inference_log_widget is not None:
@@ -4153,8 +4185,7 @@ class CollectorGUI:
         except OSError as exc:
             self.inference_process = None
             self.inference_return_only = False
-            if getattr(self, "_idle_quest_wanted", False):
-                self.root.after(250, self._start_idle_quest)
+            CollectorGUI._resume_idle_quest(self)
             messagebox.showerror("Cannot start inference", str(exc))
             return
         process = self.inference_process
@@ -4498,8 +4529,10 @@ class CollectorGUI:
         elif return_code == 0 and restart_requested:
             self.root.after(250, self.start_inference)
         elif return_code == 0 and getattr(self, "_idle_quest_wanted", False):
-            self.root.after(250, self._start_idle_quest)
+            CollectorGUI._resume_idle_quest(self)
         elif return_code != 0:
+            if getattr(self, "_idle_quest_wanted", False):
+                self.recap_status_var.set("Inference failed; idle VR not reconnected — click Connect VR")
             self._idle_quest_wanted = False
 
     def _label_stopped_recap(self):
@@ -4538,6 +4571,10 @@ class CollectorGUI:
         if self.inference_activate_can_button is not None:
             self.inference_activate_can_button.configure(state="normal")
         self._update_mode_controls()
+        if success:
+            CollectorGUI._resume_idle_quest(self)
+        else:
+            CollectorGUI._abandon_idle_quest(self, "CAN activation failed")
         if success:
             assert isinstance(payload, dict)
             summary = ", ".join(f"{name}=UP" for name in payload)
@@ -4620,10 +4657,101 @@ class CollectorGUI:
         self._idle_quest_wanted = True
         self.recap_enabled_var.set(True)
         self._start_idle_quest()
+        if not CollectorGUI._idle_quest_busy(self):
+            # A click that cannot connect now must not reconnect later by itself.
+            self._idle_quest_wanted = False
 
     def _idle_quest_busy(self):
         return (getattr(self, "_idle_quest", None) is not None
                 or getattr(self, "_idle_quest_connecting", False))
+
+    def _idle_quest_engaged(self):
+        """True while Y/B is held and idle VR, not the panel, commands an arm."""
+        session = getattr(self, "_idle_quest", None)
+        if session is None:
+            return False
+        try:
+            return bool(session.engaged())
+        except Exception:
+            return True  # unknown clutch state: fail safe, treat VR as the owner
+
+    def _idle_quest_locks_panel(self):
+        """Connecting, Y/B held or a release fault: panel hardware actions stay locked."""
+        return (bool(getattr(self, "_idle_quest_connecting", False))
+                or bool(getattr(self, "_idle_quest_fault", None))
+                or CollectorGUI._idle_quest_engaged(self))
+
+    def _idle_quest_release_refusal(self):
+        """Close standby idle VR before another hardware owner, keeping the reconnect wish.
+
+        Returns None once no idle VR writer owns the arms. Otherwise returns
+        (reason, already_reported): refused while connecting or while Y/B is
+        held, or the writer failed to stop (already shown by _stop_idle_quest).
+        """
+        if not CollectorGUI._idle_quest_busy(self):
+            return None
+        if getattr(self, "_idle_quest_connecting", False):
+            return "Wait for the VR connection to finish first.", False
+        if CollectorGUI._idle_quest_engaged(self):
+            return "Release Y/B first: VR is currently moving the arm.", False
+        wanted = getattr(self, "_idle_quest_wanted", False)
+        if not self._stop_idle_quest():
+            return "Idle VR could not release the arms.", True
+        self._idle_quest_wanted = wanted
+        if wanted:
+            self.recap_status_var.set("Idle VR paused for a panel action; reconnects when it finishes")
+        return None
+
+    def _release_idle_quest_for(self, title):
+        """Dialog form of _idle_quest_release_refusal; True once the arms are free."""
+        refusal = CollectorGUI._idle_quest_release_refusal(self)
+        if refusal is None:
+            return True
+        reason, reported = refusal
+        if not reported:
+            messagebox.showwarning(title, reason)
+        return False
+
+    def _resume_idle_quest(self):
+        """Reconnect idle VR once a panel action has freed the hardware, if still wanted."""
+        if getattr(self, "_idle_quest_wanted", False):
+            self.root.after(250, self._start_idle_quest)
+
+    def _hold_idle_quest_for_dialog(self, dialog):
+        """Keep idle VR released while a hardware dialog is open; resume once the last one closes."""
+        holds = getattr(self, "_idle_quest_holds", None)
+        if holds is None:
+            holds = self._idle_quest_holds = set()
+        holds.add(dialog)
+
+        def on_destroy(event):
+            # <Destroy> also fires for every child widget of the Toplevel.
+            if event.widget is not dialog:
+                return
+            holds.discard(dialog)
+            if not holds:
+                CollectorGUI._resume_idle_quest(self)
+
+        dialog.bind("<Destroy>", on_destroy, add="+")
+
+    def _abandon_idle_quest(self, why):
+        """A panel action did not finish normally: drop the reconnect wish and say so."""
+        if getattr(self, "_idle_quest_wanted", False):
+            self._idle_quest_wanted = False
+            self.recap_status_var.set(f"{why}; idle VR not reconnected — click Connect VR")
+
+    def _replay_activity_changed(self, active):
+        self._set_connection_config_enabled(not active and self.piper is None)
+        if active:
+            return
+        # Only a fully completed replay hands the arms back to idle VR; a manual
+        # stop or any failure leaves VR disconnected until Connect VR is clicked.
+        dialog = getattr(self, "replay_dialog", None)
+        if getattr(dialog, "outcome", None) == "completed":
+            CollectorGUI._resume_idle_quest(self)
+        else:
+            CollectorGUI._abandon_idle_quest(self, "Replay did not complete")
+        self._update_mode_controls()
 
     def _start_idle_quest(self):
         if (not self._idle_quest_wanted or self._inference_running()
@@ -4633,9 +4761,9 @@ class CollectorGUI:
             self._idle_quest_wanted = False
             return
         if (self.piper is not None or self.recording or self._replay_running()
-                or self._can_activation_running()):
-            self._idle_quest_wanted = False
-            self.recap_status_var.set("Idle VR unavailable: disconnect other hardware owners first")
+                or self._can_activation_running() or getattr(self, "_idle_quest_holds", None)):
+            # Keep the wish: the owner that took the hardware resumes idle VR when done.
+            self.recap_status_var.set("Idle VR waiting: another hardware owner is active")
             return
         from bimanual_vla.deployment.idle_quest import IdleQuestSession
         self._idle_quest = IdleQuestSession(
@@ -4647,7 +4775,8 @@ class CollectorGUI:
                                         right_wrist=self.right_wrist_var.get().strip()),
             arm_mode=self.arm_mode, arm_side=self.arm_side,
             model_dir=self.quest_model_dir_var.get().strip(), serial=self.quest_adb_serial_var.get().strip(),
-            resolver=self.rlsok_resolver_var.get().strip())
+            resolver=self.rlsok_resolver_var.get().strip(),
+            mit_mode=bool(self.inference_mit_mode_var.get()))
         self._idle_quest_connecting = True
         self._idle_quest_fault = None
         self.recap_status_var.set("Connecting idle VR; release Y/B and A")
@@ -4689,6 +4818,7 @@ class CollectorGUI:
             return False
         self._idle_quest = None
         self._idle_quest_fault = None
+        self._idle_quest_engaged_shown = None
         self._set_recap_device_status()
         self.recap_status_var.set("Idle VR disconnected")
         self._set_connection_config_enabled(True)
@@ -4707,7 +4837,17 @@ class CollectorGUI:
             session = self._idle_quest
             session.controller.check()
             self._set_recap_device_status(session.connection_status())
-            self.recap_status_var.set(f"Idle VR: {session.controller.status}")
+            engaged = CollectorGUI._idle_quest_engaged(self)
+            if engaged != getattr(self, "_idle_quest_engaged_shown", None):
+                # Y/B pressed or released: lock or unlock the panel accordingly.
+                self._idle_quest_engaged_shown = engaged
+                self._set_connection_config_enabled(True)
+                self._update_mode_controls()
+            if engaged:
+                self.recap_status_var.set(f"Idle VR: {session.controller.status}")
+            else:
+                self.recap_status_var.set(
+                    f"Idle VR standby: panel available; hold Y/B to take over · {session.controller.status}")
             while True:
                 try:
                     action = session.controller.ui_actions.get_nowait()
@@ -4782,9 +4922,6 @@ class CollectorGUI:
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
 
     def toggle_connection(self):
-        if CollectorGUI._idle_quest_busy(self):
-            messagebox.showwarning("VR active", "Disconnect idle VR before connecting collection devices.")
-            return
         if self._replay_running():
             messagebox.showwarning("Replay active", "Stop hardware replay before changing devices.")
             return
@@ -4805,6 +4942,10 @@ class CollectorGUI:
                 raise ValueError("Collection rate cannot exceed camera source rate")
             self.capture_fps = fps
             self.camera_fps = camera_fps
+            # After input validation: standby idle VR hands over the arms/cameras.
+            # It reconnects on disconnect(); a failed connect drops the wish below.
+            if not CollectorGUI._release_idle_quest_for(self, "VR active"):
+                return
             self.status_var.set("Connecting devices...")
             self.activate_can_button.configure(state="disabled")
             self.root.update_idletasks()
@@ -4872,6 +5013,7 @@ class CollectorGUI:
             self._cleanup_devices()
             self._set_connection_config_enabled(True)
             self.activate_can_button.configure(state="normal")
+            CollectorGUI._abandon_idle_quest(self, "Device connection failed")
             if isinstance(exc, DeviceCheckRejected):
                 messagebox.showerror(
                     "Device check rejected",
@@ -5801,13 +5943,14 @@ class CollectorGUI:
             return result
 
         def blocking_reason():
-            if CollectorGUI._idle_quest_busy(self):
-                return "Disconnect idle VR before hardware replay."
             if self.recording:
                 return "Stop and save the current episode before hardware replay."
             if self._inference_running() or self._can_activation_running():
                 return "Stop inference/return and wait for CAN activation before hardware replay."
-            return ""
+            # Last: standby idle VR is released here and resumes only after a
+            # completed replay; connecting or Y/B held refuses the replay.
+            refusal = CollectorGUI._idle_quest_release_refusal(self)
+            return "" if refusal is None else refusal[0]
 
         try:
             defaults = self._replay_inference_defaults()
@@ -5822,7 +5965,7 @@ class CollectorGUI:
             smoothed_hz = DEFAULT_SERVO_HZ
         self.replay_dialog = ReplayDialog(self.root, path, defaults=defaults, smoothed_hz=smoothed_hz,
             preview=lambda: self._preview_episode(path), selectors=selectors, blocking_reason=blocking_reason,
-            activity_changed=lambda active: self._set_connection_config_enabled(not active and self.piper is None))
+            activity_changed=lambda active: CollectorGUI._replay_activity_changed(self, active))
 
     def preview_selected(self):
         selection = self.listbox.selection()
@@ -5883,6 +6026,8 @@ class CollectorGUI:
         self._set_connection_config_enabled(True)
         self._configure_mode_ui()
         self.status_var.set("Disconnected")
+        # Collection devices released the hardware: hand it back to idle VR if wanted.
+        CollectorGUI._resume_idle_quest(self)
 
     def close(self):
         self._idle_quest_wanted = False

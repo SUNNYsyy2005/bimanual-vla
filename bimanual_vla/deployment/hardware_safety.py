@@ -15,6 +15,14 @@ NOMINAL_JOINT_LIMITS_RAD = np.deg2rad([
     [-150., 150.], [0., 180.], [-170., 0.], [-100., 100.], [-70., 70.], [-180., 180.],
 ])
 
+# Piper feedback can sit a few degrees beyond the SDK's nominal zero-angle
+# limits while the controller reports a healthy, non-limit status.  This is a
+# feedback/calibration tolerance only: a writer may hold or start from that
+# measured pose exactly, but it may not command farther out past it.  Shared by
+# inference (deployment.client) and the VR writer (collection.quest.control).
+IK_FEEDBACK_LIMIT_TOLERANCE_RAD = 0.06
+
+
 def _firmware_text(firmware):
     """Return the printable firmware response without CAN NUL padding."""
     if isinstance(firmware, (bytes, bytearray)):

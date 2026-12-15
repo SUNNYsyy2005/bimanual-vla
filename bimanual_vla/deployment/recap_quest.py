@@ -4,16 +4,19 @@ import time
 
 import numpy as np
 
-from bimanual_vla.collection.quest.control import QuestController, QuestHardware
+from bimanual_vla.collection.quest.control import (
+    MEASURED_LIMIT_TOLERANCE_RAD, QuestController, QuestHardware,
+)
 from bimanual_vla.deployment.hardware_safety import effective_limits, NOMINAL_JOINT_LIMITS_RAD
 
 
 class RecapQuest:
-    def __init__(self, arms, model_dir, serial, *, gripper_effort=1000):
+    def __init__(self, arms, model_dir, serial, *, gripper_effort=1000, mit_mode=False):
         # The deployment process already owns the device guard and CAN handles.
         # Never call QuestHardware.open()/start() here: those belong to the
         # standalone collection writer, which must remain disconnected.
-        self.hardware = QuestHardware(arms, gripper_effort=gripper_effort)
+        # mit_mode mirrors the policy's ModeCtrl so takeover keeps one mode.
+        self.hardware = QuestHardware(arms, gripper_effort=gripper_effort, mit_mode=mit_mode)
         self.hardware.limits = {side: effective_limits(arm, NOMINAL_JOINT_LIMITS_RAD) for side, arm in arms.items()}
         self.controller = QuestController(arms, model_dir, serial, hardware=self.hardware)
         self.controller.solvers = {side: self.controller.solver_factory(model_dir, self.hardware.limits[side])
@@ -24,8 +27,10 @@ class RecapQuest:
         self._send = self.hardware.send
         self.hardware.send = self._record_send
 
-    def _record_send(self, side, target):
-        self._send(side, target)
+    def _record_send(self, side, target, *, tolerance=0.):
+        # QuestController passes the measured-pose feedback tolerance for holds,
+        # engagement and tracking; forward it unchanged.
+        self._send(side, target, tolerance=tolerance)
         self.last_sent[side] = np.asarray(target).copy()
         self.sent_at = time.monotonic()
 
@@ -59,9 +64,12 @@ class RecapQuest:
         }
 
     def hold(self, targets):
+        # Targets are either the measured hold from stop() (may sit within the
+        # feedback tolerance past nominal limits) or the policy's last published
+        # command (already within limits); both are held exactly.
         self.hardware.read()
         for side, target in targets.items():
-            self.hardware.send(side, target)
+            self.hardware.send(side, target, tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
 
     def settle(self, targets, *, timeout_s=3.0):
         """Verify measured stop; planner zero velocity alone is insufficient."""

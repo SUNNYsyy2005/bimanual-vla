@@ -33,6 +33,7 @@ class RecapRuntime:
                 args.recap_quest_model_dir or DEFAULT_MODEL_DIR,
                 args.recap_adb_serial,
                 gripper_effort=args.gripper_effort,
+                mit_mode=bool(getattr(args, "mit_mode", False)),
             )
         self.targets = None
         self.protocol = None

@@ -253,9 +253,10 @@ class CollectionSession:
                 from bimanual_vla.collection.quest.control import QuestController
                 factory = self._quest_controller_factory or QuestController
                 arms = piper if isinstance(piper, dict) else {self.config.arm_side: piper}
+                # Collection VR always commands Piper with ModeCtrl is_mit_mode=0xAD.
                 self.quest_controller = factory(
                     arms, self.config.quest_model_dir or DEFAULT_MODEL_DIR,
-                    self.config.quest_adb_serial)
+                    self.config.quest_adb_serial, mit_mode=True)
                 if hasattr(self.quest_controller, 'enable_collection_actions'):
                     self.quest_controller.enable_collection_actions()
                 self.quest_controller.start()

@@ -102,6 +102,8 @@ class ReplayDialog:
         self.events = queue.Queue()
         self.activity_changed = activity_changed
         self.activity_reported = False
+        # Final result of the latest run: None, 'completed', 'stopped' or 'failed'.
+        self.outcome = None
         self.window = tk.Toplevel(parent)
         self.window.title(f'Replay episode — {self.path.name}')
         self.window.protocol('WM_DELETE_WINDOW', self.close)
@@ -256,10 +258,8 @@ class ReplayDialog:
     def start(self):
         if self.running or self.episode is None:
             return
+        cleared = False
         try:
-            reason = self.blocking_reason()
-            if reason:
-                raise ValueError(reason)
             if not self.exclusive.get():
                 raise ValueError('Isolate master control and confirm exclusive control before replay')
             values = {name: float(value.get()) for name, value in self.settings.items()}
@@ -271,16 +271,28 @@ class ReplayDialog:
                 auto_recover=self.auto_recover.get(), **values,
                 pose=replace(self.defaults.pose, **{k: float(v.get()) for k, v in self.pose_settings.items()}))
             selectors = self.selectors(self.episode)
+            # Checked after every other validation: the GUI may release standby
+            # idle VR here, so little below should be able to reject the run.
+            reason = self.blocking_reason()
+            if reason:
+                raise ValueError(reason)
+            cleared = True
             log_root = Path('~/.local/state/bimanual-vla/replays').expanduser()
             log_root.mkdir(parents=True, exist_ok=True)
             log_path = log_root / (datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8] + '.jsonl')
             # Open the log before the worker can connect to or command hardware.
             log = log_path.open('x', encoding='utf-8', buffering=1)
         except Exception as exc:
+            if cleared:
+                # Hardware was handed over but no worker started: report a failed
+                # run so the GUI does not keep a stale reconnect wish.
+                self.outcome = 'failed'
+                self.activity_changed(False)
             messagebox.showerror('Cannot replay', str(exc), parent=self.window)
             return
         self.log_label.set(f'Log: {log_path}')
         self.stop_event.clear()
+        self.outcome = None
         self.status.set('Checking hardware — no motion until preflight passes')
         self.progress['value'] = 0
 
@@ -325,6 +337,13 @@ class ReplayDialog:
                 continue
             if 'frames' in event:
                 self.progress['value'] = 100 * (event['index'] + 1) / event['frames']
+            # A failure is sticky; a manual stop is not a normal completion.
+            if state in ('failed', 'holding_after_failure'):
+                self.outcome = 'failed'
+            elif state == 'stopped' and self.outcome != 'failed':
+                self.outcome = 'stopped'
+            elif state == 'completed' and self.outcome is None:
+                self.outcome = 'completed'
             if state == 'failed':
                 self.status.set('Replay blocked / failed: ' + event['error'])
             elif state == 'stopped':

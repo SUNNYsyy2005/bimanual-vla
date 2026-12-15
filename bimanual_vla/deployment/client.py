@@ -64,7 +64,7 @@ from bimanual_vla.deployment.execution_defaults import (
 from bimanual_vla.deployment.hardware_safety import (
     query_limits, effective_limits, effective_speed, recover_return_faults,
     install_can_send_guard, require_can_send_healthy,
-    NOMINAL_JOINT_LIMITS_RAD,
+    NOMINAL_JOINT_LIMITS_RAD, IK_FEEDBACK_LIMIT_TOLERANCE_RAD,
 )
 from bimanual_vla.deployment.process_control import graceful_stop_signals
 from bimanual_vla.deployment.ik_workers import IKUnreachableError
@@ -203,11 +203,8 @@ DEFAULT_WORKSPACE_Z_M = (0.14, 0.52)  # observed [0.14706, 0.50322]
 DEFAULT_GRIPPER_RANGE_TOLERANCE = 0.02
 PIPER_FEEDBACK_MAX_AGE_S = DEFAULT_FEEDBACK_MAX_AGE_S
 IK_JOINT_LIMIT_MARGIN_RAD = 0.002
-# Piper feedback can sit a few degrees beyond the SDK's nominal zero-angle
-# limits while the controller reports a healthy, non-limit status.  This is a
-# feedback/calibration tolerance only: local IK may start from that measured
-# pose, but it may not move farther out past it.
-IK_FEEDBACK_LIMIT_TOLERANCE_RAD = 0.06
+# IK_FEEDBACK_LIMIT_TOLERANCE_RAD (measured-feedback limit tolerance) is imported
+# from hardware_safety so the VR writer shares it without importing this module.
 # One 20 Hz command must be a small servo step.  The numerical solve may look
 # farther along the same joint branch, then the returned command is rate
 # limited to this value so a Cartesian target cannot produce a wrist jump.

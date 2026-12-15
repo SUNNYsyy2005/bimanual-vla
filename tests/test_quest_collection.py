@@ -144,8 +144,8 @@ class Hardware:
         return self.read()
     def enable(self, side, target):
         self.enabled.add(side)
-    def send(self, side, target):
-        validate_command(side, target, self.limits[side])
+    def send(self, side, target, *, tolerance=0.):
+        validate_command(side, target, self.limits[side], tolerance=tolerance)
         self.sent.append((side, target.copy()))
     def set_speed(self, side, speed_pct):
         self.speeds = getattr(self, "speeds", []) + [(side, speed_pct, len(self.sent))]
@@ -357,9 +357,10 @@ def test_adoption_of_unready_arm_never_enables_or_writes(status_change, driver_c
     assert not hw.enabled
 
 
-def test_explicit_reset_prepares_healthy_standby_arms_before_planning():
+@pytest.mark.parametrize('mit_mode,mode_byte', [(False, 0x00), (True, 0xAD)])
+def test_explicit_reset_prepares_healthy_standby_arms_before_planning(mit_mode, mode_byte):
     arm = Mock()
-    hw = QuestHardware({'right': arm})
+    hw = QuestHardware({'right': arm}, mit_mode=mit_mode)
     hw.limits = {'right': np.tile([-1., 1.], (6, 1))}
     measured = {'right': np.r_[np.zeros(6), .035]}
     status_ready = dict(feedback_fresh=True, arm_status=0, err_code=0,
@@ -375,10 +376,19 @@ def test_explicit_reset_prepares_healthy_standby_arms_before_planning():
         result = hw.prepare_for_reset(measured, timeout_s=.1)
     np.testing.assert_array_equal(result['right'], measured['right'])
     arm.EnablePiper.assert_called_once_with()
-    arm.ModeCtrl.assert_called_once_with(1, 1, 100, 0)
+    arm.ModeCtrl.assert_called_once_with(1, 1, 100, mode_byte)
     arm.JointCtrl.assert_called_once()
     arm.GripperCtrl.assert_called_once()
     assert hw.enabled == {'right'}
+
+
+@pytest.mark.parametrize('mit_mode,mode_byte', [(False, 0x00), (True, 0xAD)])
+def test_teleop_speed_change_follows_inference_mit_toggle(mit_mode, mode_byte):
+    arm = Mock()
+    hw = QuestHardware({'left': arm}, mit_mode=mit_mode)
+    hw.enabled = {'left'}
+    hw.set_speed('left', 80)
+    arm.ModeCtrl.assert_called_once_with(0x01, 0x01, 80, mode_byte)
 
 
 def reset_runtime(monkeypatch):
@@ -512,7 +522,8 @@ def test_hardware_rejects_invalid_output_before_sdk_writes():
 def test_outside_measured_pose_rejects_first_engagement_without_creating_writer():
     reader, hw = Reader(), Hardware(('left', 'right'))
     hw.limits['right'][1, 0] = 0
-    hw.measured['right'][1] = np.deg2rad(-1.928)
+    # Beyond the 0.06 rad (~3.44 deg) feedback tolerance shared with inference.
+    hw.measured['right'][1] = np.deg2rad(-5.)
     runtime = QuestController({s: object() for s in hw.measured}, 'unused', reader=reader, hardware=hw)
     runtime.solvers = {s: Solver() for s in hw.measured}
     reader.update(False)
@@ -521,7 +532,7 @@ def test_outside_measured_pose_rejects_first_engagement_without_creating_writer(
     runtime.step()
     assert not hw.sent and not hw.enabled
     assert runtime.error is None
-    assert 'right' in runtime.status and 'J2=-1.928000000' in runtime.status
+    assert 'right' in runtime.status and 'J2=-5.000000000' in runtime.status
     assert 'Cannot hold' in runtime.status
     assert all(not c.active and not c.ready for c in runtime.clutches.values())
     # Holding the button must not re-engage even after feedback is back in bounds.
@@ -543,7 +554,8 @@ def test_outside_measured_hold_never_clips_or_replays_previous_target(reason):
     # A previous valid hold must also be discarded when measured joints leave bounds.
     runtime._holds['right'] = hw.measured['right'].copy()
     hw.limits['right'][1, 0] = 0
-    hw.measured['right'][1] = np.deg2rad(-1.928)
+    # Beyond the 0.06 rad (~3.44 deg) feedback tolerance shared with inference.
+    hw.measured['right'][1] = np.deg2rad(-5.)
     if reason == 'stale':
         reader.sample = None
     else:
@@ -553,12 +565,12 @@ def test_outside_measured_hold_never_clips_or_replays_previous_target(reason):
     runtime.step()
     assert hw.sent and all(s == 'left' for s, _ in hw.sent)
     assert 'right' not in runtime._holds
-    assert 'J2=-1.928000000' in runtime.status
+    assert 'J2=-5.000000000' in runtime.status
     assert runtime.error is None
     hw.sent.clear()
     runtime.step()
     assert all(s == 'left' for s, _ in hw.sent)
-    assert 'J2=-1.928000000' in runtime.status
+    assert 'J2=-5.000000000' in runtime.status
 
 
 def test_invalid_feedback_during_adoption_never_writes_or_marks_enabled():
@@ -663,6 +675,8 @@ def test_session_vr_lifecycle_records_auxiliary_data_without_replacing_actions(t
         quest_controller_factory=factory)
     session.connect()
     vr.start.assert_called_once()
+    # Collection VR always commands Piper in MIT mode (ModeCtrl 0xAD).
+    assert factory.call_args.kwargs["mit_mode"] is True
     session.start_episode("test", "move")
     session.capture_once()
     session.stop_episode()
@@ -675,6 +689,13 @@ def test_session_vr_lifecycle_records_auxiliary_data_without_replacing_actions(t
     session.disconnect()
     vr.close.assert_called_once()
     assert robot.disconnected
+
+
+def test_controller_default_hardware_follows_mit_mode():
+    on = QuestController({"right": object()}, "unused", reader=Reader(), mit_mode=True)
+    off = QuestController({"right": object()}, "unused", reader=Reader())
+    assert on.hardware.mit_mode_byte == 0xAD
+    assert off.hardware.mit_mode_byte == 0x00
 
 
 def test_failed_vr_start_closes_cameras_and_robot(tmp_path):
@@ -724,3 +745,119 @@ def test_lagging_arm_is_tracked_with_bounded_lead_instead_of_rejected(monkeypatc
         assert np.max(np.abs(sent[:6] - previous[:6])) <= 1.2 / 60 + 1e-9
         previous = sent
     assert np.max(np.abs(hw.sent[-1][1][:6])) == pytest.approx(.35)
+
+
+def _start_outside_limits(monkeypatch, degrees=-1.928):
+    """Right J2 feedback below the nominal 0 limit but inside the shared tolerance."""
+    clock = [100.]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    reader, hw = Reader(), Hardware(('left', 'right'))
+    hw.limits['right'][1, 0] = 0
+    q = np.deg2rad(degrees)
+    hw.measured['right'][1] = q
+    runtime = QuestController({s: object() for s in hw.measured}, 'unused', reader=reader, hardware=hw)
+    runtime.solvers = {s: Solver() for s in hw.measured}
+    reader.update(False)
+    runtime.step()
+    assert not hw.sent
+    return runtime, reader, hw, clock, q
+
+
+def _right_j2(hw):
+    return [float(t[1]) for s, t in hw.sent if s == 'right']
+
+
+def test_engagement_and_hold_within_feedback_tolerance_send_raw_measured_pose(monkeypatch):
+    runtime, reader, hw, clock, q = _start_outside_limits(monkeypatch)
+    reader.update(True)
+    runtime.step()
+    assert runtime.error is None and not runtime._hold_errors
+    assert all(c.active for c in runtime.clutches.values())
+    right = [t for s, t in hw.sent if s == 'right']
+    # The first command is the measured pose itself, never clipped to the limit.
+    assert right and right[0][1] == q
+    np.testing.assert_array_equal(right[0][:6], hw.measured['right'][:6])
+    hw.sent.clear()
+    clock[0] += .02
+    reader.update(False)
+    runtime.step()
+    assert runtime.error is None and not runtime._hold_errors
+    np.testing.assert_array_equal(runtime._holds['right'][:6], hw.measured['right'][:6])
+    assert q in _right_j2(hw)
+
+
+@pytest.mark.parametrize('degrees', [-1.928, -3.])
+def test_tracking_from_outside_limits_returns_inward_never_farther_out(monkeypatch, degrees):
+    runtime, reader, hw, clock, q = _start_outside_limits(monkeypatch, degrees)
+    reader.update(True)
+    runtime.step()
+    j2 = _right_j2(hw)
+    for _ in range(10):
+        for s, t in hw.sent:
+            hw.measured[s] = t.copy()
+        hw.sent.clear()
+        clock[0] += .02
+        reader.update(True)
+        runtime.step()
+        assert runtime.error is None and not runtime._hold_errors
+        assert all(c.active for c in runtime.clutches.values())
+        j2 += _right_j2(hw)
+    j2 = np.array(j2)
+    assert j2[0] == q
+    assert np.all(j2 >= q)  # never farther out than the measured start
+    assert np.all(np.diff(j2) >= 0)  # monotone back inward (option B)
+    assert np.max(np.diff(j2)) <= runtime.tracking_speed_rad_s * .02 + 1e-9
+    assert j2[-1] == pytest.approx(0., abs=1e-12)  # reaches the in-limit IK goal
+
+
+@pytest.mark.parametrize('degrees, accepted', [(-1.928, True), (-5., False)])
+def test_adoption_holds_measured_pose_only_within_feedback_tolerance(degrees, accepted):
+    arm = Mock()
+    hw = QuestHardware({'right': arm})
+    hw.limits['right'] = np.tile([-1., 1.], (6, 1))
+    hw.limits['right'][1, 0] = 0
+    measured = np.r_[0., np.deg2rad(degrees), np.zeros(4), .5]
+    hw.require_ready = Mock(return_value={'right': measured})
+    hw.check_ownership = Mock()
+    if accepted:
+        hw.enable('right', np.zeros(7))
+        assert arm.JointCtrl.call_args.args == (0, round(degrees * 1000), 0, 0, 0, 0)
+        assert 'right' in hw.enabled
+    else:
+        with pytest.raises(InvalidCommand, match='J2=-5.000000000.*feedback tolerance'):
+            hw.enable('right', np.zeros(7))
+        arm.JointCtrl.assert_not_called()
+        assert 'right' not in hw.enabled
+
+
+def test_reset_from_measured_pose_within_feedback_tolerance_moves_inward(monkeypatch):
+    runtime, reader, hw = controller()
+    runtime.enable_collection_actions()
+    runtime.initial_joints = {s: np.ones(6)*.05 for s in hw.measured}
+    for solver in runtime.solvers.values():
+        solver.collides = lambda q, opening: False
+    hw.limits['right'][1, 0] = 0
+    q = np.deg2rad(-1.928)
+    hw.measured['right'][1] = q
+    reader.update(False)
+    clock = [100.]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    runtime.request_reset()
+    j2 = []
+    for _ in range(300):
+        runtime.step()
+        assert runtime.error is None
+        for s, target in hw.sent:
+            if s == 'right':
+                j2.append(float(target[1]))
+            hw.measured[s] = target.copy()
+        hw.sent.clear()
+        clock[0] += .02
+        if not runtime.resetting:
+            break
+    assert not runtime.resetting
+    assert runtime.ui_actions.get_nowait() == 'reset_done'
+    j2 = np.array(j2)
+    assert j2[0] == q
+    assert np.all(j2 >= q) and np.all(np.diff(j2) >= -1e-12)
+    np.testing.assert_allclose(hw.measured['right'][:6], .05)

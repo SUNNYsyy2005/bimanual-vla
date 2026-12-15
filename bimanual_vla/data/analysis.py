@@ -75,6 +75,29 @@ def _deployment_joint_values(measured: np.ndarray) -> np.ndarray:
     return values
 
 
+def deployment_feedback_indices(data: AnalysisData) -> np.ndarray:
+    """Map each sent command to the first feedback sample after publication.
+
+    The deployment loop records feedback before publishing the command on the
+    same control tick.  Therefore ``qpos[row]`` is the pre-command state; the
+    tracking guard compares the command with the next fresh feedback sample.
+    Monotonic timestamps are used because wall-clock timestamps can be adjusted.
+    """
+    count = min(data.sample_count, len(data.command_monotonic_timestamp))
+    result = np.full(count, -1, dtype=np.int64)
+    if count == 0 or len(data.monotonic_timestamps) == 0:
+        return result
+    feedback_times = np.asarray(data.monotonic_timestamps, dtype=np.float64)
+    for row in range(count):
+        command_at = float(data.command_monotonic_timestamp[row])
+        if not np.isfinite(command_at):
+            continue
+        index = int(np.searchsorted(feedback_times, command_at, side="right"))
+        if index < data.sample_count:
+            result[row] = index
+    return result
+
+
 def _names(value: Any, width: int) -> tuple[str, ...]:
     try:
         values = tuple(str(item) for item in np.asarray(value).reshape(-1).tolist())
@@ -109,6 +132,7 @@ class AnalysisData:
     kind: str
     label: str
     timestamps: np.ndarray
+    monotonic_timestamps: np.ndarray
     measured: np.ndarray
     desired: np.ndarray
     command_sent: np.ndarray
@@ -202,6 +226,7 @@ def _load_episode(path: Path) -> AnalysisData:
         kind="episode",
         label=f"{path.parent.name}/{path.name}",
         timestamps=timestamps,
+        monotonic_timestamps=timestamps.copy(),
         measured=measured,
         desired=desired,
         command_sent=np.isfinite(desired).all(axis=1),
@@ -220,12 +245,18 @@ def _load_episode(path: Path) -> AnalysisData:
 def _load_deployment(path: Path) -> AnalysisData:
     with np.load(path / "trajectory.npz", allow_pickle=False) as archive:
         timestamps = np.asarray(archive["timestamp"], dtype=np.float64).reshape(-1)
+        monotonic_timestamps = np.asarray(
+            archive["monotonic_timestamp"] if "monotonic_timestamp" in archive else archive["timestamp"],
+            dtype=np.float64,
+        ).reshape(-1)
         measured = np.asarray(archive["qpos"], dtype=np.float64)
         desired = np.asarray(archive["command_action"], dtype=np.float64)
         delivery_state = np.asarray(archive["delivery_state"], dtype=np.float64) if "delivery_state" in archive else np.empty((0, 0))
         absolute_target = np.asarray(archive["command_absolute_target"], dtype=np.float64) if "command_absolute_target" in archive else np.empty((0, 0))
-        count = min(len(timestamps), len(measured), len(desired))
-        timestamps, measured, desired = timestamps[:count], measured[:count], desired[:count]
+        count = min(len(timestamps), len(monotonic_timestamps), len(measured), len(desired))
+        timestamps = timestamps[:count]
+        monotonic_timestamps = monotonic_timestamps[:count]
+        measured, desired = measured[:count], desired[:count]
         eef_measured = delivery_state[:count] if delivery_state.ndim == 2 and len(delivery_state) >= count else np.empty((0, 0))
         eef_target = absolute_target[:count] if absolute_target.ndim == 2 and len(absolute_target) >= count else np.empty((0, 0))
         if eef_measured.ndim != 2 or eef_measured.shape[1] not in (10, 20):
@@ -293,6 +324,7 @@ def _load_deployment(path: Path) -> AnalysisData:
         kind="deployment",
         label=_deployment_label(path),
         timestamps=timestamps,
+        monotonic_timestamps=monotonic_timestamps,
         measured=measured,
         desired=desired,
         command_sent=command_sent,
@@ -450,11 +482,12 @@ def _stat(values: Iterable[float]) -> dict[str, float | int | None]:
     array = np.asarray(list(values), dtype=np.float64)
     array = array[np.isfinite(array)]
     if not len(array):
-        return {"n": 0, "median": None, "p95": None, "mean": None, "max": None, "std": None}
+        return {"n": 0, "median": None, "p95": None, "p99": None, "mean": None, "max": None, "std": None}
     return {
         "n": int(len(array)),
         "median": float(np.median(array)),
         "p95": float(np.percentile(array, 95)),
+        "p99": float(np.percentile(array, 99)),
         "mean": float(np.mean(array)),
         "max": float(np.max(array)),
         "std": float(np.std(array)),
@@ -518,7 +551,8 @@ def _jitter_summary(events: Iterable[dict[str, Any]]) -> dict[str, dict[str, flo
 
 
 def jitter_plot_series(
-    data: AnalysisData, start_index: int, end_index: int, metric: str
+    data: AnalysisData, start_index: int, end_index: int, metric: str,
+    *, streams: tuple[str, ...] = ("model_raw", "command_sent"),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return event times and sparse model/sent values for one jitter chart."""
     if metric not in _JITTER_EVENT_FIELDS or end_index < start_index:
@@ -528,7 +562,7 @@ def jitter_plot_series(
     selected = [
         event for event in data.jitter_events
         if event.get("event") == event_type
-        and event.get("stream") in {"model_raw", "command_sent"}
+        and event.get("stream") in streams
         and start_at <= float(event["timestamp"]) <= end_at
         and event.get(field) is not None
         and np.isfinite(float(event[field]))
@@ -608,7 +642,7 @@ def sent_chunk_switch_indices(
 def trajectory_chunk_switch_times(
     data: AnalysisData, start_index: int, end_index: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Prediction arrival and actual command-switch times relative to the run."""
+    """Return prediction-arrival and actual command-switch times."""
     if data.kind != "deployment" or data.sample_count == 0 or end_index < start_index:
         return np.empty(0), np.empty(0)
     start_at, end_at = data.timestamps[start_index], data.timestamps[end_index]
@@ -628,8 +662,9 @@ def trajectory_chunk_switch_times(
     model_switches: list[float] = []
     previous_generation: int | None = None
     for arrived, generation in sorted(model_records):
-        if previous_generation is not None and generation != previous_generation and start_at <= arrived <= end_at:
-            model_switches.append(arrived - origin)
+        if previous_generation is not None and generation != previous_generation:
+            if start_at <= arrived <= end_at:
+                model_switches.append(arrived - origin)
         previous_generation = generation
     sent_rows = sent_chunk_switch_indices(data, start_index, end_index)
     sent_switches = data.timestamps[sent_rows] - origin
@@ -728,11 +763,13 @@ def policy_trajectory_series(
     data: AnalysisData, start_index: int, end_index: int, *,
     order: int, joint_index: int | None = None, smoothed: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return times, current forecast, superseded forecast and switch times.
+    """Return model forecast curves and prediction-to-execution switch times.
 
-    Every accepted model horizon remains visible. Samples before the next
-    prediction arrival are solid/current; older forecasts beyond that arrival
-    are returned separately so the GUI can draw them dashed.
+    ``current``/``superseded`` are model forecasts on the inference capture
+    timeline. They are not actuator feedback. A forecast becomes superseded
+    at the first command publication of the next generation; until then the
+    robot is still executing the old generation. The separate ``command_sent``
+    series is the actual planner reference sent to the actuator.
     """
     if order not in (0, 1, 2):
         raise ValueError("unsupported trajectory order")
@@ -794,10 +831,27 @@ def policy_trajectory_series(
             records.append((arrived, forecast_start, generation, hz, joints))
     records.sort(key=lambda item: item[0])
 
+    # A response arriving does not make its chunk executable yet.  The old
+    # chunk remains active until the control loop publishes the first command
+    # of the new generation.  Use that observed send boundary when deciding
+    # which part of a forecast is an earlier prediction.
+    first_sent_at: dict[int, float] = {}
+    if data.kind == "deployment":
+        count = min(data.sample_count, len(data.command_sent), len(data.command_hold),
+                    len(data.generations))
+        for row in range(count):
+            if (not data.command_sent[row] or data.command_hold[row]
+                    or data.generations[row] < 0):
+                continue
+            generation = int(data.generations[row])
+            first_sent_at.setdefault(generation, float(data.timestamps[row]))
+
     previous_generation: int | None = None
     for chunk_index, (arrived, forecast_start, generation, hz, joints) in enumerate(records):
-        if previous_generation is not None and generation != previous_generation and start_at <= arrived <= end_at:
-            switches.append(arrived - origin)
+        if previous_generation is not None and generation != previous_generation:
+            switch_at = first_sent_at.get(generation, arrived)
+            if start_at <= switch_at <= end_at:
+                switches.append(switch_at - origin)
         previous_generation = generation
         if forecast_start > end_at or forecast_start + (len(joints) - 1) / hz < start_at:
             continue
@@ -818,10 +872,12 @@ def policy_trajectory_series(
             x.append(float(chunk_time[selected][0] - origin))
             current.append(np.nan)
             superseded.append(np.nan)
-        next_arrival = records[chunk_index + 1][0] if chunk_index + 1 < len(records) else np.inf
+        next_generation = records[chunk_index + 1][2] if chunk_index + 1 < len(records) else None
+        next_switch = (first_sent_at.get(next_generation, np.inf)
+                       if next_generation is not None else np.inf)
         selected_times = chunk_time[selected]
         selected_values = select(values[selected])
-        is_superseded = selected_times >= next_arrival
+        is_superseded = selected_times >= next_switch
         x.extend((selected_times - origin).tolist())
         current.extend(np.where(is_superseded, np.nan, selected_values).tolist())
         superseded.extend(np.where(is_superseded, selected_values, np.nan).tolist())
@@ -936,20 +992,22 @@ def compute_metrics(data: AnalysisData, start_index: int = 0, end_index: int | N
     # lead as a motor error.
     command_error_norm = error_norm
     if (data.kind == "deployment" and data.command_joints_rad.ndim == 2
-            and len(data.command_joints_rad) == len(measured)
+            and len(data.command_joints_rad) == data.sample_count
             and data.command_joints_rad.shape[1] > 0):
-        measured_joints = _deployment_joint_values(measured)
-        sent = data.command_joints_rad[sl]
-        valid_command = (
-            data.command_sent[sl]
-            & ~data.command_hold[sl]
-            & np.isfinite(sent).all(axis=1)
-            & np.isfinite(measured_joints).all(axis=1)
-        )
-        if np.any(valid_command):
-            command_error_norm = np.linalg.norm(
-                sent[valid_command] - measured_joints[valid_command], axis=1
-            )
+        measured_joints = _deployment_joint_values(data.measured)
+        feedback_indices = deployment_feedback_indices(data)
+        aligned_errors: list[float] = []
+        for row in range(start, min(end + 1, len(feedback_indices))):
+            feedback_row = int(feedback_indices[row])
+            if (not data.command_sent[row] or data.command_hold[row]
+                    or feedback_row < 0 or feedback_row >= len(measured_joints)):
+                continue
+            command = data.command_joints_rad[row]
+            feedback = measured_joints[feedback_row]
+            if np.isfinite(command).all() and np.isfinite(feedback).all():
+                aligned_errors.append(float(np.linalg.norm(command - feedback)))
+        if aligned_errors:
+            command_error_norm = aligned_errors
     blocked = Counter(reason for reason in data.blocked_reasons[sl] if reason)
     states = Counter(state for state in data.execution_states[sl] if state)
     commands = [
@@ -1009,6 +1067,10 @@ def compute_metrics(data: AnalysisData, start_index: int = 0, end_index: int | N
         "qpos_step_norm": _stat(qpos_delta),
         "action_error_norm": _stat(error_norm),
         "command_tracking_error_norm": _stat(command_error_norm),
+        "tracking_error_alignment": (
+            "command_at_to_first_feedback_after_publication"
+            if data.kind == "deployment" else "same_sample"
+        ),
     }
 
 

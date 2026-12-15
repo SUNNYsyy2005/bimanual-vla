@@ -1473,7 +1473,7 @@ class AsyncInferencePipelineTest(unittest.TestCase):
         execution, piper = self.configured_execution(protocol, servo_backend="ruckig")
         actions = self.joint_chunk(50, .02)
         # 10:01 failure: a future joint3 target, not the current command.
-        actions[31, 2] = .10799222439527512
+        actions[31, 2] = .12799222439527512
         result = execution_result(actions)
         result['rtc'] = {'prefix_source': 'client_planner', 'client_plan_id': None}
         self.assertTrue(execution.queue_result(result, self.raw_state, self.qpos, protocol,
@@ -1487,7 +1487,7 @@ class AsyncInferencePipelineTest(unittest.TestCase):
         self.assertFalse(execution.pending_actions)
         self.assertTrue(execution.unsafe_active)
         self.assertIn('source_index=31', execution.blocked_reason)
-        self.assertIn('joint3 target 0.10799', execution.blocked_reason)
+        self.assertIn('joint3 target 0.12799', execution.blocked_reason)
         loop.hold.assert_called_once()
         loop.pause.assert_not_called()
         loop.install_chunk.assert_not_called()

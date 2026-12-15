@@ -71,7 +71,9 @@ class DataProcessAnalysisTest(unittest.TestCase):
             x, velocity, switches = trajectory_motion_series(
                 data, 0, 10, stream="model_raw", order=1, joint_index=0,
             )
-            np.testing.assert_allclose(switches, [.25])
+            # The forecast becomes superseded when its replacement is first
+            # published, not when the inference response merely arrives.
+            np.testing.assert_allclose(switches, [.2])
             np.testing.assert_allclose(velocity[np.isfinite(velocity)], [20, 40, 60, 20, 20, 20])
             self.assertEqual(int(np.isnan(velocity).sum()), 3)  # Two chunk starts plus separator.
             self.assertTrue(np.all(np.isfinite(x)))
@@ -111,21 +113,27 @@ class DataProcessAnalysisTest(unittest.TestCase):
             self.assertEqual(unit, "rad/s")
             self.assertEqual(
                 [item[0] for item in chart_series],
-                ["Policy output", "Smoothed policy", "Command sent"],
+                ["Earlier prediction (forecast)", "Policy output (forecast)",
+                 "Smoothed policy (forecast)", "Command sent (executed reference)"],
             )
             np.testing.assert_allclose(panel.chart_markers[0][1], [.25])
             np.testing.assert_allclose(panel.chart_markers[1][1], [.2])
             self.assertEqual(len(chart_series[0][1]), len(panel.chart_series_x[0]))
             self.assertEqual(len(chart_series[1][1]), len(panel.chart_series_x[1]))
             self.assertEqual(len(chart_x), sum(map(len, panel.chart_series_x)))
-            np.testing.assert_allclose(chart_series[0][1][np.isfinite(chart_series[0][1])],
-                                       model_norm[np.isfinite(model_norm)])
+            policy_values = chart_series[1][1][np.isfinite(chart_series[1][1])]
+            earlier_values = chart_series[0][1][np.isfinite(chart_series[0][1])]
             np.testing.assert_allclose(
-                chart_series[1][1][np.isfinite(chart_series[1][1])],
-                chart_series[0][1][np.isfinite(chart_series[0][1])],
+                np.sort(np.concatenate((policy_values, earlier_values))),
+                np.sort(model_norm[np.isfinite(model_norm)]),
             )
-            np.testing.assert_allclose(chart_series[2][1][np.isfinite(chart_series[2][1])],
-                                       sent_velocity[np.isfinite(sent_velocity)])
+            np.testing.assert_allclose(
+                chart_series[2][1][np.isfinite(chart_series[2][1])], policy_values,
+            )
+            np.testing.assert_allclose(
+                chart_series[3][1][np.isfinite(chart_series[3][1])],
+                sent_velocity[np.isfinite(sent_velocity)],
+            )
 
             class Canvas:
                 def __init__(self):
@@ -163,10 +171,9 @@ class DataProcessAnalysisTest(unittest.TestCase):
             panel.chart_y_label = unit
             panel.font_name = "Arial"
             DataProcessPanel._draw_chart(panel)
-            switch_lines = [(line, kwargs) for line, kwargs in canvas.dashed if len(line) == 4 and line[1] == 40]
-            self.assertEqual(len(switch_lines), 2)
+            switch_lines = [(line, kwargs) for line, kwargs in canvas.dashed if len(line) == 4 and line[3] > 100]
+            self.assertEqual(len(switch_lines), 1)
             by_color = {kwargs["fill"]: line for line, kwargs in switch_lines}
-            self.assertAlmostEqual(by_color["#1a73e8"][0], 58 + .25 / .5 * (600 - 58 - 18))
             self.assertAlmostEqual(by_color["#e76f51"][0], 58 + .2 / .5 * (600 - 58 - 18))
             self.assertTrue(any(kwargs.get("fill") == "#1a73e8" and len(line) > 4
                                 for line, kwargs in canvas.lines))
@@ -178,7 +185,7 @@ class DataProcessAnalysisTest(unittest.TestCase):
             np.testing.assert_allclose(panel.chart_markers[0][1], [.25])
             np.testing.assert_allclose(panel.chart_markers[1][1], [.2])
             self.assertEqual(panel.chart_y_label, "rad/s²")
-            self.assertEqual(len(panel.chart_series), 3)
+            self.assertEqual(len(panel.chart_series), 4)
 
             groups = available_plot_groups(data)
             self.assertEqual(groups["Trajectory"], ("Position", "Velocity", "Acceleration", "Tracking error"))
@@ -188,13 +195,13 @@ class DataProcessAnalysisTest(unittest.TestCase):
             panel.plot_var = SimpleNamespace(get=lambda: "Position")
             positions_series, positions_x, positions_unit = DataProcessPanel._make_series(panel, 0, 10)
             self.assertEqual([name for name, *_ in positions_series[:2]], ["Measured", "Recorded target"])
-            self.assertIn("Policy output", [name for name, *_ in positions_series])
+            self.assertIn("Policy output (forecast)", [name for name, *_ in positions_series])
             self.assertIn("Smoothed policy", [name for name, *_ in positions_series])
-            self.assertEqual([item[0] for item in panel.chart_markers], ["New prediction", "Sent chunk switch"])
+            self.assertEqual([item[0] for item in panel.chart_markers], ["Prediction available", "Chunk execution switch"])
             panel.chart_series, panel.chart_x, panel.chart_y_label = positions_series, positions_x, positions_unit
             canvas.dashed.clear()
             DataProcessPanel._draw_chart(panel)
-            self.assertEqual(len([line for line, _kwargs in canvas.dashed if len(line) == 4 and line[1] == 40]), 2)
+            self.assertEqual(len([line for line, _kwargs in canvas.dashed if len(line) == 4 and line[3] > 100]), 1)
             panel.plot_var = SimpleNamespace(get=lambda: "Tracking error")
             error_series, _, _ = DataProcessPanel._make_series(panel, 0, 10)
             self.assertEqual(len(error_series), 1)

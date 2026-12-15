@@ -19,6 +19,7 @@ from bimanual_vla.data.analysis import (
     AnalysisData,
     compute_metrics,
     compute_end_effector_positions,
+    deployment_feedback_indices,
     jitter_plot_series,
     load_analysis_data,
     motion_joint_names,
@@ -228,6 +229,7 @@ class DataProcessPanel(ttk.Frame):
                 "control",
                 "inference",
                 "latency",
+                "tracking",
                 "jitter",
                 "sent",
                 "action_rows",
@@ -236,6 +238,10 @@ class DataProcessPanel(ttk.Frame):
                 "unsafe_events",
                 "discarded_rows",
             )
+        }
+        self.inference_vars = {
+            key: tk.StringVar(value="—")
+            for key in ("control", "policy", "rtc", "rtc_details", "inference", "action")
         }
         self.chart: tk.Canvas | None = None
         self.chart_series: list[tuple[str, np.ndarray, str]] = []
@@ -267,6 +273,12 @@ class DataProcessPanel(ttk.Frame):
             "Analysis.Treeview.Heading",
             font=(self.font_name, 10, "bold"),
             padding=(6, 9),
+        )
+        analysis_style.configure(
+            "Analysis.Compact.Treeview",
+            rowheight=24,
+            font=(self.font_name, 9),
+            padding=(2, 1),
         )
         self.columnconfigure(0, weight=0, minsize=300)
         self.columnconfigure(1, weight=1)
@@ -338,7 +350,8 @@ class DataProcessPanel(ttk.Frame):
         cards = (
             ("source", "Source"), ("duration", "Selected duration"),
             ("control", "Control rate"), ("inference", "Model commands"),
-            ("latency", "Round-trip P50 / P95"), ("jitter", "Tick jitter P95"),
+            ("latency", "Round-trip P50 / P95"), ("tracking", "Tracking P50 / P95 / P99"),
+            ("jitter", "Tick jitter P95"),
             ("sent", "Command coverage"),
         )
         for index, (key, title) in enumerate(cards):
@@ -361,8 +374,8 @@ class DataProcessPanel(ttk.Frame):
         accounting.columnconfigure(4, weight=0)
         accounting.rowconfigure(0, minsize=58)
         accounting.rowconfigure(1, minsize=58)
-        accounting.rowconfigure(2, minsize=32)
-        accounting.rowconfigure(3, weight=1)
+        accounting.rowconfigure(2, minsize=58)
+        accounting.rowconfigure(3, minsize=30)
         accounting_cards = (
             ("action_rows", "Rows returned by model"),
             ("executed_actions", "Control actions sent"),
@@ -376,25 +389,43 @@ class DataProcessPanel(ttk.Frame):
             card.grid(row=row, column=column, sticky="nsew", padx=4, pady=5, ipady=4)
             tk.Label(card, text=title, bg="#f7f8fa", fg="#68707d", font=("Liberation Serif", 9), anchor="w").pack(fill="x", padx=8, pady=(5, 1))
             tk.Label(card, textvariable=self.metric_vars[key], bg="#f7f8fa", fg="#202124", font=("Liberation Serif", 10, "bold"), anchor="w").pack(fill="x", padx=8, pady=(0, 5))
+        inference = ttk.LabelFrame(accounting, text="Inference configuration", padding=(5, 3))
+        inference.grid(row=2, column=0, columnspan=4, sticky="ew", padx=3, pady=(2, 4))
+        for column in range(3):
+            inference.columnconfigure(column, weight=1, uniform="inference-parameter")
+        inference_items = (
+            ("control", "Control mode"),
+            ("policy", "Policy action"),
+            ("rtc", "RTC"),
+            ("rtc_details", "RTC settings"),
+            ("inference", "Inference"),
+            ("action", "Action stream"),
+        )
+        for index, (key, title) in enumerate(inference_items):
+            row, column = divmod(index, 3)
+            cell = tk.Frame(inference, bg="#f7f8fa", highlightthickness=1, highlightbackground="#e4e7ec")
+            cell.grid(row=row, column=column, sticky="ew", padx=2, pady=1)
+            tk.Label(cell, text=title, bg="#f7f8fa", fg="#68707d", font=("Liberation Serif", 8), anchor="w").pack(fill="x", padx=5, pady=(2, 0))
+            tk.Label(cell, textvariable=self.inference_vars[key], bg="#f7f8fa", fg="#202124", font=("Liberation Serif", 9, "bold"), anchor="w").pack(fill="x", padx=5, pady=(0, 2))
         ttk.Label(
             accounting,
-            text="Trajectory jitter · policy output uses the full horizon; sent uses issued joint commands",
+            text="Raw policy = full forecast horizon; executed = published commands at RTC switch",
             foreground="#68707d",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(5, 2))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 1))
         self.jitter_tree = ttk.Treeview(
-            accounting, columns=("metric", "model", "sent"), show="headings", height=8,
-            style="Analysis.Treeview",
+            accounting, columns=("metric", "model", "sent"), show="headings", height=4,
+            style="Analysis.Compact.Treeview",
         )
         for key, title, width in (
             ("metric", "Metric", 240),
-            ("model", "Policy output", 170),
-            ("sent", "Command sent", 170),
+            ("model", "Raw policy horizon (forecast)", 210),
+            ("sent", "Executed command (RTC-aligned)", 210),
         ):
             self.jitter_tree.heading(key, text=title)
             self.jitter_tree.column(key, width=width, minwidth=110, stretch=True)
-        self.jitter_tree.grid(row=3, column=0, columnspan=4, sticky="nsew", padx=(4, 0), pady=(0, 4))
+        self.jitter_tree.grid(row=4, column=0, columnspan=4, sticky="ew", padx=(4, 0), pady=(0, 4))
         jitter_scroll = ttk.Scrollbar(accounting, orient="vertical", command=self.jitter_tree.yview)
-        jitter_scroll.grid(row=3, column=4, sticky="ns", padx=(4, 4), pady=(0, 4))
+        jitter_scroll.grid(row=4, column=4, sticky="ns", padx=(4, 4), pady=(0, 4))
         self.jitter_tree.configure(yscrollcommand=jitter_scroll.set)
 
         controls = ttk.LabelFrame(charts, text="Analysis range", padding=8)
@@ -706,6 +737,12 @@ class DataProcessPanel(ttk.Frame):
         self.metric_vars["inference"].set(str(metrics.get("model_command_count") or 0))
         p50, p95 = round_trip.get("median"), round_trip.get("p95")
         self.metric_vars["latency"].set("—" if p50 is None else f"{p50:.0f} / {p95:.0f} ms")
+        tracking = metrics.get("command_tracking_error_norm") or {}
+        tracking_values = (tracking.get("median"), tracking.get("p95"), tracking.get("p99"))
+        self.metric_vars["tracking"].set(
+            "—" if any(value is None for value in tracking_values)
+            else " / ".join(f"{float(value):.3f}" for value in tracking_values) + " rad"
+        )
         jitter = tick.get("p95")
         self.metric_vars["jitter"].set("—" if jitter is None else f"{jitter:.1f} ms")
         self.metric_vars["sent"].set(f"{float(metrics.get('command_sent_fraction') or 0) * 100:.1f}%")
@@ -717,6 +754,7 @@ class DataProcessPanel(ttk.Frame):
         self.metric_vars["rejected_rows"].set(str(rejected_rows))
         self.metric_vars["unsafe_events"].set(str(unsafe))
         self.metric_vars["discarded_rows"].set(str(discarded))
+        self._update_inference_parameters()
         for item in self.jitter_tree.get_children():
             self.jitter_tree.delete(item)
         jitter_metrics = metrics.get("trajectory_jitter") or {}
@@ -732,6 +770,97 @@ class DataProcessPanel(ttk.Frame):
                 count = int(values.get(count_key) or 0)
                 return "—" if value is None else f"{float(value):.4f} (n={count})"
             self.jitter_tree.insert("", "end", values=(label, display(model), display(sent_jitter)))
+
+    def _update_inference_parameters(self) -> None:
+        """Show parameters recorded by the current deployment metadata schema."""
+        metadata = self.data.metadata if self.data is not None else {}
+        runtime = metadata.get("runtime_configuration")
+        runtime = runtime if isinstance(runtime, dict) else {}
+        protocol = metadata.get("policy_protocol")
+        protocol = protocol if isinstance(protocol, dict) else {}
+        rtc = runtime.get("rtc")
+        rtc = rtc if isinstance(rtc, dict) else {}
+
+        control_modes = {
+            "local_ik_joint": "EEF pose → local IK",
+            "piper_eef": "EEF pose → Piper EEF",
+        }
+        control_mode = runtime.get("eef_control_mode")
+        if schema := protocol.get("schema"):
+            if schema == "joint":
+                control_label = "Joint-angle control"
+            elif schema == "delivery":
+                control_label = control_modes.get(control_mode, "—") if isinstance(control_mode, str) else "—"
+            else:
+                control_label = "—"
+        else:
+            control_label = "—"
+        self.inference_vars["control"].set(control_label)
+
+        policy_parts = []
+        schema = protocol.get("schema")
+        if isinstance(schema, str) and schema in {"joint", "delivery"}:
+            policy_parts.append(str(schema))
+        action_dim = protocol.get("action_dim")
+        if isinstance(action_dim, int) and action_dim > 0:
+            policy_parts.append(f"{action_dim}D")
+        semantics = protocol.get("action_semantics")
+        semantics_labels = {
+            "absolute_joint_position_opening_fraction": "absolute joint target",
+            "absolute_eef_target": "absolute EEF target",
+            "eef_delta_base_xyz_left_rotvec_gripper_target": "EEF step delta",
+            "eef_delta_chunk_origin_base_xyz_left_rotvec_gripper_target": "EEF chunk delta",
+            "eef_delta_chunk_origin_base_xyz_left_rotvec_gripper_opening_target": "EEF chunk delta",
+        }
+        if isinstance(semantics, str) and semantics in semantics_labels:
+            policy_parts.append(semantics_labels[semantics])
+        self.inference_vars["policy"].set(" · ".join(policy_parts) if policy_parts else "—")
+
+        rtc_enabled = rtc.get("enabled")
+        if isinstance(rtc_enabled, bool):
+            self.inference_vars["rtc"].set("On" if rtc_enabled else "Off")
+        else:
+            self.inference_vars["rtc"].set("—")
+        rtc_parts = []
+        for key, label in (
+            ("execution_horizon", "horizon"),
+            ("inference_delay_steps", "delay"),
+            ("max_guidance_weight", "weight"),
+            ("prefix_attention_schedule", "prefix"),
+        ):
+            value = rtc.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                rendered = f"{value:g}"
+            elif isinstance(value, str) and value:
+                rendered = value
+            else:
+                continue
+            rtc_parts.append(f"{label} {rendered}")
+        self.inference_vars["rtc_details"].set(" · ".join(rtc_parts) if rtc_parts else "—")
+
+        inference_parts = []
+        asynchronous = runtime.get("async_inference")
+        if isinstance(asynchronous, bool):
+            inference_parts.append("async" if asynchronous else "sync")
+        trigger = runtime.get("inference_trigger_mode")
+        if isinstance(trigger, str) and trigger in {"periodic", "chunk_step"}:
+            inference_parts.append(str(trigger))
+        inference_hz = runtime.get("inference_hz")
+        if isinstance(inference_hz, (int, float)) and not isinstance(inference_hz, bool):
+            inference_parts.append(f"{inference_hz:g} Hz")
+        trigger_step = runtime.get("inference_trigger_step")
+        if isinstance(trigger_step, int) and trigger_step > 0:
+            inference_parts.append(f"step {trigger_step}")
+        self.inference_vars["inference"].set(" · ".join(inference_parts) if inference_parts else "—")
+
+        action_parts = []
+        action_hz = protocol.get("action_hz")
+        if isinstance(action_hz, (int, float)) and not isinstance(action_hz, bool):
+            action_parts.append(f"{action_hz:g} Hz")
+        horizon = protocol.get("action_horizon")
+        if isinstance(horizon, int) and horizon > 0:
+            action_parts.append(f"horizon {horizon}")
+        self.inference_vars["action"].set(" · ".join(action_parts) if action_parts else "—")
 
     def _update_events(self, metrics: dict[str, object]) -> None:
         for item in self.events_tree.get_children():
@@ -815,7 +944,7 @@ class DataProcessPanel(ttk.Frame):
         self._draw_chart()
 
     def _render_chart_legend(self) -> None:
-        """Render a spacious, multi-column legend below the plotting area."""
+        """Render curve and event-marker legends below the plotting area."""
         if not hasattr(self, "legend_frame"):
             return
         for child in self.legend_frame.winfo_children():
@@ -845,6 +974,40 @@ class DataProcessPanel(ttk.Frame):
             )
             check.grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 12), pady=1)
             self.chart_legend_widgets[label] = check
+        series_rows = (len(series) + 2) // 3
+        marker_items = [
+            (label, color)
+            for label, _times, color in getattr(self, "chart_markers", [])
+            if len(_times)
+        ]
+        if marker_items:
+            marker_title = ttk.Label(
+                self.legend_frame,
+                text="Event markers (each vertical line is one event):",
+                foreground="#68707d",
+            )
+            marker_title.grid(
+                row=series_rows,
+                column=0,
+                columnspan=3,
+                sticky="w",
+                padx=4,
+                pady=(6, 1),
+            )
+            for index, (label, color) in enumerate(marker_items):
+                marker = tk.Frame(self.legend_frame)
+                marker.grid(
+                    row=series_rows + 1 + index // 3,
+                    column=index % 3,
+                    sticky="w",
+                    padx=(4, 12),
+                    pady=1,
+                )
+                swatch = tk.Canvas(marker, width=18, height=12, highlightthickness=0,
+                                   background="#ffffff")
+                swatch.pack(side="left", padx=(0, 5))
+                swatch.create_line(9, 1, 9, 11, fill=color, dash=(4, 3), width=2)
+                ttk.Label(marker, text=label, foreground="#68707d").pack(side="left")
 
     def _plot_changed(self) -> None:
         self._update_signal_options()
@@ -944,8 +1107,8 @@ class DataProcessPanel(ttk.Frame):
             self.chart_markers = [
                 (label, switches, color)
                 for label, switches, color in (
-                    ("New prediction", model_switches, "#1a73e8"),
-                    ("Sent chunk switch", sent_switches, "#e76f51"),
+                    ("Prediction available", model_switches, "#1a73e8"),
+                    ("Chunk execution switch", sent_switches, "#e76f51"),
                 )
                 if len(switches)
             ]
@@ -1003,21 +1166,30 @@ class DataProcessPanel(ttk.Frame):
             )
             series: list[tuple[str, np.ndarray, str]] = []
             if np.isfinite(older_values).any():
-                series.append(("Earlier prediction", older_values, "#8ab4f8"))
+                series.append(("Earlier prediction (forecast)", older_values, "#8ab4f8"))
                 self.chart_series_x.append(model_x)
                 self.chart_series_dash_patterns.append((4, 3))
             series.extend((
-                ("Policy output", current_values, "#1a73e8"),
-                ("Smoothed policy", smooth_values, "#0f9d8a"),
-                ("Command sent", sent_values, "#e76f51"),
+                ("Policy output (forecast)", current_values, "#1a73e8"),
+                ("Smoothed policy (forecast)", smooth_values, "#0f9d8a"),
+                ("Command sent (executed reference)", sent_values, "#e76f51"),
             ))
             self.chart_series_x.extend((model_x, smooth_x, sent_x))
             self.chart_series_dash_patterns.extend((None, None, None))
             return series, np.concatenate(self.chart_series_x), unit
         if plot in CHUNK_VIEWS:
             metric, unit = CHUNK_VIEWS[plot]
-            x, model, sent = jitter_plot_series(data, start, end, metric)
-            return [("Policy output", model, "#1a73e8"), ("Command sent", sent, "#e76f51")], x, unit
+            x, _model, sent = jitter_plot_series(
+                data, start, end, metric, streams=("command_sent",)
+            )
+            switches = sent_chunk_switch_indices(data, start, end)
+            switch_times = data.timestamps[switches] - data.timestamps[0]
+            self.chart_series_x = [x]
+            self.chart_markers = (
+                [("RTC execution switch", switch_times, "#1a73e8")]
+                if len(switch_times) else []
+            )
+            return [("Executed command boundary (RTC-aligned)", sent, "#e76f51")], x, unit
         if plot == "Inference latency":
             records = [r for r in data.command_records if isinstance(r.get("captured_at"), (int, float))]
             records = [r for r in records if times[0] + data.timestamps[0] <= float(r["captured_at"]) <= times[-1] + data.timestamps[0]]
@@ -1081,19 +1253,32 @@ class DataProcessPanel(ttk.Frame):
             self.chart_series_x = [times]
             self.chart_series_dash_patterns = [None]
             if data.kind == "deployment" and data.command_joints_rad.ndim == 2:
-                # ``command_action`` is the queued model target and can be
-                # many steps ahead of feedback.  Use the quantized joint
-                # reference actually published to Piper for tracking error.
-                measured_joints = _deployment_joint_values(measured)
-                sent = data.command_joints_rad[start : end + 1]
+                # Feedback is captured before execute_next publishes this
+                # row's command.  Plot the error at the first feedback sample
+                # after publication, matching the runtime tracking guard.
+                measured_joints = _deployment_joint_values(data.measured)
                 command_index = _deployment_joint_index(index, measured.shape[1])
-                if command_index is not None and command_index < sent.shape[1] and command_index < measured_joints.shape[1]:
+                feedback_indices = deployment_feedback_indices(data)
+                aligned = np.full(end - start + 1, np.nan, dtype=np.float64)
+                if command_index is not None:
+                    for row in range(start, min(end + 1, len(feedback_indices))):
+                        feedback_row = int(feedback_indices[row])
+                        if not (start <= feedback_row <= end):
+                            continue
+                        command = data.command_joints_rad[row]
+                        if (command_index < len(command)
+                                and feedback_row < len(measured_joints)
+                                and np.isfinite(command[command_index])
+                                and np.isfinite(measured_joints[feedback_row, command_index])):
+                            aligned[feedback_row - start] = (
+                                command[command_index] - measured_joints[feedback_row, command_index]
+                            )
                     command_names = motion_joint_names(data)
                     return [(
-                        f"{command_names[command_index]} command - measured",
-                        sent[:, command_index] - measured_joints[:, command_index],
+                        f"{command_names[command_index]} command - next feedback",
+                        aligned,
                         "#7c4dff",
-                    )], times, "command - measured"
+                    )], times, "command - next feedback"
             return [(f"{data.names[index]} target - measured", desired[:, index] - measured[:, index], "#7c4dff")], times, "target - measured"
         series = [
             ("Measured", measured[:, index], "#68707d"),
@@ -1129,11 +1314,11 @@ class DataProcessPanel(ttk.Frame):
                 smoothed=True,
             )
             if np.isfinite(older).any():
-                series.append(("Earlier prediction", older, "#8ab4f8"))
+                series.append(("Earlier prediction (forecast)", older, "#8ab4f8"))
                 self.chart_series_x.append(model_x)
                 self.chart_series_dash_patterns.append((4, 3))
             if np.isfinite(current).any():
-                series.append(("Policy output", current, "#1a73e8"))
+                series.append(("Policy output (forecast)", current, "#1a73e8"))
                 self.chart_series_x.append(model_x)
                 self.chart_series_dash_patterns.append(None)
             if np.isfinite(smooth_current).any():
@@ -1167,7 +1352,7 @@ class DataProcessPanel(ttk.Frame):
                 canvas.create_text(width / 2, height / 2, text=f"3D trajectory unavailable: {exc}",
                                    fill="#68707d", font=(self.font_name, 10))
             return
-        left, top, right, bottom = 58, 40 if self.chart_markers else 24, 18, 40
+        left, top, right, bottom = 58, 24, 18, 40
         if not self.chart_series or not len(self.chart_x):
             canvas.create_text(width // 2, height // 2, text="Select a source to display a chart", fill="#68707d", font=(self.font_name, 11))
             return
@@ -1216,15 +1401,24 @@ class DataProcessPanel(ttk.Frame):
                                font=(self.font_name, 11))
         dash_patterns = getattr(self, "chart_series_dash_patterns", [])
         if self.chart_markers:
-            for _marker_label, marker_times, color in self.chart_markers:
+            for marker_label, marker_times, color in self.chart_markers:
                 for marker in marker_times:
                     if xmin <= marker <= xmax:
                         x_pixel = left + (float(marker) - xmin) * xscale
-                        canvas.create_line(x_pixel, top, x_pixel, height - bottom, fill=color, dash=(4, 3), width=1)
-            for index, (marker_label, _times, color) in enumerate(self.chart_markers):
-                marker_x = left + 8 + index * min(180, max(120, (width - left - right) // 2))
-                canvas.create_line(marker_x, 26, marker_x + 14, 26, fill=color, dash=(4, 3))
-                canvas.create_text(marker_x + 18, 26, text=marker_label, fill="#68707d", anchor="w", font=(self.font_name, 8))
+                        # Prediction arrival is an informational event and is
+                        # intentionally kept as a short top tick. The full
+                        # height marker is reserved for the actual generation
+                        # switch that changes the command being executed.
+                        if "Prediction" in marker_label:
+                            canvas.create_line(
+                                x_pixel, top, x_pixel, top + 16,
+                                fill=color, dash=(4, 3), width=1,
+                            )
+                        else:
+                            canvas.create_line(
+                                x_pixel, top, x_pixel, height - bottom,
+                                fill=color, dash=(4, 3), width=1,
+                            )
         for series_index, (label, values, color) in enumerate(self.chart_series):
             is_visible = visible.get(label, True)
             if not is_visible:

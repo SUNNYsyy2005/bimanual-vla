@@ -3,7 +3,7 @@
 from bimanual_vla.collection.can_identity import resolve_can_selector
 from bimanual_vla.collection.quest import DEFAULT_MODEL_DIR
 from bimanual_vla.collection.quest.control import (
-    DEFAULT_TELEOP_SPEED_PCT, QuestController, QuestHardware,
+    DEFAULT_TELEOP_SPEED_PCT, MEASURED_LIMIT_TOLERANCE_RAD, QuestController, QuestHardware,
 )
 from bimanual_vla.device_guard import RuntimeDeviceGuard, check_devices
 
@@ -32,8 +32,8 @@ class IdleButtons:
 
 
 class IdleQuestHardware(QuestHardware):
-    def __init__(self, arms, guard=None):
-        super().__init__(arms)
+    def __init__(self, arms, guard=None, *, mit_mode=False):
+        super().__init__(arms, mit_mode=mit_mode)
         self.guard = guard
 
     def check_ownership(self):
@@ -46,16 +46,19 @@ class IdleQuestHardware(QuestHardware):
         # alone never releases brakes or changes the robot's control mode.
         fresh = self.prepare_for_reset(
             self.read(), speed_pct=DEFAULT_TELEOP_SPEED_PCT, sides=(side,))
-        self.send(side, fresh[side])
+        self.send(side, fresh[side], tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
 
 
 class IdleQuestSession:
     """Own CAN feedback handles and exactly one writer, without a recorder."""
 
-    def __init__(self, *, arms, cameras, arm_mode, arm_side, model_dir, serial, resolver=""):
+    def __init__(self, *, arms, cameras, arm_mode, arm_side, model_dir, serial, resolver="",
+                 mit_mode=False):
         self.request = dict(purpose="deployment", arm_mode=arm_mode, arm_side=arm_side,
                             arms=dict(arms), cameras=dict(cameras), resolver=resolver)
         self.model_dir, self.serial = model_dir or DEFAULT_MODEL_DIR, serial
+        # Same toggle as inference ModeCtrl, so idle VR and policy share one mode.
+        self.mit_mode = bool(mit_mode)
         self.arms = {}
         self.controller = None
         self.guard = None
@@ -76,7 +79,7 @@ class IdleQuestSession:
         # closes it before accepting any other hardware owner.
         for side, selector in selectors.items():
             self.arms[side] = connect_piper(selector)
-        hardware = IdleQuestHardware(self.arms, self.guard)
+        hardware = IdleQuestHardware(self.arms, self.guard, mit_mode=self.mit_mode)
         self.controller = QuestController(self.arms, self.model_dir, self.serial, hardware=hardware)
         self.controller.collection_buttons = IdleButtons()
         self.controller.start()
@@ -93,6 +96,13 @@ class IdleQuestSession:
                 for side, hand in (("left", "l"), ("right", "r"))
             },
         }
+
+    def engaged(self):
+        """True while any side holds Y/B and VR, not the panel, commands the arm."""
+        controller = self.controller
+        if controller is None:
+            return False
+        return any(clutch.active for clutch in controller.clutches.values())
 
     def close(self):
         # If the writer cannot stop, keep all handles/locks and propagate the

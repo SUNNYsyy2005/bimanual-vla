@@ -43,8 +43,21 @@ def runtime(tmp_path, *, safe=True):
                            gripper_effort=1000, recap_control_dir=tmp_path, recap_session_id="s")
     fresh = SimpleNamespace(_filtered_gripper_opening={}, servo_loop=None)
     with patch("bimanual_vla.deployment.recap_runtime.RecapQuest", return_value=quest):
-        result = RecapRuntime(controller, args, Mock(run_dir=tmp_path), Mock(), lambda: fresh)
+        result = RecapRuntime(controller, args, Mock(run_dir=tmp_path), Mock(), lambda: fresh,
+                              vr_enabled=True)
     return result, quest, calls, fresh
+
+
+@pytest.mark.parametrize("mit_mode", [False, True])
+def test_vr_takeover_writer_follows_inference_mit_toggle(tmp_path, mit_mode):
+    controller = SimpleNamespace(pipers={"left": object(), "right": object()}, servo_loop=None)
+    args = SimpleNamespace(recap_quest_model_dir="model", recap_adb_serial="",
+                           gripper_effort=1000, recap_control_dir=tmp_path, recap_session_id="s",
+                           mit_mode=mit_mode)
+    with patch("bimanual_vla.deployment.recap_runtime.RecapQuest") as factory:
+        factory.return_value.controller.status = "ready"
+        RecapRuntime(controller, args, Mock(run_dir=tmp_path), Mock(), lambda: None, vr_enabled=True)
+    assert factory.call_args.kwargs["mit_mode"] is mit_mode
 
 
 def test_handoff_orders_stop_settle_engage_and_keeps_commanded_grip(tmp_path):
@@ -159,3 +172,26 @@ def test_a_stop_failure_keeps_fault_and_does_not_request_success_dialog(tmp_path
     assert result.session.error
     assert result.session.outcome == "aborted"
     assert not result.session.label_requested
+
+
+def test_recap_hold_forwards_feedback_tolerance_through_send_wrapper():
+    import numpy as np
+    import pytest
+    from unittest.mock import Mock, patch
+    from bimanual_vla.deployment import recap_quest as rq
+    limits = np.tile([-1., 1.], (6, 1))
+    limits[1, 0] = 0
+    arm = Mock()
+    with patch.object(rq, 'QuestController') as factory, \
+            patch.object(rq, 'effective_limits', return_value=limits):
+        factory.return_value.solver_factory = Mock()
+        quest = rq.RecapQuest({'right': arm}, 'model', 'serial')
+    quest.hardware.read = Mock(return_value={})
+    quest.hardware.check_ownership = Mock()
+    held = np.r_[0., np.deg2rad(-1.928), np.zeros(4), .5]
+    quest.hold({'right': held})  # measured hold from stop(): within tolerance
+    assert arm.JointCtrl.call_args.args == (0, -1928, 0, 0, 0, 0)
+    np.testing.assert_array_equal(quest.last_sent['right'], held)
+    # A direct write without the tolerance stays strict.
+    with pytest.raises(RuntimeError, match='J2='):
+        quest.hardware.send('right', held)

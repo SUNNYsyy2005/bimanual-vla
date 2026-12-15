@@ -11,8 +11,15 @@ import time
 
 import numpy as np
 
+from bimanual_vla.deployment.hardware_safety import IK_FEEDBACK_LIMIT_TOLERANCE_RAD
+
 from .input import QuestReader, adjusted_pose
 from .ik import IKRejected, QuestIK
+
+# Measured-pose targets (holds, engagement, adoption, reset start) use the same
+# feedback tolerance as inference: held exactly, never clipped. Streamed
+# teleoperation never moves farther out than the previous command.
+MEASURED_LIMIT_TOLERANCE_RAD = IK_FEEDBACK_LIMIT_TOLERANCE_RAD
 
 # Every writer tick moves the sent command toward the latest IK goal at this
 # joint speed, instead of jumping once per (irregularly delivered) VR sample.
@@ -30,19 +37,26 @@ class InvalidCommand(IKRejected):
     """A command rejected before any SDK write; safe to report without exiting."""
 
 
-def validate_command(side, target, limits):
+def validate_command(side, target, limits, *, tolerance=0.):
+    """Reject before any SDK write; tolerance widens joint limits for measured poses only."""
     target = np.asarray(target, dtype=float)
+    tolerance = float(tolerance)
+    if not 0. <= tolerance <= MEASURED_LIMIT_TOLERANCE_RAD:
+        raise ValueError(f"invalid joint-limit tolerance {tolerance!r}")
     reason = None
     if target.shape != (7,):
         reason = f"expected 7 values, got shape {target.shape}"
     elif not np.isfinite(target).all():
         reason = "non-finite values"
     else:
-        outside = np.flatnonzero((target[:6] < limits[:, 0]) | (target[:6] > limits[:, 1]))
+        outside = np.flatnonzero((target[:6] < limits[:, 0] - tolerance)
+                                 | (target[:6] > limits[:, 1] + tolerance))
         if outside.size:
+            suffix = (f" (beyond {np.rad2deg(tolerance):.3f} deg feedback tolerance)"
+                      if tolerance else "")
             reason = "; ".join(
                 f"J{i + 1}={np.rad2deg(target[i]):.9f} deg outside "
-                f"[{np.rad2deg(limits[i, 0]):.9f}, {np.rad2deg(limits[i, 1]):.9f}] deg"
+                f"[{np.rad2deg(limits[i, 0]):.9f}, {np.rad2deg(limits[i, 1]):.9f}] deg{suffix}"
                 for i in outside)
         elif not 0 <= target[6] <= 1:
             reason = f"gripper={target[6]:.9f} outside [0, 1]"
@@ -130,12 +144,18 @@ class Clutch:
 class QuestHardware:
     """Share session feedback handles, own the sole VR motion-writing thread."""
 
-    def __init__(self, arms, *, gripper_effort=1000):
+    def __init__(self, arms, *, gripper_effort=1000, mit_mode=False):
         self.arms = arms
         self.locks, self.monitors, self.limits = [], {}, {}
         self.enabled = set()
         self.gripper_effort = gripper_effort
+        self.mit_mode = bool(mit_mode)
         self.last_targets = {}
+
+    @property
+    def mit_mode_byte(self):
+        """ModeCtrl is_mit_mode value; follows the inference MIT toggle."""
+        return 0xAD if self.mit_mode else 0x00
 
     def open(self):
         from bimanual_vla.collection.replay import RemoteCommandMonitor
@@ -237,7 +257,8 @@ class QuestHardware:
             q = np.asarray(measured.get(side), dtype=float)
             if q.shape != (7,) or not np.isfinite(q).all():
                 raise RuntimeError(f"{side}: measured pose is not a finite 7D reset hold")
-            validate_command(side, q, self.limits[side])
+            # Same feedback tolerance as inference: the measured pose is held as-is.
+            validate_command(side, q, self.limits[side], tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
             status = arm_status_dict(self.arms[side])
             driver = driver_enable_status_dict(self.arms[side])
             statuses[side], drivers[side] = status, driver
@@ -258,7 +279,7 @@ class QuestHardware:
             for side in needs_enable:
                 arm = self.arms[side]
                 arm.EnablePiper()
-                arm.ModeCtrl(1, 1, int(speed_pct), 0x00)
+                arm.ModeCtrl(1, 1, int(speed_pct), self.mit_mode_byte)
                 q = np.asarray(measured[side], dtype=float)
                 arm.JointCtrl(*[round(float(value) * 180000 / np.pi) for value in q[:6]])
                 arm.GripperCtrl(round(float(q[6]) * 70000), self.gripper_effort, 1, 0)
@@ -287,13 +308,14 @@ class QuestHardware:
         # Keep the controller API, but only adopt a ready arm. Enabling against
         # firmware's previous target is not a safe part of a VR/reset handoff.
         fresh = self.require_ready((side,))
-        self.send(side, fresh[side])
+        self.send(side, fresh[side], tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
         self.enabled.add(side)
 
-    def send(self, side, target):
+    def send(self, side, target, *, tolerance=0.):
+        """tolerance > 0 only for measured-pose holds or commands never farther out than one."""
         arm = self.arms[side]
         target = np.asarray(target)
-        validate_command(side, target, self.limits[side])
+        validate_command(side, target, self.limits[side], tolerance=tolerance)
         self.check_ownership()
         arm.JointCtrl(*[round(float(q) * 180000 / np.pi) for q in target[:6]])
         arm.GripperCtrl(round(float(target[6]) * 70000), self.gripper_effort, 1, 0)
@@ -309,7 +331,7 @@ class QuestHardware:
         if side not in self.enabled or not 1 <= speed <= 100:
             raise ValueError(f"{side}: cannot set MOVE_J speed {speed_pct!r}")
         self.check_ownership()
-        self.arms[side].ModeCtrl(0x01, 0x01, speed, 0x00)
+        self.arms[side].ModeCtrl(0x01, 0x01, speed, self.mit_mode_byte)
 
     def emergency_stop(self):
         failures = []
@@ -332,13 +354,16 @@ class QuestHardware:
 
 class QuestController:
     def __init__(self, arms, model_dir, serial="", *, reader=None, hardware=None, solver_factory=QuestIK,
-                 tracking_speed_rad_s=DEFAULT_TRACKING_SPEED_RAD_S, teleop_speed_pct=DEFAULT_TELEOP_SPEED_PCT):
+                 tracking_speed_rad_s=DEFAULT_TRACKING_SPEED_RAD_S, teleop_speed_pct=DEFAULT_TELEOP_SPEED_PCT,
+                 mit_mode=False):
         if not 0 < float(tracking_speed_rad_s) <= 3. or not 1 <= int(teleop_speed_pct) <= 100:
             raise ValueError("invalid VR tracking speed or MOVE_J speed percentage")
         self.tracking_speed_rad_s = float(tracking_speed_rad_s)
         self.teleop_speed_pct = int(teleop_speed_pct)
         self._goals, self._commands, self._command_at = {}, {}, {}
-        self.hardware = hardware or QuestHardware(arms)
+        # mit_mode only applies to the default hardware; injected hardware
+        # (idle VR / RECAP) already carries the caller's ModeCtrl choice.
+        self.hardware = hardware or QuestHardware(arms, mit_mode=mit_mode)
         self.reader = reader or QuestReader(serial)
         self.model_dir = model_dir
         self.solver_factory = solver_factory
@@ -427,7 +452,9 @@ class QuestController:
                         else self.hardware.require_ready())
             holds = {s: self.held_target(s, q) for s, q in measured.items()}
             for s, q in holds.items():
-                validate_command(s, q, self.hardware.limits[s])
+                # Holds are measured poses: same feedback tolerance as inference.
+                validate_command(s, q, self.hardware.limits[s],
+                                 tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
             self.hardware.enabled.update(measured)
             self._hold(measured)
             self._holds = holds
@@ -492,7 +519,9 @@ class QuestController:
             # those checks must prevent any further reset target writes.
             if self._stop.is_set() or self._estop.is_set():
                 return
-            self.hardware.send(s, q)
+            # Holds are measured poses and the quintic path is monotone toward a
+            # clipped target, so no point is farther out than the measured start.
+            self.hardware.send(s, q, tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
             self.last_targets[s] = q.copy()
         if self.resetting:
             self.status = 'Resetting; recording and VR pose control paused'
@@ -540,9 +569,11 @@ class QuestController:
     def _set_hold(self, side, measured):
         target = self.held_target(side, measured)
         try:
-            validate_command(side, target, self.hardware.limits[side])
+            validate_command(side, target, self.hardware.limits[side],
+                             tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
         except InvalidCommand as exc:
-            # Neither clip measured joints nor replay an earlier target: either
+            # Feedback within the inference tolerance is held exactly. Beyond it,
+            # neither clip measured joints nor replay an earlier target: either
             # could move the arm while reporting that it is being held.
             self._holds.pop(side, None)
             reason = f"{exc}; Cannot hold current pose; check joint position/zero. Return within limits, then release Y/B before re-engaging"
@@ -632,7 +663,10 @@ class QuestController:
                                             held_opening=self.held_target(side, measured[side])[6])
                     if command is not None:
                         value = command[1]
-                        validate_command(side, value, self.hardware.limits[side])
+                        # The first engagement command is the measured pose
+                        # (Clutch.target), so it gets the feedback tolerance.
+                        validate_command(side, value, self.hardware.limits[side],
+                                         tolerance=MEASURED_LIMIT_TOLERANCE_RAD if command[2] else 0.)
                         commands[side] = command
                     elif was_active:
                         self._set_hold(side, measured[side])
@@ -688,7 +722,8 @@ class QuestController:
                     # Engagement sends the measured hold immediately; later
                     # goals are reached by _track_goals at a bounded speed.
                     try:
-                        self.hardware.send(side, target)
+                        # The first command is the measured pose (see Clutch.target).
+                        self.hardware.send(side, target, tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
                     except InvalidCommand as exc:
                         self._reject_motion(self.hardware.read(), exc)
                         break
@@ -710,7 +745,7 @@ class QuestController:
             return
         self._track_goals()
         for side, target in self._holds.items():
-            self.hardware.send(side, target)
+            self.hardware.send(side, target, tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
         if self._hold_errors:
             self.status = "; ".join(self._hold_errors.values())
 
@@ -739,9 +774,14 @@ class QuestController:
             if largest_lead > MAX_COMMAND_LEAD_RAD:
                 command[:6] = measured[side][:6] + lead * (MAX_COMMAND_LEAD_RAD / largest_lead)
             limits = self.hardware.limits[side]
-            command[:6] = np.clip(command[:6], limits[:, 0], limits[:, 1])
+            # An engagement from feedback slightly outside the limits starts
+            # there. Never command farther out than the previous command, so the
+            # arm comes back inward at the tracking speed instead of jumping.
+            lower = np.minimum(limits[:, 0], previous[:6])
+            upper = np.maximum(limits[:, 1], previous[:6])
+            command[:6] = np.clip(command[:6], lower, upper)
             try:
-                self.hardware.send(side, command)
+                self.hardware.send(side, command, tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
             except InvalidCommand as exc:
                 self._reject_motion(measured, exc)
                 return
@@ -772,7 +812,8 @@ class QuestController:
                     measured = self.hardware.read()
                     for side in self.hardware.enabled:
                         if self._set_hold(side, measured[side]):
-                            self.hardware.send(side, self._holds[side])
+                            self.hardware.send(side, self._holds[side],
+                                               tolerance=MEASURED_LIMIT_TOLERANCE_RAD)
                 except Exception:
                     logging.exception("Quest final hold unavailable")
 
