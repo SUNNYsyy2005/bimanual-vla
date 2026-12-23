@@ -5178,7 +5178,7 @@ async function loadTrainingMetrics(options = {}) {
     trainingMetricsData = data;
     syncTrainingMetricRange(data, taskId, !sameTask);
     if (!previousSeries.size) {
-      const defaults = ['loss', 'eval_loss_model', 'loss_physical_14d', 'eval_loss_objective'].filter(key => data.series.includes(key));
+      const defaults = ['loss', 'eval_loss_model', 'loss_physical', 'loss_physical_14d', 'eval_loss_objective'].filter(key => data.series.includes(key));
       enabledMetrics = new Set(defaults.length ? defaults : data.series.filter(key => key !== 'param_norm').slice(0, 3));
     }
     renderTrainingMetrics();

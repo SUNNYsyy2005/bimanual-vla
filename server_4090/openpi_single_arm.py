@@ -1971,6 +1971,30 @@ def _load_upstream_train_module(openpi_root: Path):
     return module
 
 
+def _install_action_loss_metrics(train_module, model_config):
+    """Report loss over the active action dimensions of the Piper model."""
+    physical_dim = model_config.loss_action_dim or model_config.action_dim
+    action_dim = model_config.action_dim
+    original_step = train_module.train_step
+
+    def step(config, rng, state, batch):
+        state, info = original_step(config, rng, state, batch)
+        info = dict(info)
+        legacy_physical = info.pop("loss_physical_14d", None)
+        legacy_padding = info.pop("loss_padding_18d", None)
+        # Piper's optimizer already averages exactly the active dimensions.
+        info["loss_physical"] = info["loss"]
+        if legacy_physical is not None and legacy_padding is not None and physical_dim < action_dim:
+            # The cluster trainer reports means over two slices of the same
+            # loss tensor. Subtract the active sum from their combined sum.
+            split = min(14, action_dim)
+            total = split * legacy_physical + (action_dim - split) * legacy_padding
+            info["loss_padding"] = (total - physical_dim * info["loss"]) / (action_dim - physical_dim)
+        return state, info
+
+    train_module.train_step = step
+
+
 def _load_upstream_train_main(openpi_root: Path):
     return _load_upstream_train_module(openpi_root).main
 
@@ -2222,6 +2246,7 @@ def run_train(args: argparse.Namespace) -> None:
         _install_external_full_state_resume(
             train_module, config, Path(args.resume_checkpoint)
         )
+    _install_action_loss_metrics(train_module, config.model)
     install_training_ema(train_module, config)
     train_module.main(config)
 
