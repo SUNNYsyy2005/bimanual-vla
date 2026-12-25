@@ -2,7 +2,9 @@
 
 # Bimanual VLA
 
-**Piper robot learning · remote VLA policies · local ACT inference · Robot-Use Agent research**
+**Collect demonstrations on Piper arms, train a policy, and run it on the robot.**
+
+Remote **OpenPI π0 / π0.5** · Local **ACT** · Offline **Robot-Use Agent** research
 
 <p>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/SUNNYsyy2005/bimanual-vla?style=flat&logo=github&color=yellow" /></a>
@@ -10,19 +12,15 @@
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-D22128.svg" /></a>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%20%2F%203.11-3776AB?logo=python&logoColor=white" /></a>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><img alt="Ubuntu" src="https://img.shields.io/badge/Ubuntu-22.04-E95420?logo=ubuntu&logoColor=white" /></a>
-  <a href="https://github.com/huggingface/lerobot"><img alt="LeRobot dataset v2.1" src="https://img.shields.io/badge/LeRobot%20dataset-v2.1-FFD21E" /></a>
-  <a href="https://github.com/Physical-Intelligence/openpi"><img alt="OpenPI" src="https://img.shields.io/badge/OpenPI-pi0%20%7C%20pi0.5-6C5CE7" /></a>
-  <a href="#real-robot-deployment"><img alt="RTC" src="https://img.shields.io/badge/Deployment-RTC_%2B_Ruckig-2E8B57" /></a>
 </p>
 
 <p>
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0"><strong>v2.0.0 packages</strong></a> &nbsp;·&nbsp;
-  <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4"><strong>Video Demo</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/README.md"><strong>Documentation</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/wiki"><strong>Wiki Guide</strong></a> &nbsp;·&nbsp;
-  <a href="#released-models-and-datasets"><strong>Models & Datasets</strong></a> &nbsp;·&nbsp;
-  <a href="#installation"><strong>Installation</strong></a> &nbsp;·&nbsp;
-  <a href="#robot-use-agent-research"><strong>RUA research</strong></a>
+  <a href="#installation"><strong>Download v2.0.0</strong></a> &nbsp;·&nbsp;
+  <a href="#system-overview">Architecture</a> &nbsp;·&nbsp;
+  <a href="#released-models-and-datasets">Models &amp; datasets</a> &nbsp;·&nbsp;
+  <a href="#robot-use-agent-research">RUA research</a> &nbsp;·&nbsp;
+  <a href="docs/README.md">Docs</a> &nbsp;·&nbsp;
+  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/wiki">Wiki</a>
 </p>
 
 <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4">
@@ -61,14 +59,15 @@
 
 ## Overview
 
-Bimanual VLA began with **vision-language-action (VLA)** policies that turn
-camera views, robot state and a language instruction into motion on Piper arms.
-We now also study **Robot-Use Agents (RUA)**. Our research asks how an agent
-can use perception and motion tools to plan a task, check its progress and
-recover when an action fails.
+The demo shows a π0.5 policy moving two bottles onto a mat. You can
+[download the demonstrations and checkpoints](#released-models-and-datasets),
+[record a new task](#data-collection), or [inspect an episode](#installation)
+without a robot.
 
-Choose a workflow based on what you want the robot to learn or what you want
-to test.
+Our work began with **vision-language-action (VLA)** policies. We now also study
+**Robot-Use Agents (RUA)** that choose tools, inspect the result and decide
+whether to retry. The table separates the two deployment options from the
+offline experiment.
 
 | Goal | Workflow | Where it runs |
 |---|---|---|
@@ -76,8 +75,8 @@ to test.
 | Repeat a specific two-arm task locally | [LeRobot ACT](#local-act-inference) with three RGB views and 14D joint targets | The robot workstation loads a checkpoint and runs inference locally |
 | Explore tool-based planning | [Fast-RUA research](#robot-use-agent-research) with recorded or synthetic observations | A separate branch previews actions offline, without sending CAN commands |
 
-The [v2.0.0 desktop packages](#installation) target Ubuntu 22.04 on amd64. See the [release notes](docs/releases/v2.0.0.md) for installation and validation details.
-For the source workflow, start with the [installation guide](docs/INSTALLATION.md).
+New to the project? [Install the desktop console](#installation) for collection
+and playback. Use the [source setup](#source-setup) for development and training.
 
 ## Highlights
 
@@ -159,30 +158,55 @@ control of the robot.
 
 ## Installation
 
+### Downloads
+
+Choose a package from the [v2.0.0 release](https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0).
+Use [SHA256SUMS][sums] to verify your downloads.
+
+| Platform | Download | What you can do |
+|---|---|---|
+| Ubuntu 22.04 amd64 | [Desktop console · 267 MiB][deb] | Collect, replay and analyze episodes. Run a remote VLA policy. |
+| Ubuntu with the console installed | ACT add-on · [Part 00][p0] + [Part 01][p1] · [join-act.sh][join] · [SHA256SUMS][sums] | Run a bimanual ACT checkpoint locally. Download all four files. |
+| Windows x64 | [Viewer · 68 MiB][exe] | Open a recorded NPZ episode offline. |
+
 ### Ubuntu desktop packages
 
-Use the [v2.0.0 GitHub Release](https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0)
-for Ubuntu 22.04 amd64. The console includes its own Python runtime, Piper SDK
-and RealSense libraries. You can collect data and use a remote policy without
-installing the ACT package or a local NVIDIA driver.
+1. Download the [console][deb] and [SHA256SUMS][sums] into the same folder.
+   From that folder, verify the package before opening it in Ubuntu's installer.
 
-| Package | Purpose |
-|---|---|
-| `bimanual-vla_2.0.0_amd64.deb` | Robot console, capture, replay, analysis and remote inference |
-| `bimanual-vla-act_2.0.0_amd64.deb` | Optional local ACT runtime with LeRobot, PyTorch and CUDA user-space libraries |
+   ```bash
+   grep '  bimanual-vla_2.0.0_amd64.deb$' SHA256SUMS | sha256sum --check -
+   ```
 
-For ACT, put `join-act.sh`, `SHA256SUMS` and both
-`bimanual-vla-act_2.0.0_amd64.deb.part-00` and
-`bimanual-vla-act_2.0.0_amd64.deb.part-01` in one directory. Run
-`bash join-act.sh` there to reconstruct the ACT package. See the
-[Ubuntu packaging guide](packaging/ubuntu/README.md) for installation and checks.
+2. Launch **Bimanual VLA** from Applications. Run `bimanual-vla --check` to
+   inspect the bundled libraries and visible devices. Python, the Piper SDK
+   and RealSense bindings are included. The console works without a local GPU.
+3. Before connecting hardware, configure [SocketCAN, USB access and camera IDs](docs/INSTALLATION.md).
+   Keep **Allow execution** off while checking camera assignments and predicted actions.
 
-The host provides SocketCAN, USB permissions and the NVIDIA driver for CUDA
-inference. Keep model weights outside the application directory. Quest
-teleoperation also requires the headset setup described below.
+<details>
+<summary><strong>Add local ACT inference on Ubuntu</strong></summary>
 
-**Windows scope.** The [experimental Windows viewer](packaging/windows/)
-supports offline playback of NPZ episodes. Use Ubuntu for robot control and ACT inference.
+Keep about 20 GiB free. Save [part 00][p0], [part 01][p1], [join-act.sh][join]
+and [SHA256SUMS][sums] together. Run these commands in that directory.
+
+```bash
+grep '  join-act.sh$' SHA256SUMS | sha256sum --check - && bash join-act.sh
+```
+
+The script verifies both parts and the assembled package. Open
+`bimanual-vla-act_2.0.0_amd64.deb` in Ubuntu's installer. The add-on includes
+LeRobot, PyTorch and CUDA user-space libraries. Supply your own
+[ACT checkpoint](#local-act-inference) and a compatible NVIDIA driver for CUDA.
+See the [Ubuntu guide](packaging/ubuntu/README.md) for checks and removal.
+
+</details>
+
+### Windows viewer
+
+Double-click [Bimanual-VLA-Viewer.exe][exe] to choose a recording or drag an
+NPZ file onto it. Press **Space** to pause and **Esc** to exit. The
+[v2.0.0 viewer](packaging/windows/) is for offline playback only.
 
 ### Source setup
 
@@ -206,6 +230,9 @@ Dashboard configuration, Slurm, verification, and troubleshooting are covered
 in the [complete installation guide](docs/INSTALLATION.md).
 
 ## Data Collection
+
+> The screenshots below use camera views from the public demo. Episode lists,
+> joint values, trajectories and Dashboard records are illustrative.
 
 <p align="center">
   <img src="assets/collection_gui.png" width="100%" alt="Piper collection GUI with overhead and wrist camera views">
@@ -284,7 +311,7 @@ stages, and the required safety and labeling rules.
 <summary><strong>🔄 Episode Preview and Hardware Replay</strong></summary>
 
 <p align="center">
-  <img src="assets/episode_replay.png" width="100%" alt="Episode replay controls with synchronized camera playback">
+  <img src="assets/episode_replay.png" width="100%" alt="Episode viewer with synchronized camera frames and joint readings">
 </p>
 
 Recorded episodes support synchronized camera playback and supervised hardware
@@ -310,6 +337,9 @@ instructions, and metadata. Supported v3 action contracts:
 | Single arm | Delivery | 10D | 10D | 7D |
 | Bimanual | Delivery | 20D | 20D | 14D |
 
+<details>
+<summary><strong>Validate and export a dataset at 20 FPS</strong></summary>
+
 ```bash
 # Validate raw episodes
 bin/bimanual-vla data-validate --input-dir episodes_piper_v21 --target-fps 20
@@ -324,6 +354,8 @@ bin/bimanual-vla data-export \
 bin/bimanual-vla data-check lerobot_datasets/piper_v1
 ```
 
+</details>
+
 The authoritative field definitions are documented in the
 [Piper data contract](docs/collection/PIPER_DATA_CONTRACT.md).
 
@@ -331,18 +363,18 @@ The authoritative field definitions are documented in the
 <summary><strong>📊 Client-side Trajectory and End-Effector Analysis</strong></summary>
 
 <p align="center">
-  <img src="assets/data_analysis.png" width="100%" alt="Joint trajectory analysis with predicted, measured, and executed signals">
+  <img src="assets/data_analysis.png" width="100%" alt="Data analysis comparing measured joints with recorded targets">
   <img src="assets/eef_analysis.png" width="100%" alt="Left and right end-effector trajectories in the client analysis view">
 </p>
 
-The data-processing tab compares available measured, predicted, and sent
+The **Data analysis** tab compares available measured, predicted, and sent
 trajectories, marks chunk transitions, and visualizes both arms' EEF paths.
 
 </details>
 
 ## VLA Training
 
-The Dashboard offers two workflows for VLA training.
+Use the [Dashboard](#dashboard) to launch a training job and track its checkpoints.
 
 | Mode | Backend | Workflow |
 |---|---|---|
@@ -366,7 +398,7 @@ configurable action-expert, language-model, and vision-encoder tuning. The
 distribute supported runs across multiple GPUs; H100/H200 jobs are submitted
 through Slurm.
 
-Download an OpenPI base checkpoint:
+Download a π0.5 base checkpoint with the following command.
 
 ```bash
 python -m scripts.models.download_openpi_checkpoint \
@@ -374,7 +406,7 @@ python -m scripts.models.download_openpi_checkpoint \
   --source auto --workers 16 --chunks-per-file 16
 ```
 
-> **Note:** Training and Policy serving use a separate OpenPI Python 3.11
+> Training and policy serving use a separate OpenPI Python 3.11
 > environment. Follow the [installation guide](docs/INSTALLATION.md#9-openpi-policy-and-training-server)
 > for the pinned upstream revision and server configuration.
 
@@ -402,7 +434,7 @@ for the equivalent command.
 ## Real-Robot Deployment
 
 <p align="center">
-  <img src="assets/inference_gui.png" width="100%" alt="Client inference GUI with RTC, reference planner, and device controls">
+  <img src="assets/inference_gui.png" width="100%" alt="Remote policy settings, camera preview and execution switch">
 </p>
 
 ```text
@@ -417,6 +449,9 @@ Action queue + safety       <-WebSocket-- Timestamped action chunk
 
 For a **remote OpenPI policy**, start the Dashboard and policy service on the
 inference server. Run the robot client in **shadow mode** first.
+
+<details>
+<summary><strong>Start the remote client in shadow mode from a source checkout</strong></summary>
 
 ```bash
 export BIMANUAL_VLA_POLICY_HOST="<policy-server-host>"
@@ -436,6 +471,8 @@ bin/bimanual-vla rtc-client \
   --control-hz 20 \
   --rtc-enabled
 ```
+
+</details>
 
 > [!CAUTION]
 > Real motion requires the local `--allow-execution` flag and valid robot,
@@ -619,3 +656,10 @@ tool interface.
 <div align="center">
   <sub>If you find this project useful, please consider giving it a ⭐</sub>
 </div>
+
+[deb]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/bimanual-vla_2.0.0_amd64.deb
+[p0]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/bimanual-vla-act_2.0.0_amd64.deb.part-00
+[p1]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/bimanual-vla-act_2.0.0_amd64.deb.part-01
+[join]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/join-act.sh
+[sums]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/SHA256SUMS
+[exe]: https://github.com/SUNNYsyy2005/bimanual-vla/releases/download/v2.0.0/Bimanual-VLA-Viewer.exe
