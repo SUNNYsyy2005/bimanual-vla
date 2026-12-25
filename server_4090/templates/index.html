@@ -189,7 +189,30 @@
     .episode-panel { min-width:0; padding:10px 0; }
     #episodeEditorPanel { scroll-margin-top:calc(var(--nav-height) + 18px); }
     .episode-panel.table-wrap { max-height:430px; overflow:auto; padding:0; isolation:isolate; }
-    .episode-panel.table-wrap table { border-collapse:separate; border-spacing:0; }
+    .episode-panel.table-wrap table { table-layout:fixed; border-collapse:separate; border-spacing:0; }
+    #episodeScroll { max-height:clamp(180px,48dvh,480px); }
+    #episodeScroll th:first-child { width:40px; }
+    #episodeScroll th:nth-child(2) { width:104px; }
+    #episodeScroll th:nth-child(4) { width:90px; }
+    #episodeScroll th:nth-child(5) { width:26%; }
+    #episodeScroll th:last-child { width:86px; }
+    #episodeRows td { vertical-align:middle; overflow-wrap:anywhere; }
+    #episodeRows .event-pill { max-width:100%; white-space:normal; margin-right:0; }
+    #episodeRows .event-pill + .event-pill { margin-left:4px; max-width:calc(100% - 4px); }
+    #episodeRows .episode-check { margin:0; width:16px; height:16px; }
+    #episodeRows .episode-task { display:block; margin-top:4px; }
+    #episodePagination select { min-width:58px; }
+    @media (max-width:1000px) {
+      #episodeScroll table, #episodeRows { display:block; }
+      #episodeScroll thead { display:none; }
+      #episodeRows tr { display:grid; grid-template-columns:26px minmax(0,1fr) auto auto; align-items:center; padding:8px 4px; border-bottom:1px solid var(--line-soft); }
+      #episodeRows td { min-width:0; padding:4px; border:0; }
+      #episodeRows td:nth-child(3), #episodeRows td:nth-child(5) { grid-column:2 / -1; }
+      #episodeRows td:nth-child(4) { grid-area:1 / 3; }
+      #episodeRows td:last-child:not(:only-child) { grid-area:1 / 4; }
+      #episodeRows td:only-child { grid-column:1 / -1; }
+      #episodeRows code::before { content:"#"; }
+    }
     .episode-panel.table-wrap thead th { position:sticky; top:0; z-index:2; background:var(--table-head); background-clip:padding-box; }
     form.compact-submission > .rlinf-eval-settings { grid-column:1/-1; }
     .episode-detail-toolbar { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-bottom:10px; }
@@ -343,7 +366,22 @@
     .analysis-card { min-width:0; margin:0; padding:8px 0; }
     .analysis-card h3 { margin-top:0; }
     .joint-table { max-height:340px; overflow:auto; }
-    .joint-table table { min-width:520px; }
+    .joint-table { container-type:inline-size; }
+    .joint-table table { table-layout:fixed; }
+    .joint-table :is(td,code,th) { overflow-wrap:anywhere; white-space:normal; }
+    @container (max-width:540px) {
+      .joint-table :is(table,tbody) { display:block; }
+      .joint-table thead { display:none; }
+      .joint-table tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:6px 0; border-bottom:1px solid var(--line); }
+      .joint-table td { border:0; }
+      .joint-table td:first-child,.joint-table td:last-child { grid-column:1 / -1; }
+      .joint-table td::before { color:var(--muted); display:block; }
+      .joint-table td:nth-child(2)::before { content:"角度 / 值"; }
+      .joint-table td:nth-child(3)::before { content:"速度 / s"; }
+      .joint-table td:nth-child(4)::before { content:"加速度 / s²"; }
+      .joint-table td:nth-child(5)::before { content:"目标"; }
+      .joint-table td:nth-child(6)::before { content:"异常"; }
+    }
     .joint-table td,.joint-table th { padding:5px 7px; font-size:12px; }
     .idle-frame { color:#ffd166; }
     .anomaly-limit { color:#ff4fd8; font-weight:600; }
@@ -977,10 +1015,22 @@ ${item.path}
           <p class="muted">参数编辑不修改 state/action/图像帧；合并、删除或编辑会先构造临时数据集并校验，成功后原子替换。已有 norm stats 将失效。</p>
           <div class="row3"><div><label>目标数据集</label><select id="editorDataset"></select></div><div><label>合并来源</label><select id="mergeSourceDataset"></select></div><div><label>&nbsp;</label><button type="button" id="mergeDatasetButton" onclick="mergeDatasetEpisodes()">增量合并到目标</button></div></div>
           <details id="datasetEventSemanticsPanel"><summary><strong>数据集 Event 语义</strong>（每个数据集独立保存）</summary><p class="muted">保存到 <code>meta/event_semantics.json</code>。每行格式为 <code>E编号: 语义</code>；episode 中只标注 event 起始帧。</p><div class="row"><div><label>Event 最大编号</label><input id="datasetEventMaxValue" type="number" min="0" max="99" step="1" value="4"></div><div><label>说明（可选）</label><input id="datasetEventDescription" placeholder="该 event 划分的用途或版本"></div></div><label>Event 定义</label><textarea id="datasetEventLabels" rows="7" placeholder="E0: 未稳定抓住物体&#10;E1: 稳定抓住物体&#10;E2: 稳定抬起物体"></textarea><div class="toolbar"><button class="inline secondary" type="button" onclick="saveDatasetEventSemantics()">保存 Event 语义文件</button><span id="datasetEventSemanticsStatus" class="muted">选择数据集后加载。</span></div></details>
-          <div class="toolbar"><button class="inline secondary" type="button" onclick="loadDatasetEpisodes(0)">刷新 episodes</button><button class="inline danger" type="button" onclick="deleteSelectedEpisodes()">删除选中 episodes</button><label style="margin:0">每页<select id="episodePageSize" style="width:auto; min-width:78px" onchange="setEpisodePageSize(this.value)"><option value="25">25</option><option value="50">50</option><option value="100" selected>100</option></select></label></div>
+          <div class="toolbar"><button class="inline secondary" type="button" onclick="loadDatasetEpisodes(0)">刷新 episodes</button><button class="inline danger" type="button" onclick="deleteSelectedEpisodes()">删除选中 episodes</button></div>
           <div id="episodeEditorSummary" class="muted editor-summary">选择数据集后加载。</div>
           <div class="episode-editor-grid">
-            <div class="episode-panel table-wrap"><table><thead><tr><th></th><th>Episode</th><th>帧数</th><th>Instruction</th><th>Task</th><th>Success</th><th>Event</th><th>操作</th></tr></thead><tbody id="episodeRows"></tbody></table><div class="toolbar" style="margin:10px"><button class="inline secondary" type="button" onclick="changeEpisodePage(-1)">上一页</button><span id="episodePage" class="muted">-</span><button class="inline secondary" type="button" onclick="changeEpisodePage(1)">下一页</button></div></div>
+            <div class="paged-table">
+              <div id="episodeScroll" class="episode-panel table-wrap" role="region" aria-label="Episode 列表" tabindex="0">
+                <table><thead><tr><th aria-label="选择"></th><th>Episode</th><th>指令 / 任务</th><th>状态</th><th>Event</th><th>操作</th></tr></thead><tbody id="episodeRows"></tbody></table>
+              </div>
+              <div id="episodePagination">
+                <div class="list-pagination">
+                  <label style="margin:0">每页<select id="episodePageSize" onchange="setEpisodePageSize(this.value)"><option value="25">25</option><option value="50">50</option><option value="100" selected>100</option></select></label>
+                  <button id="episodePrev" class="inline secondary" type="button" onclick="changeEpisodePage(-1)" disabled>上一页</button>
+                  <output id="episodePage" class="muted" aria-live="polite">0 / 0</output>
+                  <button id="episodeNext" class="inline secondary" type="button" onclick="changeEpisodePage(1)" disabled>下一页</button>
+                </div>
+              </div>
+            </div>
             <div id="episodeEditorPanel" class="episode-panel">
               <div class="episode-detail-toolbar"><div><label for="episodeEditorSelector">当前编辑 Episode</label><select id="episodeEditorSelector" disabled><option value="">请先从上方列表选择</option></select></div><span id="episodeEditorSelectionStatus" class="muted">编辑区位于列表下方；可在这里切换当前页 Episode。</span></div>
               <div class="episode-editor-tabs" role="tablist" aria-label="Episode 编辑模块">
@@ -3585,13 +3635,15 @@ async function loadDatasetEpisodes(offset = episodeOffset) {
   const datasetId = document.getElementById('editorDataset').value;
   if (!datasetId) {
     episodeListPending = null;
-    document.getElementById('episodeRows').innerHTML = '<tr><td colspan="8" class="muted">暂无数据集</td></tr>';
+    episodeDatasetData = null;
+    renderEpisodeRows();
     return;
   }
   try {
-    episodeOffset = Math.max(0, offset);
-    const response = await api(`/api/datasets/${encodeURIComponent(datasetId)}?offset=${episodeOffset}&limit=${episodeLimit}`);
+    const requestedOffset = Math.max(0, offset);
+    const response = await api(`/api/datasets/${encodeURIComponent(datasetId)}?offset=${requestedOffset}&limit=${episodeLimit}`);
     if (episodeListPending!==request || document.getElementById('editorDataset').value!==datasetId) return;
+    episodeOffset = requestedOffset;
     episodeDatasetData = response;
     renderDatasetEventSemantics(episodeDatasetData.event_semantics);
     renderEpisodeRows();
@@ -3606,19 +3658,22 @@ function renderEpisodeRows() {
   const data = episodeDatasetData || {episodes: [], total: 0, offset: 0, limit: episodeLimit};
   document.getElementById('episodeRows').innerHTML = (data.episodes || []).map(e => `
     <tr>
-      <td class="checkbox-cell"><input type="checkbox" class="episode-check" value="${esc(e.episode_index)}"></td>
-      <td><code>${esc(e.episode_index)}</code></td><td>${esc(e.length)}</td>
-      <td>${esc(e.instruction)}</td><td>${e.task_name == null || e.task_name === '' ? '<span class="muted">-</span>' : esc(e.task_name)}</td>
-      <td class="${e.success === false ? 'bad' : e.success === true ? 'ok' : 'muted'}">${e.success == null ? '-' : esc(e.success)}</td>
+      <td class="checkbox-cell"><input type="checkbox" class="episode-check" aria-label="选择 Episode ${esc(e.episode_index)}" value="${esc(e.episode_index)}"></td>
+      <td><code>${esc(e.episode_index)}</code><br><span class="muted">${esc(e.length)} 帧</span></td>
+      <td>${esc(e.instruction || '—')}${e.task_name ? `<span class="muted episode-task">任务 · ${esc(e.task_name)}</span>` : ''}</td>
+      <td class="episode-status ${e.success === false ? 'bad' : e.success === true ? 'ok' : 'muted'}">${e.success == null ? '-' : e.success ? '成功' : '失败'}</td>
       <td>${renderEpisodeEventCell(e)}</td>
       <td><button class="inline secondary" onclick="editEpisode(${Number(e.episode_index)})">编辑</button></td>
-    </tr>`).join('') || '<tr><td colspan="8" class="muted">没有 episode</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="6" class="muted">没有 episode</td></tr>';
   const start = data.total ? data.offset + 1 : 0;
   const end = Math.min(data.total, data.offset + data.limit);
   const info = data.info || {};
   const videoCount = Number(info.total_videos || 0);
   const mediaNote = videoCount ? `MP4=${videoCount}` : 'MP4=0（可能为逐帧图片）';
   document.getElementById('episodeEditorSummary').textContent = `dataset=${data.id || '-'} · episodes=${data.total} · frames=${info.total_frames ?? '-'} · ${mediaNote} · tasks=${info.total_tasks ?? '-'} · 当前 ${start}-${end}`;
+  document.getElementById('episodeScroll').scrollTop = 0;
+  document.getElementById('episodePrev').disabled = !data.total || data.offset <= 0;
+  document.getElementById('episodeNext').disabled = !data.total || end >= data.total;
   document.getElementById('episodePage').textContent = `${start}-${end} / ${data.total}`;
   renderEpisodeEditorSelector(data.episodes || []);
 }
@@ -3651,7 +3706,7 @@ function renderEpisodeEventCell(episode) {
 }
 
 function changeEpisodePage(direction) {
-  if (!episodeDatasetData) return;
+  if (!episodeDatasetData || episodeListPending) return;
   const next = episodeOffset + direction * episodeLimit;
   if (next < 0 || next >= episodeDatasetData.total) return;
   loadDatasetEpisodes(next);
