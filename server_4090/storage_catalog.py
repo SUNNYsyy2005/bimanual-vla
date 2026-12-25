@@ -14,6 +14,7 @@ import tempfile
 import zlib
 
 from .artifact_inventory import Inventory
+from .catalog_paths import annotate_presence, path_state, reconcile_local_paths
 from . import storage_worker as worker
 
 
@@ -82,11 +83,14 @@ class Replicas:
                 if row['node'] not in local:continue
                 stored=Path(row['path'])
                 if any(p==stored or stored in p.parents or p in stored.parents for p in targets):
-                    db.execute("UPDATE replicas SET status='stale',revision=? WHERE id=?",(self.inventory.bump(db),row['id']));nodes.add(row['node'])
+                    state = 'missing' if path_state(stored)=='missing' else 'stale'
+                    db.execute("UPDATE replicas SET status=?,revision=? WHERE id=?",(state,self.inventory.bump(db),row['id']))
+                    nodes.add(row['node'])
         return nodes
 
     def merge(self,snapshot,started_revision):
         node=snapshot['node'];seen=set()
+        local = locations(self.config, self.inventory).get(node,{}).get('local',False)
         with self.inventory.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             for copy in snapshot['copies']:
@@ -94,11 +98,18 @@ class Replicas:
                 old=db.execute('SELECT * FROM replicas WHERE id=?',(copy['id'],)).fetchone()
                 if old and (old['revision']>started_revision or old['status'] in {'deleting','transferring','operation_failed'}):continue
                 if old and old['status']=='deleted' and json.loads(old['data']).get('version')==copy.get('version'):continue
+                if old and old['status']=='present':
+                    previous = json.loads(old['data'])
+                    previous['updated_at'] = copy.get('updated_at')
+                    if previous == copy:
+                        continue
                 db.execute('INSERT OR REPLACE INTO replicas VALUES(?,?,?,?,?,?,?)',(copy['id'],copy['logical_id'],node,copy['path'],'present',self.inventory.bump(db),json.dumps(copy)))
             if not snapshot.get('errors'):
-                for old in db.execute("SELECT id,revision,status,data FROM replicas WHERE node=? AND status IN ('present','stale')",(node,)).fetchall():
-                    if snapshot.get('partial_scan') and json.loads(old['data']).get('kind') in ({'unclassified'} if snapshot.get('include_datasets') else {'dataset','unclassified'}):continue
+                for old in db.execute("SELECT id,revision,status,path,json_extract(data,'$.kind') AS kind FROM replicas WHERE node=? AND status IN ('present','stale')",(node,)).fetchall():
+                    if snapshot.get('partial_scan') and old['kind'] in ({'unclassified'} if snapshot.get('include_datasets') else {'dataset','unclassified'}):continue
                     if old['id'] not in seen and old['revision']<=started_revision:
+                        if local and path_state(old['path']) != 'missing':
+                            continue
                         db.execute("UPDATE replicas SET status='missing',revision=? WHERE id=?",(self.inventory.bump(db),old['id']))
             db.execute('INSERT OR REPLACE INTO replica_scans VALUES(?,?,?)',(node,snapshot['updated_at'],json.dumps(snapshot.get('errors',[]))))
             previous=db.execute('SELECT value FROM meta WHERE key=?',('storage_resources_'+node,)).fetchone()
@@ -109,7 +120,7 @@ class Replicas:
         # Numbered disk IDs used to follow the position in checkpoint_allowed_roots.
         # Retain legacy rows for inspection, but never offer them as current copies.
         active = locations(self.config, self.inventory)
-        return [r[0] for r in db.execute("SELECT DISTINCT node FROM replicas WHERE node GLOB 'local_disk_[0-9]*'")
+        return [r[0] for r in db.execute("SELECT DISTINCT node FROM replicas WHERE node GLOB 'local_disk_[0-9]*' AND status IN ('present','stale','operation_failed')")
                 if r[0] not in active]
 
     def page(self,offset=0,limit=25,kind='all',duplicates=False,q='',node='all',area='all',backend='all'):
@@ -156,6 +167,8 @@ class Replicas:
                 items.append(item)
             scans=[dict(row,errors=json.loads(row['errors'])) for row in db.execute('SELECT * FROM replica_scans')]
             resources={row['key'].removeprefix('storage_resources_'):json.loads(row['value']) for row in db.execute("SELECT key,value FROM meta WHERE key LIKE 'storage_resources_%'")}
+        local = {k for k,v in locations(self.config,self.inventory).items() if v['local']}
+        annotate_presence(items, local | set(retired))
         return dict(retired_disks=retired,resources=resources,items=items,total=total,offset=offset,limit=limit,scans=scans,
                     locations=[dict(id=k,label=v['label'],artifact_root=v['artifact_root'],dataset_root=v.get('dataset_root')) for k,v in locations(self.config, self.inventory).items()])
 
@@ -321,7 +334,11 @@ def main():
                 with registry.inventory.connect() as db:db.execute('INSERT OR REPLACE INTO replica_scans VALUES(?,?,?)',(name,time.time(),json.dumps([str(exc)])))
                 return dict(node=name,error=str(exc))
         with ThreadPoolExecutor(max_workers=3) as pool:results=list(pool.map(one,names))
-        if names:registry.inventory.reconcile()
+        if args.scheduled or any(available[n]['local'] for n in names):
+            reconcile_local_paths(registry)
+        # The queued repair already reconciles manifests. Avoid a second full pass.
+        if names and all('error' in result for result in results):
+            registry.inventory.reconcile()
         if any('error' not in result for result in results):
             from .artifact_index_repair import request_repair
             request_repair(args.config, remote=any(not available[result['node']]['local'] for result in results if 'error' not in result and result.get('node') in available))
@@ -344,7 +361,6 @@ def main():
     for node in dict.fromkeys([copy['node']]+([args.target] if args.target else [])):
         try:refresh_node(config,node,quick=copy['kind']!='dataset')
         except Exception as exc:print('Replica operation completed; inventory refresh pending: '+str(exc),flush=True)
-    registry.inventory.reconcile()
     from .artifact_index_repair import request_repair
     request_repair(args.config, remote=any(not locations(config)[node]['local'] for node in dict.fromkeys([copy['node']]+([args.target] if args.target else []))))
 

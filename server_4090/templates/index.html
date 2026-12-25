@@ -833,7 +833,7 @@ function renderRlinfModels(){
   document.getElementById('rlinfModelRows').innerHTML=paginateList('rlinfModels',rows).map(m=>`<tr>
     <td><strong class="checkpoint-name" title="${esc(m.experiment||m.run_id||'')}">${esc(m.experiment||m.run_id||'未归类实验')}</strong><span class="muted">${esc(m.task||'')}</span><br><span class="muted">${esc(modelIdentityLabel(m))}</span></td>
     <td>${esc(m.step??'—')}</td><td>${esc(m.node||'—')}</td><td>${m.size_bytes==null?'待计量':formatBytes(m.size_bytes)}</td><td>${esc(m.format||'待核实')}</td>
-    <td><details><summary>查看详情</summary><p class="muted">运行：${esc(m.run_id||'—')}</p><code class="path">${esc(m.path)}</code></details>${checkpointActionButtons(m,'rlinf')}</td></tr>`).join('')||'<tr><td colspan="6" class="muted">暂无匹配的 checkpoint。</td></tr>';
+    <td><details><summary>${storagePresence(m)} · 详情</summary><p class="muted">运行：${esc(m.run_id||'—')}</p><code class="path">${esc(m.path)}</code></details>${checkpointActionButtons(m,'rlinf')}</td></tr>`).join('')||'<tr><td colspan="6" class="muted">暂无匹配的 checkpoint。</td></tr>';
   document.getElementById('rlinfModelsPagination').innerHTML=renderListPagination('rlinfModels',rows.length);
 }
 
@@ -856,10 +856,11 @@ Rollout、日志和其他机器副本保留。`))return;
 const checkpointDestinations={{ checkpoint_destinations|default([])|tojson }};
 const checkpointActions=new Map();
 function checkpointActionButtons(model,backend){
+  if(model.path_state==='missing')return '<span class="warn">路径已失效</span>';
   const node=model.node||model.source||'local_4090';
   const key=encodeURIComponent(JSON.stringify([backend,node,model.path])).replace(/'/g,'%27');
   checkpointActions.set(key,{backend,node,path:model.path,config_name:model.config_name,experiment:model.experiment,step:model.step});
-  return `<div class="toolbar checkpoint-row-actions"><button class="inline secondary" onclick="openCheckpointAction('${key}','copy')">同步到…</button><button class="inline danger" onclick="openCheckpointAction('${key}','delete')">删除</button><button class="inline secondary" onclick="bindCheckpointScene('${key}')">场景</button></div>`;
+  return `<div class="toolbar checkpoint-row-actions">${modelDownloadButton(model,backend)}<button class="inline secondary" onclick="openCheckpointAction('${key}','copy')">同步到…</button><button class="inline danger" onclick="openCheckpointAction('${key}','delete')">删除</button><button class="inline secondary" onclick="bindCheckpointScene('${key}')">场景</button></div>`;
 }
 let selectedCheckpointAction=null;
 let checkpointActionGeneration=0;
@@ -894,6 +895,7 @@ async function submitCheckpointAction(){
     const payload=direct?{source:selection.node,target,config_name:selection.config_name||parts.at(-3),exp_name:selection.experiment||parts.at(-2),step:Number(selection.step??parts.at(-1)),parallelism:4}:{...selection,target,confirm_path:selection.path};
     const task=await api(direct?'/api/checkpoints/sync':'/api/checkpoints/operate',{method:'POST',body:JSON.stringify(payload)});
     document.getElementById('checkpointActionDialog').close();
+    watchStorageTask(task.id,selection.backend==='rlinf'?'rlinf':'training','training');
     showModule('transfers');show(`已提交：${task.id}。执行结果和日志见传输任务。`,false);
   }catch(e){document.getElementById('checkpointActionError').textContent=e.message;button.disabled=false;}
 }
@@ -904,10 +906,30 @@ async function loadTransferLog(id){
 
 const storageRows=new Map();
 const storageRequests=new Map();
+const storagePageOffsets=new Map();
+const pendingStorageJobs=new Map();
+function watchStorageTask(id,module,area){
+  if(!id||pendingStorageJobs.has(id))return;
+  pendingStorageJobs.set(id,{module,area});
+}
+function handleStorageTasks(tasks){
+  for(const task of tasks||[]){
+    const pending=pendingStorageJobs.get(task.id);
+    if(!pending||!['completed','failed','stopped','cancelled','lost','skipped'].includes(task.state))continue;
+    pendingStorageJobs.delete(task.id);
+    const {module,area}=pending;
+    loadStorageItems(module,area,storagePageOffsets.get(module)||0);
+    if(module==='training')loadTrainingModelCatalog();
+    if(module==='rlinf')loadRlinfModels();
+    if(module==='eval-videos'&&currentRoute==='eval-videos')loadRolloutArtifactGroups();
+  }
+}
 async function refreshStorageItems(module){
   const source=document.getElementById(`storageNode-${module}`)?.value||'all';
   if(document.getElementById('storageNode-'+module)?.selectedOptions?.[0]?.textContent.startsWith('旧索引'))return show('旧磁盘编号只能查询历史记录。');
-  try{await api('/api/storage-items/refresh',{method:'POST',body:JSON.stringify({source})});show(source==='all'?'正在更新 4090 本地目录；远端保留固定索引。':'正在核对所选来源；其余来源保留固定索引。',false);}catch(e){show(e.message);}
+  try{const task=await api('/api/storage-items/refresh',{method:'POST',body:JSON.stringify({source})});
+    watchStorageTask(task.id,module,module==='datasets'?'datasets':module==='eval-videos'?'rollout':'training');
+    show(source==='all'?'正在更新 4090 本地目录；远端保留固定索引。':'正在核对所选来源；其余来源保留固定索引。',false);}catch(e){show(e.message);}
 }
 async function loadStorageItems(module,area,offset=0){
   const version=(storageRequests.get(module)||0)+1;storageRequests.set(module,version);
@@ -915,6 +937,8 @@ async function loadStorageItems(module,area,offset=0){
   const params=new URLSearchParams({area,backend:module==='training'?'openpi':module==='rlinf'?'rlinf':'all',offset,limit:25,node:selected,kind:document.getElementById('storageKind-'+module).value,q:document.getElementById('storageQuery-'+module).value});
   try{
     const data=await api('/api/storage-items?'+params);if(storageRequests.get(module)!==version)return;
+    if(offset>0&&offset>=data.total)return loadStorageItems(module,area,Math.max(0,Math.floor((data.total-1)/25)*25));
+    storagePageOffsets.set(module,offset);
     const retired=data.retired_disks||[];
     selector.innerHTML='<option value="all">当前服务器 / 磁盘</option>'+retired.map(id=>`<option value="${esc(id)}">旧索引 · ${esc(id)}（只读）</option>`).join('')+(data.locations||[]).map(l=>`<option value="${esc(l.id)}">${esc(l.label)}</option>`).join('');selector.value=selected;
     document.getElementById('storageStatus-'+module).textContent=(data.scans||[]).map(n=>`${n.node}：${new Date(n.updated*1000).toLocaleString()}${n.errors.length?'（'+n.errors.slice(0,3).map(e=>typeof e==='string'?e:(e.path+'：'+e.status)).join('；')+'）':''}`).join(' · ')||'尚无目录索引，请点击后台更新。';
@@ -925,7 +949,7 @@ async function loadStorageItems(module,area,offset=0){
       storageRows.set(item.id,item);
       const counts=item.file_types||{};const state=item.file_states||{};
       const name=item.run?.experiment||item.run?.run_id||item.path.split('/').pop();
-      return `<details class="storage-entry"><summary><strong>${esc(name)}</strong> · ${esc(item.node)} · ${kindName[item.kind]||esc(item.kind)} · ${(item.size_bytes/2**30).toFixed(3)} GiB · ${item.file_count} 文件<small>${esc(item.path)}</small></summary>
+      return `<details class="storage-entry"><summary><strong>${esc(name)}</strong> · ${esc(item.node)} · ${kindName[item.kind]||esc(item.kind)} · ${(item.size_bytes/2**30).toFixed(3)} GiB · ${item.file_count} 文件 · ${storagePresence(item)}<small>${esc(item.path)}</small></summary>
       ${area==='rollout'?`<p>视频 ${counts.video||0} · 轨迹 ${counts.trajectory||0} · 逐帧图像 ${counts.image||0} · latent / 特征 ${counts.feature||0}</p>`:''}
       <p>校验通过 ${state.verified||0} · 文件结构可读 ${state.structure_checked||0} · 实体文件待校验 ${state.present_unverified||0} · 临时／未完成 ${state.incomplete||0} · 链接 ${state.link||0}</p>
       <button class="inline secondary" onclick="loadStorageFiles('${esc(item.id)}','${module}',0)">查看文件与实际位置</button><div id="storageFiles-${module}-${esc(item.id)}"></div>
@@ -956,7 +980,7 @@ async function operateStorageItem(id,action,module,area){
 ${item.path}
 其他位置的文件保留。`:`传输所选文件到 ${target}？已有同内容文件复用，不同内容不覆盖。`;
   if(!confirm(message))return;
-  try{const task=await api('/api/storage-items/operate',{method:'POST',body:JSON.stringify({copy_id:id,action,area,target,kinds,confirm_path:item.path})});show(`操作已提交：${task.id}，可在传输任务中查看进度。`,false);await loadStorageItems(module,area,0);}catch(e){show(e.message);}
+  try{const task=await api('/api/storage-items/operate',{method:'POST',body:JSON.stringify({copy_id:id,action,area,target,kinds,confirm_path:item.path})});show(`操作已提交：${task.id}，可在传输任务中查看进度。`,false);watchStorageTask(task.id,module,area);await loadStorageItems(module,area,storagePageOffsets.get(module)||0);}catch(e){show(e.message);}
 }
 
 </script>
@@ -1239,7 +1263,7 @@ ${item.path}
         <div class="toolbar"><select id="storageNode-training"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-training"><option value="model">训练模型 / checkpoint</option><option value="logs">日志</option><option value="metrics">指标</option><option value="metadata">配置</option><option value="all">全部训练目录</option></select><input id="storageQuery-training" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('training','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('training')">刷新所选来源</button></div>
         <div id="storageStatus-training" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-training"></div><div id="storagePages-training" class="toolbar storage-pages"></div>
       </details>
-          <div class="training-output-heading"><div><h2>SFT 模型 / Checkpoint</h2><div class="toolbar"><select id="liveCheckpointNode"><option value="local_4090">4090 本地</option></select><input id="liveCheckpointExperiment" placeholder="可选：只读取指定实验目录"><button type="button" class="inline secondary" onclick="discoverCheckpointsNow()">实时发现新 checkpoint</button></div><span id="liveCheckpointDiscoveryStatus" class="muted"></span><p class="muted">按实验名称、模型系列、机械臂类型、数据集和 step 筛选。</p></div><span id="checkpointSummary" class="muted">等待 checkpoint 数据。</span></div>
+          <div class="training-output-heading"><div><h2>SFT 模型 / Checkpoint</h2><div class="toolbar"><select id="liveCheckpointNode"><option value="local_4090">4090 本地</option></select><input id="liveCheckpointExperiment" placeholder="可选：只读取指定实验目录"><button type="button" class="inline secondary" onclick="loadTrainingModelCatalog();discoverCheckpointsNow()">核对模型目录</button></div><span id="liveCheckpointDiscoveryStatus" class="muted"></span><p class="muted">按实验名称、模型系列、机械臂类型、数据集和 step 筛选。</p></div><span id="checkpointSummary" class="muted">等待 checkpoint 数据。</span></div>
           <div class="checkpoint-filter-grid">
             <div><label for="checkpointExperimentSearch">实验名称包含</label><input id="checkpointExperimentSearch" type="search" placeholder="例如 handover_mic"></div>
             <div><label for="checkpointExperimentFilter">实验名称</label><select id="checkpointExperimentFilter" class="checkpoint-experiment-select"><option value="all">全部实验</option></select></div>
@@ -1832,6 +1856,42 @@ async function api(path, options = {}) {
     throw new Error(body.error || `HTTP ${response.status}`);
   }
   return body;
+}
+
+function resourceDownloadButton(payload) {
+  const data=esc(JSON.stringify(payload));
+  return `<button type="button" class="inline secondary" data-download="${data}" onclick="downloadResource(this)">下载</button>`;
+}
+
+function storagePresence(item) {
+  const state=item.path_state || (item.discovery==='live_directory'?'live':'unknown');
+  const labels={file:'本地文件',directory:'本地目录',remote:'远端快照',missing:'路径已失效',unknown:'路径待核对',live:'本地已发现'};
+  const label=labels[state]||labels.unknown;
+  const time=item.path_checked_at?new Date(item.path_checked_at*1000).toLocaleTimeString():'';
+  return `<span class="${state==='missing'?'warn':'muted'}" title="最近路径检查 ${esc(time)}">${label}</span>`;
+}
+
+function modelDownloadButton(model, backend) {
+  const node=model.node||'local_4090';
+  if(!node.startsWith('local_'))return '<span class="muted">同步到 4090 后下载</span>';
+  if(model.status==='missing'||model.path_state==='missing')return '<span class="warn">本地文件缺失</span>';
+  return resourceDownloadButton({kind:'model',backend,node,path:model.path});
+}
+
+async function downloadResource(button) {
+  button.disabled=true;
+  button.textContent='准备中…';
+  try {
+    const data=await api('/api/downloads',{method:'POST',headers:{'Content-Type':'application/json'},body:button.dataset.download});
+    const link=document.createElement('a');
+    link.href=data.url;
+    link.download='';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    show(data.excluded?.length ? '下载包排除了 '+data.excluded.length+' 个未完成文件，详见 DOWNLOAD_EXCLUSIONS.txt。' : '已请求下载，请查看浏览器下载列表。目录将保存为 .tar 文件。',false);
+  } catch(error) { show('下载失败：'+error.message); }
+  finally {button.disabled=false;button.textContent='下载';}
 }
 
 async function apiBlob(path) {
@@ -3346,7 +3406,7 @@ function fillDatasets(items) {
           </td>
           <td>${esc(d.episodes)} 条轨迹 · ${esc(d.frames)} 帧<br>${esc(d.fps)}fps<br>${d.train_episodes == null ? '<span class="muted">尚未划分</span>' : `<span class="pill">${esc(d.train_episodes)} train</span> <span class="pill">${esc(d.test_episodes)} test</span>`}<br>${(d.norm_model_variants || []).length ? `<span class="ok">norm ready: ${esc((d.norm_model_variants || []).map(modelVariantLabel).join(', '))}</span>` : '<span class="warn">需计算 norm</span>'}</td>
           <td>${renderDatasetLocations(d)}</td>
-          <td><div class="dataset-actions">${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<button class="inline" onclick="openDatasetEditor('${esc(d.id)}')">预览与编辑</button><details data-manage="${esc(d.id)}"><summary>管理</summary><select aria-label="数据集来源" class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button></details>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>` : ''}</div></td>
+          <td><div class="dataset-actions">${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<button class="inline" onclick="openDatasetEditor('${esc(d.id)}')">预览与编辑</button><details data-manage="${esc(d.id)}"><summary>管理</summary><select aria-label="数据集来源" class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button></details>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>${resourceDownloadButton({kind:'dataset',id:d.id})}` : ''}</div></td>
         </tr>`);
     }
   }
@@ -5270,7 +5330,7 @@ function fillBaseModelCatalog(items) {
   target.innerHTML = pageModels.map(model => {
     const type='原始预训练权重';
     const name=model.name||'pretrained';
-    return `<tr><td><strong>${esc(name)}</strong>${model.default ? '<br><span class="pill">默认</span>' : ''}</td><td><span class="pill">${esc(modelVariantLabel(model.model_variant))}</span></td><td>${esc(type)}</td><td><code class="path" title="${esc(model.path)}">${esc(model.path || '-')}</code></td></tr>`;
+    return `<tr><td><strong>${esc(name)}</strong>${model.default ? '<br><span class="pill">默认</span>' : ''}</td><td><span class="pill">${esc(modelVariantLabel(model.model_variant))}</span></td><td>${esc(type)}</td><td><code class="path" title="${esc(model.path)}">${esc(model.path || '-')}</code><br>${modelDownloadButton(model,'openpi')}</td></tr>`;
   }).join('') || '<tr><td colspan="4" class="muted">当前筛选下暂无模型资源</td></tr>';
   const summary = document.getElementById('baseModelSummary');
   if (summary) summary.textContent = `显示 ${filtered.length} / ${items.length} 个模型资源`;
@@ -5573,7 +5633,7 @@ function fillCheckpoints(items) {
       : `<tr><td colspan="4" class="muted">实验 ${esc(filterValue)} 暂无匹配 checkpoint</td></tr>`;
     checkpointRows.innerHTML = pageFiltered.map(c => {
       const checkbox = c.indexOnly?'':`<input type="checkbox" class="checkpoint-select" data-checkpoint-scope="training" data-checkpoint-path="${esc(c.path)}" onchange="onCheckpointSelectionChange(this)" ${selectedCheckpointPaths.has(c.path) ? 'checked' : ''} aria-label="选择 checkpoint ${esc(c.experiment)} step ${esc(c.step)}">`;
-      return `<tr data-checkpoint-path="${esc(c.path)}"><td class="checkpoint-selection-cell">${checkbox}</td><td><strong>${esc(c.experiment||c.run_id||'未命名')}</strong> · ${esc(c.node||'local_4090')}<br>step ${esc(c.step??'—')} · <span class="pill">${esc(modelVariantLabel(c.model_variant))}</span> <span class="muted">${esc(modelIdentityLabel(c))}</span><br><span class="muted">contract v${esc(c.contract_version || '?')} · raw/model ${esc(c.raw_action_dim || '?')}D/${esc(c.model_action_dim || '?')}D · ${esc(c.model_action_convention || 'unmarked')} · ${esc(c.gripper_semantics || '-')}</span></td><td>${(c.dataset_ids || []).map(id => `<span class="pill">${esc(id)}</span>`).join('') || '<span class="muted">-</span>'}<br><span class="muted">${esc(c.config_name || '-')}</span></td><td>${c.size_gib == null ? '-' : `${Number(c.size_gib).toFixed(1)} GiB`}<br><span class="muted">${esc(c.updated_at || '-')}</span>${c.indexOnly?`<details><summary>仅索引 · ${esc(c.format||'未知格式')}</summary><code class="path">${esc(c.path)}</code></details>`:checkpointActionButtons(c,'openpi')}</td></tr>`;
+      return `<tr data-checkpoint-path="${esc(c.path)}"><td class="checkpoint-selection-cell">${checkbox}</td><td><strong>${esc(c.experiment||c.run_id||'未命名')}</strong> · ${esc(c.node||'local_4090')}<br>step ${esc(c.step??'—')} · <span class="pill">${esc(modelVariantLabel(c.model_variant))}</span> <span class="muted">${esc(modelIdentityLabel(c))}</span><br><span class="muted">contract v${esc(c.contract_version || '?')} · raw/model ${esc(c.raw_action_dim || '?')}D/${esc(c.model_action_dim || '?')}D · ${esc(c.model_action_convention || 'unmarked')} · ${esc(c.gripper_semantics || '-')}</span></td><td>${(c.dataset_ids || []).map(id => `<span class="pill">${esc(id)}</span>`).join('') || '<span class="muted">-</span>'}<br><span class="muted">${esc(c.config_name || '-')}</span></td><td>${c.size_gib == null ? '-' : `${Number(c.size_gib).toFixed(1)} GiB`}<br><span class="muted">${esc(c.updated_at || '-')}</span>${c.indexOnly?`<details><summary>${storagePresence(c)} · ${esc(c.format||'未知格式')}</summary><code class="path">${esc(c.path)}</code></details>${modelDownloadButton(c,'openpi')}`:checkpointActionButtons(c,'openpi')}</td></tr>`;
     }).join('') || emptyRow;
   }
   const pagination = document.getElementById('checkpointsPagination');
@@ -7338,6 +7398,7 @@ async function refreshAll() {
       return;
     }
     latestStatus = data;
+    handleStorageTasks(data.tasks);
     mergeLiveCheckpoints();
     for (const id of pendingDatasetDeleteTasks) {
       const task = (data.tasks || []).find(item => item.id === id);

@@ -59,9 +59,9 @@ def tree(path, content=False):
     return result
 
 
-def file_signatures(path):
+def file_signatures(path, entries=None):
     path=Path(path); result={}
-    for row in tree(path):
+    for row in tree(path) if entries is None else entries:
         if row.get('link'):continue
         p=path if row['name']=='.' else path/row['name'];s=p.stat()
         result[row['name']]=[s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns]
@@ -126,9 +126,9 @@ def unit(path, logical, kind, node, root, run=None, expected=None):
     if not path.exists(): return None
     entries=tree(path); files=[e for e in entries if not e.get('link')]
     if not entries: return None
-    version=digest(file_signatures(path))
+    signatures=file_signatures(path, entries)
+    version=digest(signatures)
     check=read(Path(root)/'.storage-checks'/(digest(str(path.resolve()))+'.json'),{})
-    signatures=file_signatures(path)
     states=[]
     checked=0
     for item in entries:

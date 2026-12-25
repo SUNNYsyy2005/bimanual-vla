@@ -48,3 +48,37 @@ def test_rollout_alias_requires_a_visible_target_and_preserves_file_ownership(tm
     assert [(e['name'],e['files'][0]['name']) for e in page['episodes']] == [('episode','video'),('other','image')]
     record(actual, 'missing')
     assert uid(link) in {e['id'] for e in inventory.page(['s'])['episodes']}
+
+
+def test_local_reconciliation_ignores_partial_scans_and_retains_remote_copy(tmp_path):
+    from server_4090.catalog_paths import reconcile_local_paths
+    registry = Replicas(dict(workspace_root=str(tmp_path/'workspace'), dataset_root=str(tmp_path/'data')))
+    path = tmp_path/'model'
+    path.mkdir()
+
+    def scan(node, present=True):
+        rows = [dict(id=node,logical_id='same',node=node,path=str(path),kind='model',mutable=True,
+                     run=dict(backend='openpi'),files=[],updated_at=1)] if present else []
+        registry.merge(dict(node=node, updated_at=1, copies=rows),registry.inventory.revision())
+
+    for node in ('local_4090','local_disk_7','h100'):
+        scan(node)
+    revision=registry.inventory.revision()
+    scan('local_4090')
+    assert registry.inventory.revision()==revision
+    scan('local_4090',False)
+    assert registry.get('local_4090')['status']=='present'
+    assert reconcile_local_paths(registry)['superseded']==1
+    assert registry.get('local_disk_7')['status']=='superseded'
+    path.rmdir()
+    assert reconcile_local_paths(registry)['missing']==1
+    assert registry.get('h100')['status']=='present'
+    path.mkdir()
+    scan('local_4090')
+    assert registry.get('local_4090')['status']=='present'
+
+
+def test_unmounted_storage_is_not_missing(monkeypatch):
+    from server_4090.catalog_paths import path_state
+    monkeypatch.setattr('os.path.ismount',lambda p:False)
+    assert path_state('/mnt/unavailable-sample-disk/weights')=='unknown'

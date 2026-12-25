@@ -143,14 +143,21 @@ class Inventory:
 
     def status(self):
         with self.connect() as db:
+            db.execute('BEGIN')
             meta = dict(db.execute('SELECT key,value FROM meta').fetchall())
+            version = (meta['revision'],meta.get('alias_generation'),meta.get('last_scan'),meta.get('errors'))
+            cached = getattr(self, '_status_cache', None)
+            if cached and cached[0] == version:
+                return dict(cached[1], counts=dict(cached[1]['counts']))
             counts = dict(db.execute("SELECT type,count(*) FROM records WHERE status='present' GROUP BY type").fetchall())
             for kind,n in db.execute("""SELECT r.type,count(*) FROM artifact_aliases a
                 CROSS JOIN records r ON r.id=a.alias AND r.revision=a.alias_revision
                 JOIN records t ON t.id=a.target WHERE r.status='present' AND t.status='present' GROUP BY r.type"""):
                 counts[kind] -= n
-        return dict(ready='last_scan' in meta, updated_at=float(meta.get('last_scan', 0)), counts=counts,
+        status = dict(ready='last_scan' in meta, updated_at=float(meta.get('last_scan', 0)), counts=counts,
                     errors=json.loads(meta.get('errors', '[]')), revision=int(meta['revision']))
+        self._status_cache = (version,status)
+        return dict(status, counts=dict(counts))
 
     def groups(self):
         with self.connect() as db:
@@ -227,6 +234,7 @@ class Inventory:
             if target and target != row['id']:
                 aliases.append((row['id'],target,row['revision']))
         with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('alias_generation',?)", (str(time.time_ns()),))
             db.execute('DELETE FROM artifact_aliases')
             db.executemany('INSERT INTO artifact_aliases VALUES(?,?,?)', aliases)
         return len(aliases)
@@ -254,15 +262,16 @@ class Inventory:
                 self.scan_models(root, run, run_id, scope, started_revision)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 errors.append(f'{manifest}: {exc}')
+        from .catalog_paths import path_state
         # Recheck disappearance without bulk invalidation after partial scans.
         with self.connect() as db:
             candidates = db.execute("SELECT id,path,revision,status FROM records WHERE status IN ('present','deleting','delete_failed')").fetchall()
         for row in candidates:
-            if Path(row['path']).exists(): continue
+            if path_state(row['path']) != 'missing': continue
             with self.connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 current = db.execute('SELECT revision,status FROM records WHERE id=?', (row['id'],)).fetchone()
-                if current['revision'] != row['revision']: continue
+                if not current or current['revision'] != row['revision'] or path_state(row['path']) != 'missing': continue
                 state = 'deleted' if current['status'] in {'deleting', 'delete_failed'} else 'missing'
                 db.execute('UPDATE records SET status=?,revision=? WHERE id=?', (state, self.bump(db), row['id']))
                 if state == 'deleted': db.execute("UPDATE operations SET state='completed' WHERE record_id=?", (row['id'],))

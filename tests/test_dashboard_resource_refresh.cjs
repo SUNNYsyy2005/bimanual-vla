@@ -57,7 +57,7 @@ function dashboard(remoteFailure = false) {
     show: message => { throw new Error(message); },
   };
   for (const name of [
-    'mergeLiveCheckpoints', 'loadEvalVideoScopes', 'fillDatasets', 'fillTrainingExperiments', 'fillBaseModels',
+    'mergeLiveCheckpoints', 'handleStorageTasks', 'loadEvalVideoScopes', 'fillDatasets', 'fillTrainingExperiments', 'fillBaseModels',
     'fillExecutionTargets', 'fillCheckpoints', 'fillTasks', 'fillTrainingTasks',
     'fillTransferTasks', 'refreshSelectedLogs', 'fillObservation', 'loadRemoteCheckpoints',
     'loadTransferTasks',

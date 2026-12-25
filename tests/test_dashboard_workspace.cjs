@@ -58,3 +58,15 @@ test('merge the same local checkpoint but keep remote paths and indexed metadata
   assert.equal(rows[0].node,'local_disk_3');
   assert.equal(rows[1].node,'h100');
 });
+
+test('refresh changed storage after completion without resetting the page', () => {
+  const updates=[];
+  const context=vm.createContext({loadStorageItems:(...args)=>updates.push(args),loadRlinfModels:()=>updates.push('models')});
+  vm.runInContext(html.slice(html.indexOf('const storagePageOffsets='),html.indexOf('async function refreshStorageItems(')),context);
+  vm.runInContext("storagePageOffsets.set('rlinf',25)",context);
+  context.watchStorageTask('one','rlinf','training');
+  context.handleStorageTasks([{id:'one',state:'running'}]);
+  assert.equal(updates.length,0);
+  for(let i=0;i<2;i++)context.handleStorageTasks([{id:'one',state:'completed'}]);
+  assert.deepEqual(updates,[['rlinf','training',25],'models']);
+});
