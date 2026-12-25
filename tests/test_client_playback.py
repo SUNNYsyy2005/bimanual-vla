@@ -123,3 +123,42 @@ def test_configured_roots_match_analysis_and_recording(tmp_path):
                           record_root_var=SimpleNamespace(get=lambda: str(tmp_path / "runs")))
     assert CollectorGUI._data_process_roots(gui) == (CollectorGUI.record_root_dir.fget(gui),
                                                      CollectorGUI.dataset_root_dir.fget(gui))
+
+
+def test_preview_routes_single_arm_aliases_without_mixing_sides():
+    from bimanual_vla.collection.gui import preview_slots
+
+    for side, other in (("left", "right"), ("right", "left")):
+        slots = preview_slots(side)
+        assert slots["cam_wrist"] == slots[f"cam_{side}_wrist"] == "primary_wrist"
+        assert f"cam_{other}_wrist" not in slots
+    slots = preview_slots("both")
+    assert "cam_wrist" not in slots
+    assert slots["cam_left_wrist"] != slots["cam_right_wrist"]
+
+
+def test_preview_timeout_and_recovery_follow_slot_not_alias(monkeypatch):
+    from bimanual_vla.collection import gui, preview_channel
+
+    messages = {}
+    frames = {}
+    slots = gui.preview_slots("right")
+    app = SimpleNamespace(
+        preview_channel=object(), preview_started=0, preview_seen={}, preview_key_to_slot=slots,
+        _set_preview_message=messages.__setitem__,
+        _show_preview=lambda images: [messages.pop(slots[key], None) for key in images],
+    )
+    monkeypatch.setattr(preview_channel, "receive", lambda channel: frames)
+    for seconds, key, expected in (
+        (1, "cam_high", None),
+        (9, "cam_high", "No preview frames received"),
+        (10, "cam_wrist", None),
+        (13, "cam_right_wrist", None),
+        (16, "cam_high", "Signal lost"),
+        (17, "cam_wrist", None),
+    ):
+        monkeypatch.setattr(gui, "time", SimpleNamespace(monotonic=lambda: seconds))
+        frames.clear()
+        frames[key] = object()
+        gui.CollectorGUI._poll_inference_preview(app)
+        assert messages.get("primary_wrist") == expected

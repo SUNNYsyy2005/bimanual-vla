@@ -1016,6 +1016,13 @@ def ask_english_yes_no(parent: tk.Misc, title: str, message: str) -> bool:
     return bool(result["confirmed"])
 
 
+def preview_slots(arm_side: str) -> dict[str, str]:
+    if arm_side == "both":
+        return {"cam_high": "high", "cam_left_wrist": "primary_wrist", "cam_right_wrist": "right_wrist"}
+    # Single-arm inference sends cam_wrist, while collection may qualify it by side.
+    return {"cam_high": "high", "cam_wrist": "primary_wrist", f"cam_{arm_side}_wrist": "primary_wrist"}
+
+
 def prepare_preview_frame(
     frame: np.ndarray,
     *,
@@ -2791,17 +2798,7 @@ class CollectorGUI:
         self._sync_single_arm_device_selectors()
         bimanual = self.arm_mode == BIMANUAL
         self._sync_arm_displays()
-        if bimanual:
-            self.preview_key_to_slot = {
-                "cam_high": "high",
-                "cam_left_wrist": "primary_wrist",
-                "cam_right_wrist": "right_wrist",
-            }
-        else:
-            self.preview_key_to_slot = {
-                "cam_high": "high",
-                self.contract.camera_keys[1]: "primary_wrist",
-            }
+        self.preview_key_to_slot = preview_slots(self.arm_side)
         for camera_key, slot in self.preview_key_to_slot.items():
             self.preview_title_labels[slot].configure(text=self._camera_role_title(camera_key))
         if bimanual:
@@ -4264,6 +4261,8 @@ class CollectorGUI:
                 from .preview_channel import ENV_KEY
                 self.preview_channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
                 self.preview_channel.setblocking(False)
+                self.preview_seen.clear()
+                self.preview_started = time.monotonic()
                 env[ENV_KEY] = str(child.fileno())
             self.inference_process = subprocess.Popen(
                 command,
@@ -5449,19 +5448,31 @@ class CollectorGUI:
             if side not in visible_sides:
                 self.arm_state_vars[side].set("Waiting for data")
 
+    def _poll_inference_preview(self):
+        from .preview_channel import receive
+
+        images = receive(self.preview_channel)
+        now = time.monotonic()
+        for key in images:
+            slot = self.preview_key_to_slot.get(key)
+            if slot is not None:
+                self.preview_seen[slot] = now
+        if images:
+            self._show_preview(images)
+        for slot in set(self.preview_key_to_slot.values()):
+            if slot not in self.preview_seen:
+                if now - self.preview_started > 8:
+                    self._set_preview_message(slot, "No preview frames received")
+                    self.preview_seen[slot] = None
+                continue
+            seen = self.preview_seen[slot]
+            if seen is not None and now - seen > 2:
+                self._set_preview_message(slot, "Signal lost")
+                self.preview_seen[slot] = None
+
     def _poll_messages(self):
         if getattr(self, "preview_channel", None) is not None:
-            from .preview_channel import receive
-            images = receive(self.preview_channel)
-            now = time.monotonic()
-            self.preview_seen.update(dict.fromkeys(images, now))
-            if images:
-                self._show_preview(images)
-            for key, seen in list(self.preview_seen.items()):
-                if now - seen > 2:
-                    self.preview_seen.pop(key)
-                    if key in self.preview_key_to_slot:
-                        self._set_preview_message(self.preview_key_to_slot[key], "Signal lost")
+            self._poll_inference_preview()
 
         self._poll_recap()
         self._poll_quest_actions()
