@@ -526,6 +526,13 @@
     #checkpointActionTarget option { padding:8px 10px; border-radius:5px; }
     #checkpointActionPath { color:var(--muted); font-size:12px; }
     #checkpointActionDialog .toolbar { justify-content:flex-end; margin-top:16px; }
+    .storage-entry strong, #rolloutArtifactRows summary, #rolloutArtifactRows p { overflow-wrap:anywhere; }
+    .storage-entry small { display:block; margin:4px 0 0 16px; color:var(--muted); }
+    .storage-pages:not(:empty) { position:sticky; bottom:0; z-index:4; padding:8px; background:var(--surface-raised); border-top:1px solid var(--line); }
+    #rolloutArtifactGroups input[type=checkbox] { vertical-align:middle; margin-right:6px; }
+    #rolloutArtifactGroups label { cursor:pointer; margin:4px 0; overflow-wrap:anywhere; }
+    #rolloutArtifactRows > details { margin:0; padding:12px 0; }
+    #rolloutArtifactRows summary { cursor:pointer; }
     .storage-entry { padding:10px 12px; border-bottom:1px solid var(--line-soft); }
     .storage-entry > summary { cursor:pointer; overflow-wrap:anywhere; }
     .storage-entry[open] { background:var(--surface-inset); border-radius:8px; }
@@ -724,15 +731,30 @@ async function refreshArtifactIndex() {
 }
 async function loadRolloutArtifactGroups() {
   const version=++rolloutArtifactGeneration;
-  document.getElementById('rolloutArtifactRows').innerHTML='';
-  document.getElementById('rolloutArtifactPagination').innerHTML='';
   try {
     const data=await api('/api/rollout-artifacts/groups'); if(version!==rolloutArtifactGeneration)return;
     document.getElementById('rolloutArtifactIndexStatus').textContent=artifactIndexLabel(data);
+    const checked=new Set([...document.querySelectorAll('.rollout-artifact-scope:checked')].map(c=>c.value));
+    rolloutArtifactEpisodes.clear();
+    document.getElementById('rolloutArtifactRows').innerHTML='';
+    document.getElementById('rolloutArtifactPagination').innerHTML='';
     const tasks=new Map();
+    const total=(data.groups||[]).reduce((sum,g)=>sum+Number(g.count),0);
+    document.getElementById('rolloutArtifactIndexStatus').textContent+=' · '+(data.groups||[]).length+' 组 · '+total+' 回合';
     for(const group of data.groups||[]) { const key=`${group.video_source} / ${group.task}`; if(!tasks.has(key))tasks.set(key,[]); tasks.get(key).push(group); }
-    document.getElementById('rolloutArtifactGroups').innerHTML=[...tasks].map(([task,groups])=>`<details open><summary>${esc(task)} <button class="inline secondary" onclick="this.closest('details').querySelectorAll('input').forEach(i=>i.checked=true);invalidateRolloutArtifacts()">全选该任务</button></summary>${groups.map(g=>`<label style="display:block"><input type="checkbox" class="rollout-artifact-scope" value="${esc(g.id)}" onchange="invalidateRolloutArtifacts()"> ${esc(g.experiment)} · ${g.count} 回合</label>`).join('')}</details>`).join('')||'<p>暂无规范回合清单；历史视频仍可在下方查看。</p>';
-  } catch(e){show(e.message);}
+    document.getElementById('rolloutArtifactGroups').innerHTML=[...tasks].map(([task,groups])=>`<details open><summary>${esc(task)} <button class="inline secondary" onclick="this.closest('details').querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=true);invalidateRolloutArtifacts()">选择可见实验</button></summary>${groups.map(g=>`<label><input type="checkbox" class="rollout-artifact-scope" ${checked.has(g.id)?'checked':''} value="${esc(g.id)}" onchange="invalidateRolloutArtifacts()"> ${esc(g.experiment)} · ${g.count} 回合</label>`).join('')}</details>`).join('')||'<p>暂无规范回合清单；历史视频仍可在下方查看。</p>';
+    filterArtifactGroups();
+  } catch(e){if(version===rolloutArtifactGeneration)show(e.message);}
+}
+function filterArtifactGroups(){
+  const term=document.getElementById('rolloutGroupQuery').value.trim().toLowerCase();
+  for(const group of document.querySelectorAll('#rolloutArtifactGroups details')){
+    const task=group.querySelector('summary').textContent.toLowerCase();
+    const labels=[...group.querySelectorAll('label')];
+    for(const label of labels)label.hidden=!!term&&!task.includes(term)&&!label.textContent.toLowerCase().includes(term);
+    group.hidden=labels.every(label=>label.hidden);
+    if(term&&!group.hidden)group.open=true;
+  }
 }
 function invalidateRolloutArtifacts(){++rolloutArtifactGeneration;rolloutArtifactEpisodes.clear();document.getElementById('rolloutArtifactRows').innerHTML='选择已变更，请重新加载。';document.getElementById('rolloutArtifactPagination').innerHTML='';}
 async function loadRolloutArtifacts(offset=0) {
@@ -740,6 +762,7 @@ async function loadRolloutArtifacts(offset=0) {
   const params=new URLSearchParams({limit:25,offset,phase:document.getElementById('rolloutArtifactPhase').value,kind:document.getElementById('rolloutArtifactKind').value});
   document.querySelectorAll('.rollout-artifact-scope:checked').forEach(c=>params.append('scope',c.value));
   try {
+    if(!params.has('scope')){invalidateRolloutArtifacts();document.getElementById('rolloutArtifactRows').textContent='请先选择实验。';return;}
     const data=await api('/api/rollout-artifacts?'+params);if(version!==rolloutArtifactGeneration)return;
     rolloutArtifactEpisodes=new Map((data.episodes||[]).map(e=>[e.id,e]));
     const state={present:'本地已保存',missing:'本地缺失',deleted:'已删除',deleting:'删除中',delete_failed:'删除失败'};
@@ -747,15 +770,15 @@ async function loadRolloutArtifacts(offset=0) {
     document.getElementById('rolloutArtifactRows').innerHTML=(data.episodes||[]).map(ep=>{
       const files=ep.files||[];const ref=ep.trajectory_reference;
       const trajectory=files.filter(f=>f.kind==='trajectory'&&f.status==='present');
-      return `<details class="card"><summary>${esc(ep.task)} / ${esc(ep.experiment)} / ${esc(ep.episode_id)} · ${esc(ep.phase)} · ${esc(ep.checkpoint_id)} · ${esc(ep.success||'unknown')}</summary>
+      return `<details class="card"><summary>${esc(ep.task)} / ${esc(ep.experiment)} / ${esc(ep.run_id || '—')} / ${esc(ep.episode_id)} · ${esc(ep.phase)} · ${esc(ep.checkpoint_id)} · ${esc(ep.success??'unknown')}</summary>
         <p>轨迹：${trajectory.length ? '本地有文件' : ref ? '仅远端引用（未校验内容）' : '未发现本地文件 / 保存情况未知'}；独立图像：${files.filter(f=>f.kind==='image'&&f.status==='present').length} 个；轨迹内图像：${trajectory.some(f=>f.contains_images) ? '有（由数组字段确认）' : '未确认'}。</p>
         ${ref?`<p>轨迹引用：${esc(ref.host||'unknown')} · ${esc(ref.path||JSON.stringify(ref))}</p>`:''}
         <p class="muted">${esc(ep.path)}</p>
         <div class="table-wrap"><table><thead><tr><th>选择</th><th>类型 / 文件</th><th>状态 / 大小</th><th>轨迹字段</th></tr></thead><tbody>${files.map(f=>`<tr><td><input type="checkbox" data-artifact-episode="${esc(ep.id)}" value="${esc(f.id)}" ${!f.deletable||f.status!=='present'?'disabled':''}></td><td>${kinds[f.kind]||esc(f.kind)} · ${esc(f.name)}</td><td>${state[f.status]||esc(f.status)} · ${(f.size_bytes/2**20).toFixed(2)} MiB</td><td>${(f.fields||[]).map(field=>`${esc(field.name)} [${esc((field.shape||[]).join(' × '))}] ${esc(JSON.stringify(field.dtype))}`).join('<br>')||'无字段清单 / 尚未核实'}</td></tr>`).join('')}</tbody></table></div>
         <button class="danger" onclick="deleteRolloutArtifactFiles('${esc(ep.id)}')">删除选中的本地文件</button></details>`;
     }).join('')||(data.selection_required?'请先选择实验。':'所选范围没有匹配回合。');
-    document.getElementById('rolloutArtifactPagination').innerHTML=`<span>共 ${data.total||0} 回合 · 当前 ${offset+1}–${Math.min(offset+25,data.total||0)}</span><button class="secondary" ${offset===0?'disabled':''} onclick="loadRolloutArtifacts(${Math.max(0,offset-25)})">上一页</button><button class="secondary" ${offset+25>=(data.total||0)?'disabled':''} onclick="loadRolloutArtifacts(${offset+25})">下一页</button>`;
-  }catch(e){show(e.message);}
+    document.getElementById('rolloutArtifactPagination').innerHTML=`<span>共 ${data.total||0} 回合 · 当前 ${data.total?offset+1:0}–${Math.min(offset+25,data.total||0)}</span><button class="secondary" ${offset===0?'disabled':''} onclick="loadRolloutArtifacts(${Math.max(0,offset-25)})">上一页</button><button class="secondary" ${offset+25>=(data.total||0)?'disabled':''} onclick="loadRolloutArtifacts(${offset+25})">下一页</button>`;
+  }catch(e){if(version===rolloutArtifactGeneration)show(e.message);}
 }
 async function deleteRolloutArtifactFiles(episodeId){
   const ids=[...document.querySelectorAll(`[data-artifact-episode="${episodeId}"]:checked`)].map(i=>i.value);
@@ -764,33 +787,49 @@ async function deleteRolloutArtifactFiles(episodeId){
   try{const result=await api('/api/rollout-artifacts/batch-delete',{method:'POST',body:JSON.stringify({ids})});show(`已删除 ${result.deleted_count} 个文件${result.results.some(r=>r.error)?'，部分失败，请检查状态':''}`,false);await loadRolloutArtifacts(0);}catch(e){show(e.message);}
 }
 let rlinfModelRows=[];
+let rlinfModelNotice='';
+function checkpointIdentity(row){
+  const node=row.node||'local_4090';
+  return JSON.stringify([node.startsWith('local_')?'local_4090':node,row.path]);
+}
+function mergeCheckpointSources(indexed,live){
+  const rows=new Map();
+  for(const row of [...indexed,...live]){
+    if(!row.path)continue;
+    const key=checkpointIdentity(row),previous=rows.get(key);
+    if(!previous){rows.set(key,row);continue;}
+    const fields=Object.fromEntries(Object.entries(row).filter(([,v])=>
+      v!=null && v!=='' && (typeof v!=='object'||Object.keys(v).length>0)));
+    rows.set(key,{...previous,...fields,node:previous.node||row.node});
+  }
+  return [...rows.values()];
+}
 let rlinfModelsRequest=0;
 async function loadRlinfModels() {
   const serial=++rlinfModelsRequest;
   const summary=document.getElementById('rlinfModelSummary');
   summary.textContent='正在读取 checkpoint…';
   try {
-    const [data,fresh]=await Promise.all([api('/api/model-catalog?backend=rlinf'),api('/api/checkpoints/discover?backend=rlinf&node=local_4090')]);
+    const [catalog,live]=await Promise.allSettled([api('/api/model-catalog?backend=rlinf'),api('/api/checkpoints/discover?backend=rlinf&node=local_4090')]);
     if(serial!==rlinfModelsRequest)return;
-    const models=new Map();
-    for(const m of [...(data.models||[]),...(fresh.models||[])]){
-      const key=`${String(m.node||'').startsWith('local_')?'local':m.node}:${m.path}`;
-      const previous=models.get(key);
-      models.set(key,{...previous,...m,node:previous?.node||m.node,size_bytes:m.size_bytes??previous?.size_bytes});
-    }
-    rlinfModelRows=[...models.values()].sort((a,b)=>String(a.experiment||a.run_id||'').localeCompare(String(b.experiment||b.run_id||''))||Number(b.step||0)-Number(a.step||0));
+    if(catalog.status==='rejected' && live.status==='rejected')throw catalog.reason;
+    const fresh=live.value||{};
+    const partial=live.status==='rejected'||fresh.truncated||fresh.errors?.length;
+    rlinfModelNotice=[catalog.status==='rejected'?'索引读取失败':'',partial?'本地发现不完整':''].filter(Boolean).join(' · ');
+    const indexed=catalog.value?.models||[];
+    rlinfModelRows=mergeCheckpointSources(indexed,fresh.models||[]).sort((a,b)=>String(a.experiment||a.run_id||'').localeCompare(String(b.experiment||b.run_id||''))||Number(b.step||0)-Number(a.step||0));
     const select=document.getElementById('rlinfModelNode'),old=select.value;
     select.innerHTML='<option value="all">全部服务器 / 磁盘</option>'+[...new Set(rlinfModelRows.map(m=>m.node).filter(Boolean))].sort().map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('');
     if([...select.options].some(o=>o.value===old))select.value=old;
     renderRlinfModels();
-    if(fresh.truncated)summary.textContent+=' · 本地实时发现达到限额';
-  } catch (error) { summary.textContent='Checkpoint 读取失败：'+error.message; }
+
+  } catch (error) { if(serial===rlinfModelsRequest)summary.textContent='Checkpoint 读取失败，保留上次结果：'+error.message; }
 }
 function renderRlinfModels(){
   const query=document.getElementById('rlinfModelQuery').value.trim().toLowerCase();
   const node=document.getElementById('rlinfModelNode').value;
   const rows=rlinfModelRows.filter(m=>(node==='all'||m.node===node)&&(!query||[m.experiment,m.run_id,m.task,m.step,m.path,...(m.dataset_ids||[])].join(' ').toLowerCase().includes(query)));
-  document.getElementById('rlinfModelSummary').textContent=`${rows.length} / ${rlinfModelRows.length} 个 checkpoint`;
+  document.getElementById('rlinfModelSummary').textContent=`${rows.length} / ${rlinfModelRows.length} 个 checkpoint${rlinfModelNotice?' · '+rlinfModelNotice:''}`;
   document.getElementById('rlinfModelRows').innerHTML=paginateList('rlinfModels',rows).map(m=>`<tr>
     <td><strong class="checkpoint-name" title="${esc(m.experiment||m.run_id||'')}">${esc(m.experiment||m.run_id||'未归类实验')}</strong><span class="muted">${esc(m.task||'')}</span><br><span class="muted">${esc(modelIdentityLabel(m))}</span></td>
     <td>${esc(m.step??'—')}</td><td>${esc(m.node||'—')}</td><td>${m.size_bytes==null?'待计量':formatBytes(m.size_bytes)}</td><td>${esc(m.format||'待核实')}</td>
@@ -867,6 +906,7 @@ const storageRows=new Map();
 const storageRequests=new Map();
 async function refreshStorageItems(module){
   const source=document.getElementById(`storageNode-${module}`)?.value||'all';
+  if(document.getElementById('storageNode-'+module)?.selectedOptions?.[0]?.textContent.startsWith('旧索引'))return show('旧磁盘编号只能查询历史记录。');
   try{await api('/api/storage-items/refresh',{method:'POST',body:JSON.stringify({source})});show(source==='all'?'正在更新 4090 本地目录；远端保留固定索引。':'正在核对所选来源；其余来源保留固定索引。',false);}catch(e){show(e.message);}
 }
 async function loadStorageItems(module,area,offset=0){
@@ -875,15 +915,18 @@ async function loadStorageItems(module,area,offset=0){
   const params=new URLSearchParams({area,backend:module==='training'?'openpi':module==='rlinf'?'rlinf':'all',offset,limit:25,node:selected,kind:document.getElementById('storageKind-'+module).value,q:document.getElementById('storageQuery-'+module).value});
   try{
     const data=await api('/api/storage-items?'+params);if(storageRequests.get(module)!==version)return;
-    selector.innerHTML='<option value="all">全部服务器 / 磁盘</option>'+(data.locations||[]).map(l=>`<option value="${esc(l.id)}">${esc(l.label)}</option>`).join('');selector.value=selected;
+    const retired=data.retired_disks||[];
+    selector.innerHTML='<option value="all">当前服务器 / 磁盘</option>'+retired.map(id=>`<option value="${esc(id)}">旧索引 · ${esc(id)}（只读）</option>`).join('')+(data.locations||[]).map(l=>`<option value="${esc(l.id)}">${esc(l.label)}</option>`).join('');selector.value=selected;
     document.getElementById('storageStatus-'+module).textContent=(data.scans||[]).map(n=>`${n.node}：${new Date(n.updated*1000).toLocaleString()}${n.errors.length?'（'+n.errors.slice(0,3).map(e=>typeof e==='string'?e:(e.path+'：'+e.status)).join('；')+'）':''}`).join(' · ')||'尚无目录索引，请点击后台更新。';
     document.getElementById('storageStatus-'+module).textContent += Object.entries(data.resources||{}).filter(([n])=>selected==='all'||n===selected).map(([n,r])=>' · '+n+' '+(r.disks||[]).map(d=>`${(d.free_bytes/2**40).toFixed(2)} / ${(d.total_bytes/2**40).toFixed(2)} TiB 可用`).join('，')).join('');
+    if(retired.length)document.getElementById('storageStatus-'+module).textContent+=' · '+retired.length+' 个旧磁盘编号可单独查询';
     const kindName={model:'模型',logs:'日志',metrics:'指标',metadata:'配置',rollout:'Rollout',dataset:'数据集',unclassified:'历史混合目录（只读）'};
     document.getElementById('storageRows-'+module).innerHTML=(data.items||[]).map(item=>{
       storageRows.set(item.id,item);
       const counts=item.file_types||{};const state=item.file_states||{};
-      return `<details class="storage-entry"><summary>${esc(item.node)} · ${kindName[item.kind]||esc(item.kind)} · ${(item.size_bytes/2**30).toFixed(3)} GiB · ${item.file_count} 文件</summary>
-      <p style="overflow-wrap:anywhere">${esc(item.path)}</p>${area==='rollout'?`<p>视频 ${counts.video||0} · 轨迹 ${counts.trajectory||0} · 逐帧图像 ${counts.image||0} · latent / 特征 ${counts.feature||0}</p>`:''}
+      const name=item.run?.experiment||item.run?.run_id||item.path.split('/').pop();
+      return `<details class="storage-entry"><summary><strong>${esc(name)}</strong> · ${esc(item.node)} · ${kindName[item.kind]||esc(item.kind)} · ${(item.size_bytes/2**30).toFixed(3)} GiB · ${item.file_count} 文件<small>${esc(item.path)}</small></summary>
+      ${area==='rollout'?`<p>视频 ${counts.video||0} · 轨迹 ${counts.trajectory||0} · 逐帧图像 ${counts.image||0} · latent / 特征 ${counts.feature||0}</p>`:''}
       <p>校验通过 ${state.verified||0} · 文件结构可读 ${state.structure_checked||0} · 实体文件待校验 ${state.present_unverified||0} · 临时／未完成 ${state.incomplete||0} · 链接 ${state.link||0}</p>
       <button class="inline secondary" onclick="loadStorageFiles('${esc(item.id)}','${module}',0)">查看文件与实际位置</button><div id="storageFiles-${module}-${esc(item.id)}"></div>
       <div class="toolbar">${item.kind==='rollout'?['trajectory','image','video','feature'].map(k=>`<label style="display:flex;gap:4px"><input type="checkbox" data-storage-kind="${module}-${esc(item.id)}" value="${k}" checked>${k==='trajectory'?'轨迹':k==='image'?'逐帧图像':k==='feature'?'latent / 特征':'逐帧视频 / 回放'}</label>`).join(''):''}
@@ -892,7 +935,7 @@ async function loadStorageItems(module,area,offset=0){
       <button class="danger" ${!item.mutable||!['present','operation_failed'].includes(item.status)?'disabled':''} onclick="operateStorageItem('${esc(item.id)}','delete','${module}','${area}')">删除此处${item.kind==='rollout'?'选中类型的文件':'的文件'}</button></div>
       ${item.status!=='present'?`<p>${esc(item.status)}</p>`:''}</details>`;
     }).join('')||'<p>当前范围没有已登记目录。历史未规范目录仍保留原有入口。</p>';
-    document.getElementById('storagePages-'+module).innerHTML=`<span>${data.total} 个目录</span><button class="secondary" ${!offset?'disabled':''} onclick="loadStorageItems('${module}','${area}',${Math.max(0,offset-25)})">上一页</button><button class="secondary" ${offset+25>=data.total?'disabled':''} onclick="loadStorageItems('${module}','${area}',${offset+25})">下一页</button>`;
+    document.getElementById('storagePages-'+module).innerHTML=`<span>${data.total?offset+1:0}–${Math.min(data.total,offset+25)} / ${data.total} 个目录</span><button class="secondary" ${!offset?'disabled':''} onclick="loadStorageItems('${module}','${area}',${Math.max(0,offset-25)})">上一页</button><button class="secondary" ${offset+25>=data.total?'disabled':''} onclick="loadStorageItems('${module}','${area}',${offset+25})">下一页</button>`;
   }catch(e){show(e.message);}
 }
 async function loadStorageFiles(id,module,offset){
@@ -989,7 +1032,7 @@ ${item.path}
       <div class="card" data-pane="storage"><h3>数据集存放位置</h3>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
         <div class="toolbar"><select id="storageNode-datasets"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-datasets"><option value="dataset">数据集</option></select><input id="storageQuery-datasets" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('datasets','datasets',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('datasets')">刷新所选来源</button></div>
-        <div id="storageStatus-datasets" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-datasets"></div><div id="storagePages-datasets" class="toolbar"></div>
+        <div id="storageStatus-datasets" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-datasets"></div><div id="storagePages-datasets" class="toolbar storage-pages"></div>
       </div>
       <div class="module-heading"><div><h2>{{ "仿真数据集管理" if dashboard_profile == "simulation" else "真机数据集管理" }}</h2><p>{{ "上传、检查、编辑仿真 Episode，并独立预览每一路相机媒体。" if dashboard_profile == "simulation" else "上传、检查、编辑真机 Episode，并独立预览每一路相机媒体；仿真数据集不会在 Dashboard 中显示。" }}</p></div></div>
       <div class="grid">
@@ -1193,8 +1236,8 @@ ${item.path}
         <section class="card checkpoint-card" data-pane="models">
       <details class="rollout-storage-tools checkpoint-storage-tools"><summary>模型存放位置、传输与删除</summary>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
-        <div class="toolbar"><select id="storageNode-training"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-training"><option value="model">训练模型 / checkpoint</option></select><input id="storageQuery-training" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('training','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('training')">刷新所选来源</button></div>
-        <div id="storageStatus-training" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-training"></div><div id="storagePages-training" class="toolbar"></div>
+        <div class="toolbar"><select id="storageNode-training"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-training"><option value="model">训练模型 / checkpoint</option><option value="logs">日志</option><option value="metrics">指标</option><option value="metadata">配置</option><option value="all">全部训练目录</option></select><input id="storageQuery-training" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('training','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('training')">刷新所选来源</button></div>
+        <div id="storageStatus-training" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-training"></div><div id="storagePages-training" class="toolbar storage-pages"></div>
       </details>
           <div class="training-output-heading"><div><h2>SFT 模型 / Checkpoint</h2><div class="toolbar"><select id="liveCheckpointNode"><option value="local_4090">4090 本地</option></select><input id="liveCheckpointExperiment" placeholder="可选：只读取指定实验目录"><button type="button" class="inline secondary" onclick="discoverCheckpointsNow()">实时发现新 checkpoint</button></div><span id="liveCheckpointDiscoveryStatus" class="muted"></span><p class="muted">按实验名称、模型系列、机械臂类型、数据集和 step 筛选。</p></div><span id="checkpointSummary" class="muted">等待 checkpoint 数据。</span></div>
           <div class="checkpoint-filter-grid">
@@ -1254,8 +1297,8 @@ ${item.path}
     <section id="module-rlinf" class="dashboard-module" data-module="rlinf" hidden>
       <section class="card rlinf-model-card" data-pane="models"><div class="training-output-heading"><h2>RLinf Checkpoint</h2><span id="rlinfModelSummary" class="muted">等待加载</span></div>      <details class="rollout-storage-tools"><summary>模型存放位置、传输与删除</summary>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
-        <div class="toolbar"><select id="storageNode-rlinf"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-rlinf"><option value="model">训练模型 / checkpoint</option></select><input id="storageQuery-rlinf" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('rlinf','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('rlinf')">刷新所选来源</button></div>
-        <div id="storageStatus-rlinf" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-rlinf"></div><div id="storagePages-rlinf" class="toolbar"></div>
+        <div class="toolbar"><select id="storageNode-rlinf"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-rlinf"><option value="model">训练模型 / checkpoint</option><option value="logs">日志</option><option value="metrics">指标</option><option value="metadata">配置</option><option value="all">全部训练目录</option></select><input id="storageQuery-rlinf" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('rlinf','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('rlinf')">刷新所选来源</button></div>
+        <div id="storageStatus-rlinf" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-rlinf"></div><div id="storagePages-rlinf" class="toolbar storage-pages"></div>
       </details>
 <p class="muted">仅列出 RLinf 训练产出的 checkpoint。</p>
       <div class="toolbar"><input id="rlinfModelQuery" type="search" aria-label="筛选 RLinf checkpoint" placeholder="实验 / 任务 / step" oninput="resetListPage('rlinfModels');renderRlinfModels()"><select id="rlinfModelNode" aria-label="Checkpoint 存放位置" onchange="resetListPage('rlinfModels');renderRlinfModels()"><option value="all">全部服务器 / 磁盘</option></select><button class="inline secondary" type="button" onclick="loadRlinfModels()">刷新 checkpoint</button></div>
@@ -1313,13 +1356,13 @@ ${item.path}
         <h3>按实验查看产物</h3>
         <p>按实验加载回合产物。逐帧视频、图像、VLA latent / JEPA 特征和轨迹分别显示；实验曲线图归日志 / 指标管理；远端引用不代表本地文件。仅删除所选本地文件，保留模型、日志及回合结果。</p>
         <div class="toolbar"><button type="button" class="secondary" onclick="loadRolloutArtifactGroups()">读取产物分组</button><button type="button" class="secondary" onclick="refreshArtifactIndex()">后台核对新产物</button><span id="rolloutArtifactIndexStatus" class="muted">按需加载；索引由后台定期更新。</span></div>
-        <div id="rolloutArtifactGroups" class="eval-scope-list"></div>
-        <div class="toolbar"><select id="rolloutArtifactPhase"><option value="all">训练与评测</option><option value="train">训练</option><option value="eval">评测</option></select><select id="rolloutArtifactKind"><option value="all">全部回合（含仅有引用）</option><option value="trajectory">本地有轨迹</option><option value="image">本地有逐帧图像</option><option value="feature">本地有 latent / 特征</option><option value="video">本地有视频</option></select><button onclick="loadRolloutArtifacts(0)">加载所选实验的产物</button></div>
-        <div id="rolloutArtifactRows"></div><div id="rolloutArtifactPagination" class="toolbar"></div>
+        <input type="search" id="rolloutGroupQuery" placeholder="筛选任务或实验" aria-label="筛选任务或实验" oninput="filterArtifactGroups()"><div id="rolloutArtifactGroups" class="eval-scope-list"></div>
+        <div class="toolbar"><select id="rolloutArtifactPhase" onchange="invalidateRolloutArtifacts()"><option value="all">训练与评测</option><option value="train">训练</option><option value="eval">评测</option></select><select id="rolloutArtifactKind" onchange="invalidateRolloutArtifacts()"><option value="all">全部回合（含仅有引用）</option><option value="trajectory">本地有轨迹</option><option value="image">本地有逐帧图像</option><option value="feature">本地有 latent / 特征</option><option value="video">本地有视频</option></select><button onclick="loadRolloutArtifacts(0)">加载所选实验的产物</button></div>
+        <div class="paged-table"><div id="rolloutArtifactRows"></div><div id="rolloutArtifactPagination" class="toolbar storage-pages"></div></div>
       <details class="rollout-storage-tools"><summary>按服务器 / 磁盘管理：传输与删除</summary>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
         <div class="toolbar"><select id="storageNode-eval-videos"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-eval-videos"><option value="rollout">Rollout 目录</option></select><input id="storageQuery-eval-videos" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('eval-videos','rollout',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('eval-videos')">刷新所选来源</button></div>
-        <div id="storageStatus-eval-videos" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-eval-videos"></div><div id="storagePages-eval-videos" class="toolbar"></div>
+        <div id="storageStatus-eval-videos" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-eval-videos"></div><div id="storagePages-eval-videos" class="toolbar storage-pages"></div>
       </details>
       </div>
       <div class="grid"><div class="card">
@@ -3020,7 +3063,6 @@ function showModule(route, updateHash = true) {
   if (moduleName==='rlinf') {
     if (pane==='monitor') {
       loadTrainingDiscoverySources().catch(e=>show(e.message));
-      refreshRlinfModelRuns().catch(e=>show(e.message));
       loadRlinfRuns();
       requestAnimationFrame(drawRlinfChart);
     }
@@ -3039,7 +3081,10 @@ function showModule(route, updateHash = true) {
       drawEpisodeTrajectory(episodeAnalysisData,frame,episodeFrameCache.current);
     });
   }
-  if (moduleName==='eval-videos') loadEvalVideoScopes();
+  if (moduleName==='eval-videos') {
+    loadEvalVideoScopes();
+    if(!document.getElementById('rolloutArtifactGroups').childElementCount) loadRolloutArtifactGroups();
+  }
   if (moduleName === 'settings') {
     // Settings are loaded when the panel is opened, independent of dataset refreshes.
     loadSettings({quiet: true});
@@ -5321,6 +5366,7 @@ function syncTrainingFinetuning() {
 }
 
 let trainingModelCatalog=[];
+let trainingCatalogRequest=0;
 function modelScenes(model){
   if(model.task_scenes?.length)return model.task_scenes;
   if(model.task_scene)return [model.task_scene];
@@ -5334,7 +5380,9 @@ function fillSceneOptions(select,models,allValue='all'){
   if(scenes.includes(old))select.value=old;
 }
 async function loadTrainingModelCatalog(){
-  try{const data=await api('/api/model-catalog');trainingModelCatalog=data.models||[];fillBaseModels(latestStatus?.base_models||[]);fillEvalCheckpoints(latestStatus?.checkpoints||[]);}catch(e){show('模型目录读取失败：'+e.message);}
+  const serial=++trainingCatalogRequest;
+  try{const data=await api('/api/model-catalog');if(serial!==trainingCatalogRequest)return;
+    trainingModelCatalog=data.models||[];fillCheckpoints(latestStatus?.checkpoints||[]);fillBaseModels(latestStatus?.base_models||[]);fillEvalCheckpoints(latestStatus?.checkpoints||[]);}catch(e){show('模型目录读取失败：'+e.message);}
 }
 async function bindDatasetScene(){
   const id=document.querySelector('#trainForm [name=dataset_id]').value;if(!id)return;
@@ -5491,6 +5539,11 @@ async function syncRemoteCheckpoint(index, button) {
 }
 
 function fillCheckpoints(items) {
+  // Indexed-only entries are discoverable without granting bulk-delete or training eligibility.
+  const visiblePaths = new Set(items.map(c => c.path));
+  const indexed=trainingModelCatalog.filter(m=>m.backend==='openpi'&&!isFoundationModel(m))
+    .map(m=>({...m,indexOnly:true,size_gib:m.size_bytes==null?null:m.size_bytes/2**30}));
+  items=mergeCheckpointSources(indexed,items.map(m=>({...m,indexOnly:false})));
   fillCheckpointExperimentFilter(items);
   fillCheckpointFacetFilters(items);
   const filters = checkpointFilterState();
@@ -5508,7 +5561,6 @@ function fillCheckpoints(items) {
     if (filters.maxStep != null && Number.isFinite(filters.maxStep) && step > filters.maxStep) return false;
     return true;
   }).sort((left, right) => Number(right.step || 0) - Number(left.step || 0) || Number(right.mtime || 0) - Number(left.mtime || 0));
-  const visiblePaths = new Set(items.map(c => c.path));
   for (const checkpointPath of [...selectedCheckpointPaths]) {
     if (!visiblePaths.has(checkpointPath)) selectedCheckpointPaths.delete(checkpointPath);
   }
@@ -5520,8 +5572,8 @@ function fillCheckpoints(items) {
       ? '<tr><td colspan="4" class="muted">暂无完整 checkpoint</td></tr>'
       : `<tr><td colspan="4" class="muted">实验 ${esc(filterValue)} 暂无匹配 checkpoint</td></tr>`;
     checkpointRows.innerHTML = pageFiltered.map(c => {
-      const checkbox = `<input type="checkbox" class="checkpoint-select" data-checkpoint-scope="training" data-checkpoint-path="${esc(c.path)}" onchange="onCheckpointSelectionChange(this)" ${selectedCheckpointPaths.has(c.path) ? 'checked' : ''} aria-label="选择 checkpoint ${esc(c.experiment)} step ${esc(c.step)}">`;
-      return `<tr data-checkpoint-path="${esc(c.path)}"><td class="checkpoint-selection-cell">${checkbox}</td><td><strong>${esc(c.experiment)}</strong><br>step ${esc(c.step)} · <span class="pill">${esc(modelVariantLabel(c.model_variant))}</span> <span class="muted">${esc(modelIdentityLabel(c))}</span><br><span class="muted">contract v${esc(c.contract_version || '?')} · raw/model ${esc(c.raw_action_dim || '?')}D/${esc(c.model_action_dim || '?')}D · ${esc(c.model_action_convention || 'unmarked')} · ${esc(c.gripper_semantics || '-')}</span></td><td>${(c.dataset_ids || []).map(id => `<span class="pill">${esc(id)}</span>`).join('') || '<span class="muted">-</span>'}<br><span class="muted">${esc(c.config_name || '-')}</span></td><td>${c.size_gib == null ? '-' : `${Number(c.size_gib).toFixed(1)} GiB`}<br><span class="muted">${esc(c.updated_at || '-')}</span>${checkpointActionButtons(c,'openpi')}</td></tr>`;
+      const checkbox = c.indexOnly?'':`<input type="checkbox" class="checkpoint-select" data-checkpoint-scope="training" data-checkpoint-path="${esc(c.path)}" onchange="onCheckpointSelectionChange(this)" ${selectedCheckpointPaths.has(c.path) ? 'checked' : ''} aria-label="选择 checkpoint ${esc(c.experiment)} step ${esc(c.step)}">`;
+      return `<tr data-checkpoint-path="${esc(c.path)}"><td class="checkpoint-selection-cell">${checkbox}</td><td><strong>${esc(c.experiment||c.run_id||'未命名')}</strong> · ${esc(c.node||'local_4090')}<br>step ${esc(c.step??'—')} · <span class="pill">${esc(modelVariantLabel(c.model_variant))}</span> <span class="muted">${esc(modelIdentityLabel(c))}</span><br><span class="muted">contract v${esc(c.contract_version || '?')} · raw/model ${esc(c.raw_action_dim || '?')}D/${esc(c.model_action_dim || '?')}D · ${esc(c.model_action_convention || 'unmarked')} · ${esc(c.gripper_semantics || '-')}</span></td><td>${(c.dataset_ids || []).map(id => `<span class="pill">${esc(id)}</span>`).join('') || '<span class="muted">-</span>'}<br><span class="muted">${esc(c.config_name || '-')}</span></td><td>${c.size_gib == null ? '-' : `${Number(c.size_gib).toFixed(1)} GiB`}<br><span class="muted">${esc(c.updated_at || '-')}</span>${c.indexOnly?`<details><summary>仅索引 · ${esc(c.format||'未知格式')}</summary><code class="path">${esc(c.path)}</code></details>`:checkpointActionButtons(c,'openpi')}</td></tr>`;
     }).join('') || emptyRow;
   }
   const pagination = document.getElementById('checkpointsPagination');
@@ -7777,10 +7829,11 @@ document.getElementById('settingsForm').onsubmit = async event => {
 };
 
 let liveCheckpointRows=null, liveCheckpointDiscovery=null;
+const statusCheckpoints=new WeakMap();
 function mergeLiveCheckpoints() {
   if(!latestStatus||liveCheckpointRows===null)return;
-  const previous=new Map((latestStatus.checkpoints||[]).map(m=>[m.path,m]));
-  latestStatus.checkpoints=liveCheckpointRows.map(m=>({...previous.get(m.path),...m,size_bytes:m.size_bytes??previous.get(m.path)?.size_bytes,size_gib:m.size_gib??previous.get(m.path)?.size_gib}));
+  if(!statusCheckpoints.has(latestStatus))statusCheckpoints.set(latestStatus,latestStatus.checkpoints||[]);
+  latestStatus.checkpoints=mergeCheckpointSources(statusCheckpoints.get(latestStatus),liveCheckpointRows);
   const foundation=(latestStatus.base_models||[]).filter(isFoundationModel);
   latestStatus.base_models=foundation;
 }
@@ -7797,7 +7850,9 @@ async function discoverCheckpointsNow(automatic = false) {
       if(node!=='local_4090'){
         document.getElementById('remoteCheckpoints').innerHTML=data.models.map(m=>`<tr><td>${esc(node)}</td><td>${esc(m.experiment)} / ${m.step}</td><td>${esc((m.dataset_ids||[]).join(', '))}</td><td class="path">${esc(m.path)} · ${new Date(data.checked_at*1000).toLocaleTimeString()} 实时发现</td></tr>`).join('');
       } else {
-        liveCheckpointRows=experiment?[...new Map([...(liveCheckpointRows||latestStatus?.checkpoints||[]),...data.models].map(m=>[m.path,m])).values()]:data.models;mergeLiveCheckpoints();
+        liveCheckpointRows=(experiment||data.truncated||data.errors?.length)
+          ?mergeCheckpointSources(liveCheckpointRows||[],data.models):data.models;
+        mergeLiveCheckpoints();
       }
       fillBaseModels(latestStatus?.base_models||[]);fillCheckpoints(latestStatus?.checkpoints||[]);
       if(output)output.textContent=`${new Date(data.checked_at*1000).toLocaleTimeString()} 直接发现 ${data.models.length} 个 checkpoint${data.truncated?'；范围过大，请按实验缩小范围':''}`;
@@ -7818,6 +7873,7 @@ async function loadTrainingDiscoverySources() {
   await discoverRlinfNow();
 }
 let rlinfLiveDiscovery=false;
+let rlinfRunVersion=0;
 async function discoverRlinfNow() {
   if(rlinfLiveDiscovery)return;rlinfLiveDiscovery=true;
   const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);
@@ -7825,7 +7881,9 @@ async function discoverRlinfNow() {
   try { const source=document.getElementById('rlinfDiscoverySource').value;if(!source)return;
     output.textContent='正在读取所选运行目录的新日志 / 曲线…';
     const data=await api('/api/rlinf/runs/discover',{method:'POST',body:JSON.stringify({source}),signal:controller.signal});
+    const request=++rlinfRunVersion;
     const canonical=await api('/api/rlinf/runs',{signal:controller.signal});
+    if(request!==rlinfRunVersion)return;
     rlinfRuns=canonical.runs||[];
     renderRlinfRuns();
     const failures=(data.runs||[]).filter(r=>r.state==='unavailable'&&!r.partial);
@@ -7867,7 +7925,7 @@ async function refreshSelectedResources() {
         document.querySelectorAll(`[data-live-task="${CSS.escape(id)}"]`).forEach(el=>{el.textContent=`${data.task.state} · ${new Date(data.task.checked_at*1000).toLocaleTimeString()}`;});
       } catch(error) { document.querySelectorAll(`[data-live-task="${CSS.escape(id)}"]`).forEach(el=>{el.textContent='最新状态核对失败';}); }
     }));
-    if ((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)) {
+    if (currentRoute==='rlinf') {
       await Promise.all([...rlinfSelected].slice(0,8).map(async id=>{
         try { const data=await api(`/api/rlinf/runs/${encodeURIComponent(id)}/status`); const run=rlinfRuns.find(r=>r.id===id); if(run) Object.assign(run,data.run); }
         catch(error) { const run=rlinfRuns.find(r=>r.id===id); if(run) run.status_reason='最新状态核对失败：'+error.message; }
@@ -7878,7 +7936,7 @@ async function refreshSelectedResources() {
 }
 document.querySelectorAll('.base-model-select,.eval-checkpoint-select,#checkpointSelect').forEach(select=>select.addEventListener('change',()=>inspectSelectedModel(select)));
 setInterval(refreshSelectedResources,10000);
-setInterval(()=>{if(document.hidden||!tokenInput.value)return;if(currentRoute==='training' || currentRoute.startsWith('training/')){if(['training/models','training/create','training/eval'].includes(currentRoute) && document.getElementById('liveCheckpointNode')?.value==='local_4090')discoverCheckpointsNow();if(currentRoute==='training' && document.getElementById('trainingDiscoveryTarget')?.value==='local_4090')discoverTrainingNow();}if((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)&&document.getElementById('rlinfDiscoverySource')?.selectedOptions[0]?.dataset.requiresSlurm!=='true')discoverRlinfNow();},10000);
+setInterval(()=>{if(document.hidden||!tokenInput.value)return;if(currentRoute==='training' || currentRoute.startsWith('training/')){if(['training/models','training/create','training/eval'].includes(currentRoute) && document.getElementById('liveCheckpointNode')?.value==='local_4090')discoverCheckpointsNow();if(currentRoute==='training' && document.getElementById('trainingDiscoveryTarget')?.value==='local_4090')discoverTrainingNow();}if(currentRoute==='rlinf'&&document.getElementById('rlinfDiscoverySource')?.selectedOptions[0]?.dataset.requiresSlurm!=='true')discoverRlinfNow();},10000);
 
 document.getElementById('normForm').onsubmit = async event => {
   event.preventDefault();
@@ -7995,7 +8053,7 @@ function filteredRlinfRuns() {
   const algorithm = document.getElementById('rlinfAlgorithmFilter')?.value || '';
   const active=run=>['running','queued','starting','stopping'].includes(run.state);
   const state=document.getElementById('rlinfStateFilter')?.value||'all';
-  return rlinfRuns.filter(run => (state==='all'||(state==='active'?active(run):rlinfCanDelete(run))) && (!algorithm || (run.algorithm || run.method) === algorithm) && (!query || [run.name, run.method, run.target, run.execution_target, run.state, run.task_id, run.job_id].join(' ').toLowerCase().includes(query)))
+  return rlinfRuns.filter(run => (state==='all'||(state==='active'?active(run):rlinfCanDelete(run))) && (!algorithm || (run.algorithm || run.method) === algorithm) && (!query || [run.name, run.method, run.target, run.execution_target, run.state, run.task_id, run.job_id, run.path, run.run_id, run.task_name, run.source_label].join(' ').toLowerCase().includes(query)))
     .sort((a,b)=>Number(active(b))-Number(active(a))||Number(b.updated_at||0)-Number(a.updated_at||0)||String(a.name).localeCompare(String(b.name)));
 }
 function updateRlinfDeleteSelection() {
@@ -8144,8 +8202,10 @@ function renderRlinfLaunchFields() {
 async function loadRlinfRuns(quiet = false) {
   if (rlinfRunsLoading || (quiet && rlinfDeleting)) return;
   rlinfRunsLoading = true;
+  const request=++rlinfRunVersion;
   try {
     const data = await api('/api/rlinf/runs');
+    if(request!==rlinfRunVersion)return;
     rlinfRuns = data.runs || [];
     rlinfSelected = new Set([...rlinfSelected].filter(id => rlinfRuns.some(run => run.id === id)));
     rlinfDeleteSelection = new Set([...rlinfDeleteSelection].filter(id => rlinfRuns.some(run => run.id === id && rlinfCanDelete(run))));
@@ -8155,8 +8215,8 @@ async function loadRlinfRuns(quiet = false) {
     }
     renderRlinfRuns();
     document.getElementById('rlinfRefreshTime').textContent = data.ready ? `索引更新于 ${new Date(data.index_updated_at*1000).toLocaleTimeString()}${data.refreshing?' · 后台更新中':''}` : '正在后台加载运行摘要…';
-    if (!data.ready) setTimeout(() => { if (!document.getElementById('module-rlinf').hidden) loadRlinfRuns(true); }, 1500);
-    await loadRlinfSelectedMetrics();
+    if (!data.ready) setTimeout(() => { if (currentRoute==='rlinf' || currentRoute==='rlinf/eval') loadRlinfRuns(true); }, 1500);
+    if(currentRoute==='rlinf')await loadRlinfSelectedMetrics();
   } catch (error) {
     document.getElementById('rlinfRefreshTime').textContent = `运行列表刷新失败：${error.message}；已保留现有记录`;
     if (!quiet) show(`Could not load RLinf runs: ${error.message}`);
@@ -8232,7 +8292,7 @@ setInterval(async()=>{
   livePanelRefresh=true;
   try{
     if(currentRoute==='training'){await loadTrainingMetrics({quiet:true});await refreshSelectedLogs();}
-    if((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)){await loadRlinfSelectedMetrics();if(rlinfLogRunId&&!document.getElementById('rlinfLogPanel').hidden)await loadRlinfRunLog(rlinfLogRunId,true);}
+    if(currentRoute==='rlinf'){await loadRlinfSelectedMetrics();if(rlinfLogRunId&&!document.getElementById('rlinfLogPanel').hidden)await loadRlinfRunLog(rlinfLogRunId,true);}
   }finally{livePanelRefresh=false;}
 },3000);
 async function loadRlinfSelectedMetrics() {
@@ -8426,7 +8486,9 @@ document.getElementById('rlinfRunName')?.addEventListener('focus', event => {
 });
 setInterval(() => {
   const module = document.getElementById('module-rlinf');
-  if (module && !module.hidden && tokenInput.value) { loadRlinfRuns(true); loadRlinfEvaluations(true); }
+  if (!module || module.hidden || document.hidden || !tokenInput.value) return;
+  if (currentRoute==='rlinf' || currentRoute==='rlinf/eval') loadRlinfRuns(true);
+  if (currentRoute==='rlinf/eval') loadRlinfEvaluations(true);
 }, 20000);
 
 function renderActCheckpointPath() {

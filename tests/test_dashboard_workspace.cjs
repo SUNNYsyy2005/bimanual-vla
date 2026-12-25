@@ -43,3 +43,18 @@ test('the episode list follows the last dataset selected', async () => {
   await first;
   assert.deepEqual(rendered,['second']);
 });
+
+test('merge the same local checkpoint but keep remote paths and indexed metadata', () => {
+  const context=vm.createContext({});
+  vm.runInContext(html.slice(html.indexOf('function checkpointIdentity('),html.indexOf('let rlinfModelsRequest=')),context);
+  const indexed=[{node:'local_disk_3',path:'/a',size_bytes:32,dataset_ids:['demo'],action_contract:{arm:'left'}},
+    {node:'h100',path:'/a'},{node:'local_4090',path:'/b'}];
+  const rows=context.mergeCheckpointSources(indexed,[{node:'local_4090',path:'/a',size_bytes:null,dataset_ids:[],action_contract:{},step:0}]);
+  assert.equal(rows.length,3);
+  assert.equal(rows[0].size_bytes,32);
+  assert.equal(rows[0].step,0);
+  assert.equal(rows[0].dataset_ids[0],'demo');
+  assert.equal(rows[0].action_contract.arm,'left');
+  assert.equal(rows[0].node,'local_disk_3');
+  assert.equal(rows[1].node,'h100');
+});

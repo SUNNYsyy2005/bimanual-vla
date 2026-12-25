@@ -89,6 +89,16 @@ class Inventory:
               CREATE INDEX IF NOT EXISTS records_scope ON records(type,scope,status);
               CREATE INDEX IF NOT EXISTS records_parent ON records(parent,type,status);
               CREATE INDEX IF NOT EXISTS records_path ON records(path,type);
+              CREATE INDEX IF NOT EXISTS episode_groups ON records(type,status,scope,id)
+                WHERE type='episode' AND status='present';
+              CREATE TABLE IF NOT EXISTS artifact_aliases(
+                alias TEXT PRIMARY KEY, target TEXT NOT NULL, alias_revision INTEGER NOT NULL);
+              CREATE VIEW IF NOT EXISTS visible_records AS
+                SELECT * FROM records WHERE id NOT IN (
+                  SELECT a.alias FROM artifact_aliases a
+                  JOIN records original ON original.id=a.alias AND original.revision=a.alias_revision
+                  JOIN records destination ON destination.id=a.target AND destination.status='present'
+                );
               CREATE TABLE IF NOT EXISTS operations(
                 id TEXT PRIMARY KEY, record_id TEXT, state TEXT, created REAL, error TEXT);
             ''')
@@ -135,15 +145,22 @@ class Inventory:
         with self.connect() as db:
             meta = dict(db.execute('SELECT key,value FROM meta').fetchall())
             counts = dict(db.execute("SELECT type,count(*) FROM records WHERE status='present' GROUP BY type").fetchall())
+            for kind,n in db.execute("""SELECT r.type,count(*) FROM artifact_aliases a
+                CROSS JOIN records r ON r.id=a.alias AND r.revision=a.alias_revision
+                JOIN records t ON t.id=a.target WHERE r.status='present' AND t.status='present' GROUP BY r.type"""):
+                counts[kind] -= n
         return dict(ready='last_scan' in meta, updated_at=float(meta.get('last_scan', 0)), counts=counts,
                     errors=json.loads(meta.get('errors', '[]')), revision=int(meta['revision']))
 
     def groups(self):
         with self.connect() as db:
-            rows = db.execute("SELECT scope,count(*) n FROM records WHERE type='episode' AND status='present' GROUP BY scope").fetchall()
+            rows = db.execute("""SELECT grouped.scope,grouped.n,r.data FROM (
+                SELECT scope,count(*) n,min(id) AS sample FROM visible_records
+                WHERE type='episode' AND status='present' GROUP BY scope
+            ) grouped JOIN records r ON r.id=grouped.sample ORDER BY grouped.scope""")
             result = []
             for row in rows:
-                example = json.loads(db.execute("SELECT data FROM records WHERE type='episode' AND scope=? AND status='present' LIMIT 1", (row['scope'],)).fetchone()[0])
+                example = json.loads(row['data'])
                 result.append(dict(id=row['scope'], count=row['n'], **{k: example.get(k, 'unknown') for k in ('video_source', 'task', 'experiment')}))
         return dict(groups=result, **self.status())
 
@@ -157,19 +174,26 @@ class Inventory:
         if kind in KINDS:
             where += " AND EXISTS(SELECT 1 FROM records f WHERE f.parent=e.id AND f.kind=? AND f.status='present')"; args.append(kind)
         with self.connect() as db:
-            total = db.execute('SELECT count(*) FROM records e WHERE ' + where, args).fetchone()[0]
-            rows = db.execute('SELECT e.id,e.data FROM records e WHERE ' + where + ' ORDER BY e.path LIMIT ? OFFSET ?', args + [limit, offset]).fetchall()
-            episodes = []
-            for row in rows:
-                files = [dict(json.loads(f['data']), id=f['id'], status=f['status']) for f in db.execute(
-                    "SELECT * FROM records WHERE parent=? AND type='file' ORDER BY kind,path", (row['id'],))]
-                episodes.append(dict(json.loads(row['data']), id=row['id'], files=files))
+            db.execute('BEGIN')
+            total = db.execute('SELECT count(*) FROM visible_records e WHERE ' + where, args).fetchone()[0]
+            rows = db.execute('SELECT e.id,e.data FROM visible_records e WHERE ' + where + ' ORDER BY e.path,e.id LIMIT ? OFFSET ?', args + [limit, offset]).fetchall()
+            by_parent = {row['id']: [] for row in rows}
+            if by_parent:
+                params = ','.join('?' for _ in rows)
+                for file in db.execute(f"""SELECT parent,data,id,status FROM records WHERE parent IN ({params})
+                                           AND type='file' ORDER BY parent,kind,path,id""", list(by_parent)):
+                    by_parent[file['parent']].append(dict(json.loads(file['data']), id=file['id'], status=file['status']))
+            episodes = [dict(json.loads(row['data']), id=row['id'], files=by_parent[row['id']]) for row in rows]
         return dict(episodes=episodes, total=total, offset=offset, limit=limit, **self.status())
 
     def models(self, backend=None):
         with self.connect() as db:
-            rows = db.execute("SELECT * FROM records WHERE type='model' AND status='present'").fetchall()
-        return [dict(json.loads(r['data']), id=r['id']) for r in rows if not backend or json.loads(r['data']).get('backend') == backend]
+            rows = db.execute("SELECT * FROM visible_records WHERE type='model' AND status='present'").fetchall()
+        models = [dict(json.loads(r['data']), id=r['id']) for r in rows]
+        if not backend:
+            return models
+        from .model_catalog import backend_name
+        return [m for m in models if backend_name(m.get('backend')) == backend_name(backend)]
 
     def invalidate_missing(self, path):
         """Compatibility mutations also invalidate registered paths immediately."""
@@ -185,6 +209,27 @@ class Inventory:
         raw += [value.get('artifact_root') or str(Path(value['dataset_root']).parent/'simulation-artifacts')
                 for value in self.config.get('local_storage_locations',{}).values() if value.get('dataset_root')]
         return list(dict.fromkeys(Path(os.path.expandvars(p)).expanduser().resolve() for p in raw))
+
+    def refresh_aliases(self):
+        """Only collapse a redirected path when its actual destination is also indexed."""
+        with self.connect() as db:
+            rows = db.execute("""SELECT id,type,path,revision FROM records
+                WHERE status='present' AND type IN ('episode','model')""").fetchall()
+        targets = {(r['type'],r['path']):r['id'] for r in rows}
+        aliases = []
+        for row in rows:
+            try:
+                path = Path(row['path'])
+                resolved = str(path.resolve(strict=True))
+            except (OSError, RuntimeError):
+                continue
+            target = targets.get((row['type'],resolved))
+            if target and target != row['id']:
+                aliases.append((row['id'],target,row['revision']))
+        with self.connect() as db:
+            db.execute('DELETE FROM artifact_aliases')
+            db.executemany('INSERT INTO artifact_aliases VALUES(?,?,?)', aliases)
+        return len(aliases)
 
     def reconcile(self):
         from .eval_video_browser import group_id
@@ -224,6 +269,7 @@ class Inventory:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO meta VALUES('last_scan',?)", (str(time.time()),))
             db.execute("INSERT OR REPLACE INTO meta VALUES('errors',?)", (json.dumps(errors[:50]),))
+        self.refresh_aliases()
         return self.status()
 
     def scan_episode(self, manifest, run, run_id, scope, phase, revision):

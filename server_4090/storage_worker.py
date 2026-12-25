@@ -558,6 +558,10 @@ def history_cleanup(request):
     return dict(deleted_paths=[str(p) for p in sorted(files)], deleted_count=len(files))
 
 
+# This worker also runs standalone on storage nodes.
+MODEL_BACKENDS = {'openpi': ('openpi', 'sft'), 'rlinf': ('rlinf', 'openpi_rlinf', 'grpo', 'ppo')}
+
+
 def discover_models(request):
     """Shallow checkpoint directory discovery: never descend into model payloads."""
     started=time.monotonic(); seen=set(); rows=[]; errors=[]; checked=0; truncated=False
@@ -601,7 +605,7 @@ def discover_models(request):
         else:
             weight=path if path.is_file() and path.suffix in {'.pt','.safetensors'} else next((path/p for p in ('actor/model_state_dict/full_weights.pt','model_state_dict/full_weights.pt','model.safetensors') if (path/p).is_file()),None)
             if not weight:return
-            match=re.search(r'(?:step[_-]|round)(\d+)',path.name)
+            match=re.search(r'(?:step|round)[_-]?(\d+)',path.name)
             row=dict(path=str(weight.resolve()),backend='rlinf',format='rlinf_full_weights' if weight.name=='full_weights.pt' else 'rlinf_safetensors' if weight.name=='model.safetensors' else 'pytorch',
                      experiment=exp,run_id=run.get('run_id'),task=run.get('task'),step=int(match[1]) if match else None,size_bytes=weight.stat().st_size,dataset_ids=run.get('dataset_ids',[]))
         rows.append(dict(row,complete=True,discovered_at=time.time(),discovery='live_directory'))
@@ -619,7 +623,7 @@ def discover_models(request):
             for _ in range(4):current=[p for parent in current for p in children(parent)]
             for directory in current:
                 run=read(directory/'run.json',{})
-                if run.get('backend')!=backend:continue
+                if run.get('backend') not in MODEL_BACKENDS.get(backend, (backend,)):continue
                 exp=run.get('experiment',directory.parent.name)
                 if experiment and experiment.lower() not in exp.lower():continue
                 config_name=run.get('origin',{}).get('config_name') or Path(run.get('origin',{}).get('legacy_path','')).parent.name

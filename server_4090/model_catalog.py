@@ -10,7 +10,8 @@ def is_foundation_path(value):
 
 
 def backend_name(value):
-    return 'openpi' if value in {'openpi', 'sft'} else 'rlinf' if value in {'rlinf', 'openpi_rlinf', 'grpo', 'ppo'} else value
+    from .storage_worker import MODEL_BACKENDS
+    return next((key for key, names in MODEL_BACKENDS.items() if value in names), value)
 
 
 def annotate_catalog_evidence(models, config):
@@ -61,8 +62,11 @@ def annotate_catalog_evidence(models, config):
 def indexed_models(registry, backend=None, query=''):
     models = {}
     with registry.inventory.connect() as db:
-        rows = db.execute("SELECT data,status FROM replicas WHERE status IN ('present','stale') AND json_extract(data,'$.kind')='model'").fetchall()
+        retired = set(registry.retired_disks(db))
+        rows = db.execute("SELECT data,node,status,revision FROM replicas WHERE status IN ('present','stale') AND json_extract(data,'$.kind')='model' ORDER BY status DESC,revision").fetchall()
     for row in rows:
+        if row['node'] in retired:
+            continue
         item = json.loads(row['data']); run = item.get('run') or {}
         index = (item.get('checkpoint_index') or {}).get('checkpoints', [])
         checkpoint = next((c for c in index if str(Path(item.get('root', '')) / item.get('run_relative', '') / c.get('path', '')) == item['path']), {})
@@ -71,11 +75,15 @@ def indexed_models(registry, backend=None, query=''):
                     dataset_ids=checkpoint.get('dataset_ids') or run.get('dataset_ids') or [], size_bytes=item.get('size_bytes'),
                     step=checkpoint.get('step'), format=checkpoint.get('format'), complete=checkpoint.get('complete'),
                     mutable=item.get('mutable', False), status=row['status'], action_contract=checkpoint.get('action_contract') or run.get('action_contract'))
-        models[(data['node'],data['path'])] = data
+        host = 'local_4090' if data['node'].startswith('local_') else data['node']
+        models[(host,data['path'])] = data
     for item in registry.inventory.models():
         data = dict(item, node='local_4090', backend=backend_name(item.get('backend')))
         # Preserve the real disk label where the storage index has it.
-        if not any(m['path'] == data['path'] for m in models.values()): models[('local_4090',data['path'])] = data
+        key = ('local_4090', data['path'])
+        if key in models:
+            data.update({k:v for k,v in models[key].items() if v is not None})
+        models[key] = data
     associations=bindings(registry.config)
     models={k:annotate(m,associations) for k,m in models.items()}
     result = [m for m in models.values() if (not backend or backend == 'all' or m.get('backend') == backend_name(backend))
