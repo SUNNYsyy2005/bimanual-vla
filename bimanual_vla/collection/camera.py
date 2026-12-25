@@ -979,8 +979,15 @@ class CameraPreview:
         self._root = None
         self._label = None
         self._photo = None
+        self._publisher = None
         if self.enabled:
-            self._open_window()
+            import os
+            from .preview_channel import ENV_KEY, Publisher
+            fd = os.environ.pop(ENV_KEY, None)
+            if fd is None:
+                self._open_window()
+            else:
+                self._publisher = Publisher(int(fd))
 
     def _open_window(self) -> None:
         if tk is None or Image is None or ImageTk is None:
@@ -1007,6 +1014,10 @@ class CameraPreview:
         self._label = None
         self._photo = None
 
+    def due(self) -> bool:
+        """Check before copying full-resolution frames from the capture thread."""
+        return self.enabled and time.monotonic() >= self._next_update
+
     def update(self, images: dict[str, np.ndarray]) -> None:
         if not self.enabled or not images:
             return
@@ -1014,6 +1025,9 @@ class CameraPreview:
         if now < self._next_update:
             return
         self._next_update = now + 1.0 / self.fps
+        if self._publisher is not None:
+            self._publisher.submit(images)
+            return
         try:
             if self._root is None or self._label is None:
                 self._disable("preview window is not initialized")
@@ -1053,6 +1067,9 @@ class CameraPreview:
             self._disable(f"preview update failed: {exc}")
 
     def close(self) -> None:
+        if self._publisher is not None:
+            self._publisher.close()
+            self._publisher = None
         if not self.enabled:
             return
         if self._root is not None:

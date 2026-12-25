@@ -7,7 +7,7 @@ dependencies:
   - scipy=1.15
   - pinocchio=3.2.0
   - casadi=3.6.7
-  - tk
+  - tk=8.6.*=xft*
   - pillow
   - pip
   - pip:

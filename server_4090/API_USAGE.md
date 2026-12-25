@@ -1576,3 +1576,15 @@ Select the actual configured target ID and pass `gpu_ids: [0]` when choosing
 batch size and chunk size to extend a saved run. The first version supports
 single-task 14D bimanual joint data in LeRobot v2.1. See
 [ACT training and local inference](../docs/deployment/ACT.md).
+
+### 下载本地模型和数据集
+
+用已有的 Dashboard 鉴权请求 `POST /api/downloads`，提交 JSON。数据集用
+`{"kind":"dataset","id":"数据集名称"}`。模型用
+`{"kind":"model","backend":"openpi","node":"local_4090","path":"模型列表返回的绝对路径"}`。
+RLinf 模型的 `backend` 为 `rlinf`。节点和路径以列表为准。远端副本先同步到本地。
+
+响应的 `url` 是同站相对路径，90 秒内可用一次。使用相同鉴权头或同站登录 Cookie
+发起 GET，按流保存响应。不要把令牌放进 URL。单文件保持原格式，目录返回未压缩
+的 `.tar`，保留顶层目录名。仅允许管理员在工作区 `model-download-links.json` 中核实并登记了目标路径、设备号和 inode 的模型文件链接。未登记的链接和特殊文件会阻止导出。排除的未完成文件会列在包内 `DOWNLOAD_EXCLUSIONS.txt`。
+下载中断后重新申请。写入中的目录没有快照保证。

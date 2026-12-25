@@ -8962,7 +8962,7 @@ def run_rtc_client(args: argparse.Namespace) -> None:
         while True:
             tick_started = time.monotonic()
             execution.record_control_tick(overrun=tick_started > next_control_at + control_period)
-            if preview.enabled and not reference_refresh_tick:
+            if not reference_refresh_tick and preview.enabled and preview.due():
                 preview.update(cameras.latest_preview_images)
             command_sent = False
             completion: InferenceCompletion | None = None
@@ -8977,7 +8977,7 @@ def run_rtc_client(args: argparse.Namespace) -> None:
                     )
                 except RuntimeError as exc:
                     raise RuntimeHardwareFault(f"camera stream unavailable: {exc}") from exc
-                if preview.enabled:
+                if preview.enabled and preview.due():
                     preview.update(cameras.latest_preview_images)
                 if (
                     policy is None

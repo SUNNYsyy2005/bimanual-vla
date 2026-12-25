@@ -14,14 +14,15 @@ import tempfile
 import zlib
 
 from .artifact_inventory import Inventory
+from .catalog_paths import annotate_presence, path_state, reconcile_local_paths
 from . import storage_worker as worker
 
 
 def encoded(value): return base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
 
 
-def locations(config):
-    artifact_roots=Inventory(config).roots()
+def locations(config, inventory=None):
+    artifact_roots=(inventory or Inventory(config)).roots()
     main=Path(config.get('experiment_artifact_root') or Path(config['workspace_root'])/'experiment_artifacts').resolve()
     result={'local_4090':dict(name='local_4090',label='4090 主目录',local=True,artifact_root=str(main),
                             artifact_roots=[str(main)],dataset_roots=[config['dataset_root']],dataset_root=config['dataset_root'],
@@ -55,6 +56,9 @@ class Replicas:
         with self.inventory.connect() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS replicas(id TEXT PRIMARY KEY,logical_id TEXT,node TEXT,path TEXT,status TEXT,revision INTEGER,data TEXT);
               CREATE INDEX IF NOT EXISTS replica_logical ON replicas(logical_id,status);
+              CREATE INDEX IF NOT EXISTS replica_node ON replicas(node);
+              CREATE INDEX IF NOT EXISTS replica_lookup ON replicas(
+                json_extract(data,'$.kind'),json_extract(data,'$.run.backend'),status,node,path);
               CREATE TABLE IF NOT EXISTS replica_scans(node TEXT PRIMARY KEY,updated REAL,errors TEXT);
               CREATE TABLE IF NOT EXISTS replica_operations(id TEXT PRIMARY KEY,copy_id TEXT,action TEXT,state TEXT,updated REAL,error TEXT);''')
 
@@ -79,11 +83,14 @@ class Replicas:
                 if row['node'] not in local:continue
                 stored=Path(row['path'])
                 if any(p==stored or stored in p.parents or p in stored.parents for p in targets):
-                    db.execute("UPDATE replicas SET status='stale',revision=? WHERE id=?",(self.inventory.bump(db),row['id']));nodes.add(row['node'])
+                    state = 'missing' if path_state(stored)=='missing' else 'stale'
+                    db.execute("UPDATE replicas SET status=?,revision=? WHERE id=?",(state,self.inventory.bump(db),row['id']))
+                    nodes.add(row['node'])
         return nodes
 
     def merge(self,snapshot,started_revision):
         node=snapshot['node'];seen=set()
+        local = locations(self.config, self.inventory).get(node,{}).get('local',False)
         with self.inventory.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             for copy in snapshot['copies']:
@@ -91,16 +98,30 @@ class Replicas:
                 old=db.execute('SELECT * FROM replicas WHERE id=?',(copy['id'],)).fetchone()
                 if old and (old['revision']>started_revision or old['status'] in {'deleting','transferring','operation_failed'}):continue
                 if old and old['status']=='deleted' and json.loads(old['data']).get('version')==copy.get('version'):continue
+                if old and old['status']=='present':
+                    previous = json.loads(old['data'])
+                    previous['updated_at'] = copy.get('updated_at')
+                    if previous == copy:
+                        continue
                 db.execute('INSERT OR REPLACE INTO replicas VALUES(?,?,?,?,?,?,?)',(copy['id'],copy['logical_id'],node,copy['path'],'present',self.inventory.bump(db),json.dumps(copy)))
             if not snapshot.get('errors'):
-                for old in db.execute("SELECT id,revision,status,data FROM replicas WHERE node=? AND status IN ('present','stale')",(node,)).fetchall():
-                    if snapshot.get('partial_scan') and json.loads(old['data']).get('kind') in ({'unclassified'} if snapshot.get('include_datasets') else {'dataset','unclassified'}):continue
+                for old in db.execute("SELECT id,revision,status,path,json_extract(data,'$.kind') AS kind FROM replicas WHERE node=? AND status IN ('present','stale')",(node,)).fetchall():
+                    if snapshot.get('partial_scan') and old['kind'] in ({'unclassified'} if snapshot.get('include_datasets') else {'dataset','unclassified'}):continue
                     if old['id'] not in seen and old['revision']<=started_revision:
+                        if local and path_state(old['path']) != 'missing':
+                            continue
                         db.execute("UPDATE replicas SET status='missing',revision=? WHERE id=?",(self.inventory.bump(db),old['id']))
             db.execute('INSERT OR REPLACE INTO replica_scans VALUES(?,?,?)',(node,snapshot['updated_at'],json.dumps(snapshot.get('errors',[]))))
             previous=db.execute('SELECT value FROM meta WHERE key=?',('storage_resources_'+node,)).fetchone()
             usage=[dict(item,measured_at=item.get('measured_at',snapshot['updated_at'])) for item in snapshot.get('owned_usage',[])] or (json.loads(previous[0]).get('owned_usage',[]) if previous else [])
             db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',('storage_resources_'+node,json.dumps(dict(disks=snapshot.get('resources',[]),owned_usage=usage))))
+
+    def retired_disks(self, db):
+        # Numbered disk IDs used to follow the position in checkpoint_allowed_roots.
+        # Retain legacy rows for inspection, but never offer them as current copies.
+        active = locations(self.config, self.inventory)
+        return [r[0] for r in db.execute("SELECT DISTINCT node FROM replicas WHERE node GLOB 'local_disk_[0-9]*' AND status IN ('present','stale','operation_failed')")
+                if r[0] not in active]
 
     def page(self,offset=0,limit=25,kind='all',duplicates=False,q='',node='all',area='all',backend='all'):
         if not 0<=offset<=10000000 or not 1<=limit<=100:raise ValueError('Invalid storage page')
@@ -112,28 +133,52 @@ class Replicas:
             where+=" AND json_extract(data,'$.kind') IN ("+','.join('?' for _ in areas[area])+')';args.extend(areas[area])
         if backend != 'all':
             if backend not in {'openpi', 'rlinf'}: raise ValueError('Unknown training backend')
-            where+=" AND json_extract(data,'$.run.backend')=?";args.append(backend)
-        if q:where+=' AND path LIKE ?';args.append('%'+q+'%')
+            aliases = worker.MODEL_BACKENDS[backend]
+            where += " AND json_extract(data,'$.run.backend') IN (" + ','.join('?' for _ in aliases) + ")"
+            args.extend(aliases)
+        if q:
+            where += " AND (path LIKE ? OR json_extract(data,'$.run.task') LIKE ? OR json_extract(data,'$.run.experiment') LIKE ?)"
+            args.extend(['%'+q+'%']*3)
         with self.inventory.connect() as db:
-            total=db.execute('SELECT count(*) FROM replicas WHERE '+where,args).fetchone()[0]
-            rows=db.execute('SELECT * FROM replicas WHERE '+where+" ORDER BY CASE WHEN node LIKE 'local_%' THEN 0 ELSE 1 END,node,path LIMIT ? OFFSET ?",args+[limit,offset]).fetchall()
+            retired = self.retired_disks(db)
+            if node == 'all' and retired:
+                where += ' AND node NOT IN (' + ','.join('?' for _ in retired) + ')'
+                args.extend(retired)
+            # Read both count and ordered IDs from one snapshot. Fetch the large
+            # manifest JSON only for this page, never while sorting all matches.
+            db.execute('BEGIN')
+            total = db.execute('SELECT count(*) FROM replicas WHERE '+where,args).fetchone()[0]
+            rows = db.execute("""
+                SELECT data,status FROM replicas JOIN (
+                  SELECT rowid AS rid, node AS host, path AS location FROM replicas WHERE """+where+"""
+                  ORDER BY CASE WHEN node LIKE 'local_%' THEN 0 ELSE 1 END,node,path,rowid LIMIT ? OFFSET ?
+                ) page ON replicas.rowid=page.rid
+                ORDER BY CASE WHEN host LIKE 'local_%' THEN 0 ELSE 1 END,host,location,rid
+            """, args+[limit,offset]).fetchall()
             items=[]
             for row in rows:
                 item=json.loads(row['data']);files=item.pop('files',[])
                 item.pop('checkpoint_index',None);item.pop('logical_id',None);item.pop('logical',None)
                 item['file_states']=item.get('file_states_summary') or {state:sum(f.get('file_state')==state for f in files) for state in ('verified','structure_checked','present_unverified','incomplete','link')}
                 item['file_types']=item.get('file_types_summary') or {kind:sum(f.get('kind')==kind for f in files) for kind in ('video','trajectory','image','feature','metadata')}
-                item['status']=row['status'];items.append(item)
+                item['status']=row['status']
+                if node in retired:
+                    item.update(status='retired', mutable=False)
+                items.append(item)
             scans=[dict(row,errors=json.loads(row['errors'])) for row in db.execute('SELECT * FROM replica_scans')]
             resources={row['key'].removeprefix('storage_resources_'):json.loads(row['value']) for row in db.execute("SELECT key,value FROM meta WHERE key LIKE 'storage_resources_%'")}
-        return dict(resources=resources,items=items,total=total,offset=offset,limit=limit,scans=scans,
-                    locations=[dict(id=k,label=v['label'],artifact_root=v['artifact_root'],dataset_root=v.get('dataset_root')) for k,v in locations(self.config).items()])
+        local = {k for k,v in locations(self.config,self.inventory).items() if v['local']}
+        annotate_presence(items, local | set(retired))
+        return dict(retired_disks=retired,resources=resources,items=items,total=total,offset=offset,limit=limit,scans=scans,
+                    locations=[dict(id=k,label=v['label'],artifact_root=v['artifact_root'],dataset_root=v.get('dataset_root')) for k,v in locations(self.config, self.inventory).items()])
 
     def claim(self,copy_id,action):
         copy=self.get(copy_id)
         if copy['status'] not in {'present','operation_failed'} or not copy['mutable']:raise ValueError('Replica is busy, missing, or contains links')
         with self.inventory.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if copy['node'] in self.retired_disks(db):
+                raise ValueError('Retired storage location is read-only')
             row=db.execute('SELECT revision FROM replicas WHERE id=?',(copy_id,)).fetchone()
             if row['revision']!=copy['revision']:raise ValueError('Replica changed; refresh')
             operation=uuid.uuid4().hex
@@ -289,7 +334,11 @@ def main():
                 with registry.inventory.connect() as db:db.execute('INSERT OR REPLACE INTO replica_scans VALUES(?,?,?)',(name,time.time(),json.dumps([str(exc)])))
                 return dict(node=name,error=str(exc))
         with ThreadPoolExecutor(max_workers=3) as pool:results=list(pool.map(one,names))
-        if names:registry.inventory.reconcile()
+        if args.scheduled or any(available[n]['local'] for n in names):
+            reconcile_local_paths(registry)
+        # The queued repair already reconciles manifests. Avoid a second full pass.
+        if names and all('error' in result for result in results):
+            registry.inventory.reconcile()
         if any('error' not in result for result in results):
             from .artifact_index_repair import request_repair
             request_repair(args.config, remote=any(not available[result['node']]['local'] for result in results if 'error' not in result and result.get('node') in available))
@@ -312,7 +361,6 @@ def main():
     for node in dict.fromkeys([copy['node']]+([args.target] if args.target else [])):
         try:refresh_node(config,node,quick=copy['kind']!='dataset')
         except Exception as exc:print('Replica operation completed; inventory refresh pending: '+str(exc),flush=True)
-    registry.inventory.reconcile()
     from .artifact_index_repair import request_repair
     request_repair(args.config, remote=any(not locations(config)[node]['local'] for node in dict.fromkeys([copy['node']]+([args.target] if args.target else []))))
 

@@ -5362,7 +5362,7 @@ def create_app(config_path: Path) -> Flask:
                                 candidates.append((step_dir, model_variant, arm_mode, config_name, exp_dir.name, root, {}))
         with artifact_inventory.connect() as db:
             indexed_sizes = {row['path']: row['size'] for row in db.execute(
-                "SELECT path,json_extract(data,'$.size_bytes') size FROM replicas WHERE status='present'")}
+                "SELECT path,json_extract(data,'$.size_bytes') size FROM replicas WHERE status='present' AND json_extract(data,'$.kind')='model' AND node LIKE 'local_%'")}
         measured_sizes = checkpoint_sizes_snapshot.get()['data'] or {}
         seen_paths: set[str] = set()
         for step_dir, model_variant, arm_mode, config_name, experiment, root, entry in candidates:
@@ -6688,10 +6688,59 @@ print(json.dumps(rows, ensure_ascii=False))
         status_inventory_snapshot.invalidate()
         return jsonify(task_scene=scene)
 
+    from server_4090.dashboard_downloads import register_downloads
+
+    def resolve_download(payload):
+        from server_4090.model_catalog import indexed_models
+        from server_4090.storage_worker import discover_models
+        kind = payload.get('kind')
+        if kind == 'dataset':
+            dataset = next((d for d in list_datasets() if d['id'] == payload.get('id')
+                            and not d.get('remote_only')), None)
+            if dataset:
+                path = Path(dataset['path'])
+                if path.is_dir() and not path.is_symlink() and path.resolve().parent == Path(dataset['root']).resolve():
+                    return path.resolve()
+            raise ValueError('目标数据集在当前 Dashboard 不可用，请检查本地副本')
+        if kind != 'model':
+            raise ValueError('未知下载类型')
+        node = payload.get('node') or 'local_4090'
+        if not artifact_replica_locations(config).get(node, {}).get('local'):
+            raise ValueError('请先将远端模型同步到 4×4090')
+        path = Path(payload.get('path') or '')
+        if not path.is_absolute() or path != path.resolve() or not path.exists():
+            raise ValueError('模型路径不可用，请重新读取目录')
+        if any(m['path'] == str(path) for m in list_base_models()):
+            return path
+        roots = artifact_inventory.roots()
+        if not any(root in path.parents for root in roots):
+            raise ValueError('不在模型存储范围内')
+        backend = payload.get('backend')
+        if backend not in ('openpi', 'rlinf'):
+            raise ValueError('未知模型类型')
+        indexed = indexed_models(artifact_replicas, backend)
+        if any(m.get('node') == node and m['path'] == str(path) and m.get('status') != 'missing'
+               for m in indexed):
+            return path
+        if backend == 'openpi':
+            live = list_checkpoints()
+        else:
+            live = discover_models(dict(backend=backend, roots=[
+                dict(path=str(root), layout='canonical') for root in roots
+            ]))['models']
+        if any(m['path'] == str(path) for m in live):
+            return path
+        raise ValueError('当前模型目录没有此项，请刷新后重试')
+
+    register_downloads(app, resolve_download, config['workspace_root'])
+
     @app.get("/api/model-catalog")
     def model_catalog():
         from server_4090.model_catalog import indexed_models
-        return jsonify(models=indexed_models(artifact_replicas, request.args.get("backend"), request.args.get("q", "")))
+        from server_4090.catalog_paths import annotate_presence
+        models = indexed_models(artifact_replicas, request.args.get("backend"), request.args.get("q", ""))
+        local = {k for k,v in artifact_replica_locations(config).items() if v['local']}
+        return jsonify(models=annotate_presence(models,local))
 
     @app.post("/api/checkpoints/operate")
     def operate_selected_checkpoint():

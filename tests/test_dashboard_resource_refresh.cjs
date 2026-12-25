@@ -31,7 +31,7 @@ function dashboard(remoteFailure = false) {
     episodeDatasetData: {},
     pendingDatasetDeleteTasks: new Set(),
     esc: value => String(value),
-    document: { getElementById: id => {
+    document: { querySelectorAll: () => [], getElementById: id => {
       if (!elements.has(id)) elements.set(id, {
         value: '', hidden: true, textContent: '', innerHTML: '',
         insertAdjacentHTML(_, html) { this.innerHTML = html + this.innerHTML; },
@@ -57,7 +57,7 @@ function dashboard(remoteFailure = false) {
     show: message => { throw new Error(message); },
   };
   for (const name of [
-    'mergeLiveCheckpoints', 'loadEvalVideoScopes', 'fillDatasets', 'fillTrainingExperiments', 'fillBaseModels',
+    'mergeLiveCheckpoints', 'handleStorageTasks', 'loadEvalVideoScopes', 'fillDatasets', 'fillTrainingExperiments', 'fillBaseModels',
     'fillExecutionTargets', 'fillCheckpoints', 'fillTasks', 'fillTrainingTasks',
     'fillTransferTasks', 'refreshSelectedLogs', 'fillObservation', 'loadRemoteCheckpoints',
     'loadTransferTasks',
@@ -125,4 +125,24 @@ test('GPU errors retain clearly marked previous data instead of reporting a miss
   assert.match(elements.get('gpuList').innerHTML, /GPU query timed out/);
   assert.match(elements.get('gpuList').innerHTML, /上次成功查询/);
   assert.doesNotMatch(elements.get('gpuList').innerHTML, /nvidia-smi 不可用/);
+});
+
+test('overview limits activity to five rows and escapes task names', () => {
+  const elements = {activityTitle: {}, activityCount: {}, overviewActivity: {}};
+  const context = {document: {getElementById: id => elements[id]}};
+  vm.runInNewContext(
+    extract('function esc(value)', '\nfunction shortPath(') +
+    extract('function renderActivity(', '\nfunction updateSummaries('), context);
+  const task = {type: 'train', state: 'waiting_gpu', metadata: {exp_name: '<trial>', execution_target: 'H100'}};
+  context.renderActivity(Array(6).fill(task));
+  assert.equal(elements.activityCount.textContent, '显示 5 / 6');
+  assert.equal(elements.overviewActivity.innerHTML.match(/activity-row/g).length, 5);
+  assert.match(elements.overviewActivity.innerHTML, /&lt;trial&gt;/);
+  assert.doesNotMatch(elements.overviewActivity.innerHTML, /<trial>/);
+  context.renderActivity([], [{...task, state:'completed'}]);
+  assert.equal(elements.activityTitle.textContent, '最近任务');
+  assert.match(elements.overviewActivity.innerHTML, /已完成/);
+  context.renderActivity([]);
+  assert.equal(elements.activityTitle.textContent, '活跃任务');
+  assert.match(elements.overviewActivity.innerHTML, /当前没有活跃任务/);
 });

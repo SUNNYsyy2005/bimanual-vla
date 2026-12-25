@@ -680,7 +680,7 @@ class VideoDeviceDisplayTest(unittest.TestCase):
             camera.touch()
             # A workstation's saved camera identities must not affect this
             # explicit-selector unit test.
-            with patch("bimanual_vla.collection.camera.Path.home", return_value=Path(directory)):
+            with patch("bimanual_vla.hardware_config.load_hardware_config", return_value={}):
                 self.assertEqual(select_video_device("cam_high", camera), str(camera))
 
 

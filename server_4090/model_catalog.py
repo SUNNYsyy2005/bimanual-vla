@@ -10,14 +10,63 @@ def is_foundation_path(value):
 
 
 def backend_name(value):
-    return 'openpi' if value in {'openpi', 'sft'} else 'rlinf' if value in {'rlinf', 'grpo', 'ppo'} else value
+    from .storage_worker import MODEL_BACKENDS
+    return next((key for key, names in MODEL_BACKENDS.items() if value in names), value)
+
+
+def annotate_catalog_evidence(models, config):
+    """Attach exact-path audit findings without inferring identity or scanning storage."""
+    from .rlinf_identity import node_id
+    workspace = config.get('workspace_root')
+    if not workspace:
+        return models
+    try:
+        path = Path(workspace) / 'model-catalog-evidence.json'
+        if path.stat().st_size > 1024 * 1024:
+            return models
+        document = json.loads(path.read_text())
+        if document.get('schema') != 'model_catalog_evidence.v1':
+            return models
+        records = document.get('records', [])
+        if not isinstance(records, list) or len(records) > 1000:
+            return models
+    except (OSError, ValueError, AttributeError):
+        return models
+    annotations = {
+        (r.get('id'), node_id(r.get('node')), r.get('path')): r
+        for r in records if isinstance(r, dict)
+        and all(isinstance(r.get(key), str) for key in ('id', 'node', 'path'))
+    }
+    result = []
+    for model in models:
+        finding = annotations.get((model.get('id'), node_id(model.get('node')), model.get('path')))
+        if not finding:
+            result.append(model)
+            continue
+        # Audit facts stay separate from action_contract/model_identity and load gates.
+        evidence = {key: finding[key] for key in (
+            'identity_status', 'payload_status', 'label', 'reason', 'checked_at',
+            'report', 'report_sha256', 'sources',
+        ) if key in finding}
+        row = dict(model, model_evidence=evidence)
+        if evidence.get('payload_status') == 'missing_at_recorded_path':
+            row.update(indexed_status=model.get('status'), indexed_complete=model.get('complete'),
+                       status='missing', availability='missing', available=False, complete=False,
+                       payload_state='missing_at_recorded_path', restore_capabilities=[],
+                       restore_capabilities_verified=False,
+                       availability_reason=evidence.get('reason', '核对时权重路径缺失'))
+        result.append(row)
+    return result
 
 
 def indexed_models(registry, backend=None, query=''):
     models = {}
     with registry.inventory.connect() as db:
-        rows = db.execute("SELECT data,status FROM replicas WHERE status IN ('present','stale') AND json_extract(data,'$.kind')='model'").fetchall()
+        retired = set(registry.retired_disks(db))
+        rows = db.execute("SELECT data,node,status,revision FROM replicas WHERE status IN ('present','stale') AND json_extract(data,'$.kind')='model' ORDER BY status DESC,revision").fetchall()
     for row in rows:
+        if row['node'] in retired:
+            continue
         item = json.loads(row['data']); run = item.get('run') or {}
         index = (item.get('checkpoint_index') or {}).get('checkpoints', [])
         checkpoint = next((c for c in index if str(Path(item.get('root', '')) / item.get('run_relative', '') / c.get('path', '')) == item['path']), {})
@@ -26,11 +75,15 @@ def indexed_models(registry, backend=None, query=''):
                     dataset_ids=checkpoint.get('dataset_ids') or run.get('dataset_ids') or [], size_bytes=item.get('size_bytes'),
                     step=checkpoint.get('step'), format=checkpoint.get('format'), complete=checkpoint.get('complete'),
                     mutable=item.get('mutable', False), status=row['status'], action_contract=checkpoint.get('action_contract') or run.get('action_contract'))
-        models[(data['node'],data['path'])] = data
+        host = 'local_4090' if data['node'].startswith('local_') else data['node']
+        models[(host,data['path'])] = data
     for item in registry.inventory.models():
         data = dict(item, node='local_4090', backend=backend_name(item.get('backend')))
         # Preserve the real disk label where the storage index has it.
-        if not any(m['path'] == data['path'] for m in models.values()): models[('local_4090',data['path'])] = data
+        key = ('local_4090', data['path'])
+        if key in models:
+            data.update({k:v for k,v in models[key].items() if v is not None})
+        models[key] = data
     associations=bindings(registry.config)
     models={k:annotate(m,associations) for k,m in models.items()}
     result = [m for m in models.values() if (not backend or backend == 'all' or m.get('backend') == backend_name(backend))
@@ -39,6 +92,7 @@ def indexed_models(registry, backend=None, query=''):
     from .rlinf_identity import annotate_model
     result=[annotate_model(registry.config,m) if m.get("backend")=="rlinf" else m for m in result]
     result=enrich(result, registry.config)
+    result=annotate_catalog_evidence(result, registry.config)
     return sorted(result, key=lambda m: (str(m.get('experiment') or ''), str(m.get('path') or '')))
 
 

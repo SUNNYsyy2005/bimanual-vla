@@ -29,11 +29,12 @@ import tempfile
 import sys
 import threading
 import time
+import socket
 import uuid
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import replace
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import cv2
 import numpy as np
@@ -88,6 +89,9 @@ CAN_BITRATE = 1_000_000
 GUI_PREFERENCES_PATH = pathlib.Path("~/.config/bimanual-vla/collect_gui_preferences.json").expanduser()
 RETURN_POSE_PATH = pathlib.Path("~/.config/bimanual-vla/return_pose.json").expanduser()
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
+DATA_STORAGE_ROOT = pathlib.Path("/mnt/nvme0n1p1/bimanual-vla")
+if not DATA_STORAGE_ROOT.is_dir():
+    DATA_STORAGE_ROOT = PROJECT_ROOT
 _can_helper_config = pathlib.Path(
     os.environ.get(
         "BIMANUAL_VLA_CAN_ACTIVATE_SCRIPT",
@@ -162,7 +166,9 @@ def _hardware_set_selector(config: dict[str, object], role: str, selector: str) 
         # Camera identity is a serial/model record.  A resolved /dev/videoN
         # node is a runtime handle and must never replace that identity.
         if selector.lower().startswith("serial:"):
-            result.setdefault("cameras", {}).setdefault(role, {})["selector"] = selector
+            camera = result.setdefault("cameras", {}).setdefault(role, {})
+            camera["selector"] = selector
+            camera["serial"] = selector.split(":", 1)[1]
     return result
 
 
@@ -181,6 +187,14 @@ def fluid_label(label: ttk.Label) -> ttk.Label:
     label.configure(width=1)
     label.bind("<Configure>", rewrap, add="+")
     return label
+
+
+def resolve_gui_path(value: str | pathlib.Path) -> pathlib.Path:
+    raw = str(value).strip()
+    if not raw:
+        raise ValueError("Path cannot be empty")
+    path = pathlib.Path(raw).expanduser()
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 def load_gui_preferences(path: str | pathlib.Path = GUI_PREFERENCES_PATH) -> dict[str, object]:
@@ -1002,6 +1016,13 @@ def ask_english_yes_no(parent: tk.Misc, title: str, message: str) -> bool:
     return bool(result["confirmed"])
 
 
+def preview_slots(arm_side: str) -> dict[str, str]:
+    if arm_side == "both":
+        return {"cam_high": "high", "cam_left_wrist": "primary_wrist", "cam_right_wrist": "right_wrist"}
+    # Single-arm inference sends cam_wrist, while collection may qualify it by side.
+    return {"cam_high": "high", "cam_wrist": "primary_wrist", f"cam_{arm_side}_wrist": "primary_wrist"}
+
+
 def prepare_preview_frame(
     frame: np.ndarray,
     *,
@@ -1118,8 +1139,10 @@ def build_return_home_command(command, pose_path):
 class CollectorGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Super GUI")
-        self.root.geometry("1800x1200")
+        self.root.title("Bimanual VLA · Robot Console")
+        width = min(1680, self.root.winfo_screenwidth() - 48)
+        height = min(1080, self.root.winfo_screenheight() - 96)
+        self.root.geometry(f"{width}x{height}")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.hardware_config = load_hardware_config()
         self.gui_preferences = load_gui_preferences()
@@ -1152,8 +1175,6 @@ class CollectorGUI:
         self.inference_stop_button: ttk.Button | None = None
         self.inference_activate_can_button: ttk.Button | None = None
         self.inference_connect_button: ttk.Button | None = None
-        self.inference_device_settings_button: ttk.Button | None = None
-        self.inference_vr_settings_button: ttk.Button | None = None
         self.inference_vr_connect_button: ttk.Button | None = None
         self.inference_swap_camera_button: ttk.Checkbutton | None = None
         self.app_mode = "collection"
@@ -1170,8 +1191,6 @@ class CollectorGUI:
         self._space_pressed = False
         self._space_action_pending = False
         self.episode_index = 0
-        self.capture_fps = DEFAULT_CAMERA_FPS
-        self.camera_fps = DEFAULT_CAMERA_FPS
 
         # PhotoImage references must be retained for Tk to keep them alive.
         self.preview_photos: dict[str, object] = {}
@@ -1182,8 +1201,15 @@ class CollectorGUI:
         self.preview_text_items: dict[str, int] = {}
         self.episode_paths: dict[str, pathlib.Path] = {}
         self.preview_key_to_slot: dict[str, str] = {}
-        self.arm_mode_var = tk.StringVar(value=BIMANUAL)
-        self.collection_control_source_var = tk.StringVar(value="passive")
+
+        def preference(key, choices, default):
+            value = self.gui_preferences.get(key)
+            return value if type(value) is type(default) and value in choices else default
+
+        self.arm_mode_var = tk.StringVar(value=preference("collection_arm_mode", (SINGLE_ARM, BIMANUAL), BIMANUAL))
+        self.collection_control_source_var = tk.StringVar(
+            value=preference("collection_control_source", ("passive", "quest_vr"), "passive")
+        )
         quest = self.hardware_config.get("quest", {})
         self.quest_model_dir_var = tk.StringVar(value=str(quest.get("model_dir") or ""))
         self.quest_adb_serial_var = tk.StringVar(value=str(quest.get("adb_serial") or ""))
@@ -1197,12 +1223,11 @@ class CollectorGUI:
             for side, label in (("left", "Left"), ("right", "Right"))
         }
         self._pending_collection_reset = None
-        self.schema_var = tk.StringVar(value="both")
+        self.schema_var = tk.StringVar(value=preference("collection_schema", ("both", JOINT_SCHEMA, DELIVERY_SCHEMA), "both"))
         self.dataset_schema_var = tk.StringVar(value="joint")
-        self.arm_side_var = tk.StringVar(value=str(self.gui_preferences.get("collection_arm_side") or "left"))
+        self.arm_side_var = tk.StringVar(value=preference("collection_arm_side", ("left", "right"), "left"))
         self.left_can_var = tk.StringVar(value=role_selector(self.hardware_config, "left"))
         self.right_can_var = tk.StringVar(value=role_selector(self.hardware_config, "right"))
-        self.can_var = tk.StringVar(value=str(self.left_can_var.get() or self.right_can_var.get()))
         self.high_var = tk.StringVar(value=role_selector(self.hardware_config, "overhead"))
         self.left_wrist_var = tk.StringVar(
             value=role_selector(self.hardware_config, "left_wrist")
@@ -1210,7 +1235,7 @@ class CollectorGUI:
         self.right_wrist_var = tk.StringVar(
             value=role_selector(self.hardware_config, "right_wrist")
         )
-        self.wrist_var = tk.StringVar(value=(self.left_wrist_var.get() or self.right_wrist_var.get()))
+        self._sync_single_arm_device_selectors()
         self.rlsok_resolver_var = tk.StringVar(
             value=str(
                 self.hardware_config.get("resolver", {}).get("path")
@@ -1218,15 +1243,23 @@ class CollectorGUI:
                 or os.environ.get("BIMANUAL_VLA_RLSOK_RESOLVER", "")
             )
         )
-        self.fps_var = tk.StringVar(value=str(DEFAULT_CAMERA_FPS))
-        self.camera_fps_var = tk.StringVar(value=str(DEFAULT_CAMERA_FPS))
-        self.out_var = tk.StringVar(value="episodes_piper_v21")
+        self.camera_fps = preference("camera_fps", (15, 30), DEFAULT_CAMERA_FPS)
+        self.capture_fps = preference("collection_fps", range(1, self.camera_fps + 1), self.camera_fps)
+        self.fps_var = tk.StringVar(value=str(self.capture_fps))
+        self.camera_fps_var = tk.StringVar(value=str(self.camera_fps))
+        self.out_var = tk.StringVar(value=str(
+            self.gui_preferences.get("dataset_root") or DATA_STORAGE_ROOT / "episodes_piper_v21"
+        ))
+        self.record_root_var = tk.StringVar(value=str(
+            self.gui_preferences.get("deployment_record_root") or os.environ.get("BIMANUAL_VLA_RECORD_ROOT")
+            or DATA_STORAGE_ROOT / "deployment_runs"
+        ))
         self.task_var = tk.StringVar(value="pick_cube")
         self.instruction_var = tk.StringVar(value=str(self.gui_preferences.get("task_instruction") or ""))
         self.task_summary_var = tk.StringVar(value=self.task_var.get())
         self.instruction_summary_var = tk.StringVar(value=self.instruction_var.get())
         self.dataset_source_var = tk.StringVar(
-            value=str(pathlib.Path(self.out_var.get()).expanduser().resolve())
+            value=str(resolve_gui_path(self.out_var.get()).resolve())
         )
         self.dataset_name_var = tk.StringVar(value="episodes_piper_v21")
         self._dataset_before_add = self.dataset_name_var.get()
@@ -1270,7 +1303,7 @@ class CollectorGUI:
         # Execution is authorized locally for this GUI session only.
         self.inference_allow_execution_var = tk.BooleanVar(value=False)
         self.inference_camera_preview_var = tk.BooleanVar(
-            value=bool(self.gui_preferences.get("inference_camera_preview", False))
+            value=bool(self.gui_preferences.get("embedded_camera_preview", True))
         )
         self.inference_mit_mode_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("inference_mit_mode_enabled", False))
@@ -1476,8 +1509,6 @@ class CollectorGUI:
         self.swap_wrist_cameras_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("swap_wrist_cameras", False))
         )
-        self.device_settings_window: tk.Toplevel | None = None
-        self.quest_settings_window: tk.Toplevel | None = None
         self.task_settings_window: tk.Toplevel | None = None
         self._build_ui()
         self._disable_button_focus(self.root)
@@ -1493,58 +1524,84 @@ class CollectorGUI:
 
     def _build_ui(self):
         colors = {
-            "window": "#eef1f5",
+            "window": "#ffffff",
             "surface": "#ffffff",
-            "surface_alt": "#f7f8fa",
-            "border": "#d9dde5",
-            "text": "#202124",
-            "secondary": "#68707d",
-            "accent": "#1a73e8",
-            "accent_teal": "#0f9d8a",
-            "accent_coral": "#e76f51",
-            "accent_violet": "#7c4dff",
-            "camera": "#16181c",
+            "surface_alt": "#eff5f8",
+            "border": "#d9e3eb",
+            "text": "#142d43",
+            "secondary": "#51687c",
+            "accent": "#08796f",
+            "accent_teal": "#08796f",
+            "accent_slate": "#394d65",
+            "camera": "#172839",
         }
         self.root.configure(bg=colors["window"])
+        # Pixel sizes match the fixed camera and form padding on high-DPI X11.
         available_fonts = set(tkfont.families(self.root))
-        ui_font = (
-            "Times New Roman"
-            if "Times New Roman" in available_fonts
-            else "Liberation Serif"
-            if "Liberation Serif" in available_fonts
-            else "DejaVu Serif"
-        )
+        ui_font = next((face for face in ("Inter", "Noto Sans", "Ubuntu", "Liberation Sans")
+                        if face in available_fonts), "DejaVu Sans")
         self.ui_font = ui_font
-        tkfont.nametofont("TkDefaultFont").configure(family=ui_font, size=10)
-        tkfont.nametofont("TkTextFont").configure(family=ui_font, size=10)
-        tkfont.nametofont("TkHeadingFont").configure(family=ui_font, size=12, weight="bold")
+        tkfont.nametofont("TkDefaultFont").configure(family=ui_font, size=-14)
+        tkfont.nametofont("TkTextFont").configure(family=ui_font, size=-14)
+        tkfont.nametofont("TkHeadingFont").configure(family=ui_font, size=-16, weight="bold")
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
         style.configure(".", background=colors["window"], foreground=colors["text"])
+        style.configure("TLabelframe", borderwidth=0, relief="flat")
+        style.configure("TLabelframe.Label", foreground=colors["text"], font=(ui_font, -15, "bold"))
         style.configure("TFrame", background=colors["window"])
         style.configure("TLabel", background=colors["window"], foreground=colors["text"])
         style.configure(
             "TButton",
-            font=(ui_font, 10),
-            padding=(13, 8),
+            font=(ui_font, -14),
+            padding=(10, 6),
             relief="flat",
             focuscolor=colors["window"],
             focusthickness=0,
         )
+        style.configure("TButton", background="#e8eff5", borderwidth=0)
+        style.map("TButton", background=[("disabled", "#edf2f6"), ("active", "#d5e5ee")],
+                  foreground=[("disabled", "#63778a")])
+        style.configure("Stop.TButton", foreground="white", background="#ba3548", font=(ui_font, -14, "bold"))
+        style.map("Stop.TButton", background=[("disabled", "#e7d8dd"), ("active", "#9d2336")])
+        style.layout("TNotebook", [("Notebook.padding", {"sticky": "nswe"})])
+        self.tab_backgrounds = []
+        for background, line in (("#ffffff", "#e8eff5"), ("#e5f7f4", "#08796f")):
+            image = tk.PhotoImage(width=5, height=5)
+            image.put(background, to=(0, 0, 5, 3))
+            image.put(line, to=(0, 3, 5, 5))
+            self.tab_backgrounds.append(image)
+        style.element_create("Workspace.tab", "image", self.tab_backgrounds[0],
+                             ("selected", self.tab_backgrounds[1]), border=(1, 1, 1, 2), sticky="nsew")
+        style.layout("TNotebook.Tab", [
+            ("Workspace.tab", {"sticky": "nswe", "children": [
+                ("Notebook.padding", {"sticky": "nswe", "children": [
+                    ("Notebook.label", {"sticky": "nswe"})
+                ]})
+            ]})
+        ])
+        style.map("TNotebook.Tab", padding=[("selected", (8, 9))])
+        style.configure("TNotebook", borderwidth=0, background="white")
+        style.configure("TNotebook.Tab", relief="flat", borderwidth=0, background="#f1f5f8", padding=(8, 9), font=(ui_font, -14, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", "#d6f4ee")], foreground=[("selected", "#075d57")])
+        style.map("TCheckbutton", background=[("disabled", "white"), ("active", "#eaf7f5")])
+        style.configure("Vertical.TScrollbar", arrowsize=10, borderwidth=0, background="#cbd8df",
+                        troughcolor="#f3f6fa", lightcolor="#cbd8df", darkcolor="#cbd8df")
+        style.configure("Horizontal.TScale", background="#0c8175", troughcolor="#e4edf1",
+                        borderwidth=0, sliderlength=15)
         style.configure("TCheckbutton", focuscolor=colors["window"], focusthickness=0)
         style.configure("Accent.TButton", foreground="#ffffff", background=colors["accent"])
         style.map(
             "Accent.TButton",
-            background=[("active", "#1769d2"), ("disabled", "#a8c7ea")],
+            background=[("active", "#105363"), ("disabled", "#a8c7ea")],
             foreground=[("disabled", "#f3f3f3")],
         )
         for style_name, background, active in (
             ("Teal.TButton", colors["accent_teal"], "#0b806f"),
-            ("Coral.TButton", colors["accent_coral"], "#c9573d"),
-            ("Violet.TButton", colors["accent_violet"], "#633bd1"),
+            ("Slate.TButton", colors["accent_slate"], "#263d56"),
         ):
             style.configure(
                 style_name,
@@ -1555,8 +1612,8 @@ class CollectorGUI:
             )
             style.map(
                 style_name,
-                background=[("active", active), ("disabled", "#b8bdc7")],
-                foreground=[("disabled", "#f4f5f7")],
+                background=[("disabled", "#dfe7ee"), ("active", active)],
+                foreground=[("disabled", "#536a7c")],
             )
         style.configure(
             "Card.TLabelframe",
@@ -1569,13 +1626,14 @@ class CollectorGUI:
             "Card.TLabelframe.Label",
             background=colors["window"],
             foreground=colors["text"],
-            font=(ui_font, 11, "bold"),
+            font=(ui_font, -15, "bold"),
         )
         style.configure("Card.TFrame", background=colors["surface"])
         style.configure("Card.TLabel", background=colors["surface"], foreground=colors["text"])
         style.configure("Secondary.Card.TLabel", background=colors["surface"], foreground=colors["secondary"])
-        style.configure("TCombobox", padding=(6, 5))
-        style.configure("TEntry", padding=(6, 5))
+        style.map("TCombobox", fieldbackground=[("readonly", "#f5f9fb")], foreground=[("readonly", colors["text"])])
+        style.configure("TCombobox", padding=(7, 5), bordercolor=colors["border"], lightcolor="#ffffff", darkcolor="#ffffff")
+        style.configure("TEntry", padding=(7, 5), bordercolor=colors["border"], lightcolor="#ffffff", darkcolor="#ffffff")
         style.configure(
             "Episodes.Treeview",
             background=colors["surface"],
@@ -1584,7 +1642,7 @@ class CollectorGUI:
             rowheight=30,
             borderwidth=0,
             relief="flat",
-            font=(ui_font, 9),
+            font=(ui_font, -13),
         )
         style.configure(
             "Episodes.Treeview.Heading",
@@ -1592,7 +1650,7 @@ class CollectorGUI:
             foreground=colors["secondary"],
             relief="flat",
             padding=(8, 7),
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, -13, "bold"),
         )
         style.map(
             "Episodes.Treeview",
@@ -1604,8 +1662,7 @@ class CollectorGUI:
             card = tk.Frame(
                 parent,
                 bg=colors["surface"],
-                highlightthickness=1,
-                highlightbackground=colors["border"],
+                highlightthickness=0,
                 bd=0,
             )
             tk.Label(
@@ -1613,90 +1670,77 @@ class CollectorGUI:
                 text=title,
                 bg=colors["surface"],
                 fg=colors["text"],
-                font=(ui_font, 11, "bold"),
+                font=(ui_font, -15, "bold"),
                 anchor="w",
             ).pack(fill="x", padx=14, pady=(12, 7))
             body = ttk.Frame(card, style="Card.TFrame", padding=(14, 0, 14, 12))
             body.pack(fill="both", expand=True)
             return card, body
 
-        banner = tk.Frame(self.root, bg="#25315b", height=64)
-        banner.pack(fill="x", padx=16, pady=(14, 0))
+        banner = tk.Frame(self.root, bg="#ffffff", height=64)
+        banner.pack(fill="x")
         banner.pack_propagate(False)
-        tk.Label(
-            banner,
-            text="SUPER GUI",
-            bg="#25315b",
-            fg="#ffffff",
-            font=(ui_font, 20, "bold"),
-            anchor="w",
-        ).pack(side="left", padx=18)
-        mode_switch = tk.Frame(banner, bg="#25315b")
-        mode_switch.pack(side="right", padx=(8, 18))
-        self.collection_mode_button = tk.Button(
-            mode_switch,
-            text="Data collection",
-            command=lambda: self.set_app_mode("collection"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#ffffff",
-            fg="#25315b",
-            activebackground="#e7ecff",
-            activeforeground="#25315b",
-            font=(ui_font, 10, "bold"),
-        )
-        self.collection_mode_button.pack(side="left", padx=(0, 4))
-        self.inference_mode_button = tk.Button(
-            mode_switch,
-            text="Model inference",
-            command=lambda: self.set_app_mode("inference"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#44517e",
-            fg="#ffffff",
-            activebackground="#5a69a0",
-            activeforeground="#ffffff",
-            font=(ui_font, 10, "bold"),
-        )
-        self.inference_mode_button.pack(side="left")
-        self.data_process_button = tk.Button(
-            mode_switch,
-            text="Data process",
-            command=lambda: self.set_app_mode("data_process"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#44517e",
-            fg="#ffffff",
-            activebackground="#5a69a0",
-            activeforeground="#ffffff",
-            font=(ui_font, 10, "bold"),
-        )
-        self.data_process_button.pack(side="left", padx=(4, 0))
-        for color in (colors["accent"], colors["accent_teal"], colors["accent_coral"], colors["accent_violet"]):
-            tk.Frame(banner, bg=color, width=10).pack(side="right", fill="y")
+        mark = tk.Canvas(banner, width=36, height=36, bg="#08796f", highlightthickness=0)
+        mark.pack(side="left", padx=(18, 10))
+        for points in ((7, 11, 12, 11, 18, 26, 24, 11, 29, 11), (7, 26, 11, 26, 13, 20), (29, 26, 25, 26, 23, 20)):
+            mark.create_line(*points, fill="#ffffff", width=3, capstyle="round", joinstyle="round")
+        tk.Label(banner, text="Bimanual VLA", bg="#ffffff", fg="#142d43",
+                 font=(ui_font, -21, "bold")).pack(side="left")
+        mode_switch = tk.Frame(banner, bg="#ffffff")
+        mode_switch.pack(side="right", padx=18)
 
-        main = ttk.Frame(self.root, padding=16)
+        def mode_button(title, mode):
+            button = tk.Button(mode_switch, text=title, command=lambda: self.set_app_mode(mode),
+                               relief="flat", bd=0, padx=15, pady=8, takefocus=0, highlightthickness=0,
+                               bg="#203a51", fg="#142d43", activebackground="#08796f",
+                               activeforeground="white", font=(ui_font, -14, "bold"))
+            button.pack(side="left", padx=2)
+            return button
+
+        self.collection_mode_button = mode_button("Data collection", "collection")
+        self.inference_mode_button = mode_button("Model inference", "inference")
+        self.data_process_button = mode_button("Data analysis", "data_process")
+
+        ttk.Separator(self.root).pack(fill="x")
+        main = ttk.Frame(self.root, padding=(10, 10))
         main.pack(fill="both", expand=True)
         self.collection_mode_frame = main
-        # The uniform group fixes the 2:3 split to the window width, so long
-        # status text cannot widen one panel at the other's expense.
-        panel_weights = (2, 3)
-        main.columnconfigure(0, weight=panel_weights[0], uniform="panel")
-        main.columnconfigure(1, weight=panel_weights[1], uniform="panel")
+        # Keep the cameras fixed while the operator scrolls a short display.
+        main.columnconfigure(0, weight=1)
+        main.columnconfigure(1, minsize=490)
         main.rowconfigure(0, weight=1)
-        left = ttk.Frame(main, padding=(0, 0, 8, 0))
-        right = ttk.Frame(main, padding=(8, 0, 0, 0))
-        left.grid(row=0, column=0, sticky="nsew")
-        right.grid(row=0, column=1, sticky="nsew")
+        panel = self.collection_form = tk.Canvas(main, width=1, height=1, bg=colors["window"], highlightthickness=0)
+        panel.grid(row=0, column=1, sticky="nsew")
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=panel.yview)
+        panel.configure(yscrollcommand=scroll.set)
+        left = ttk.Frame(panel)
+        form = panel.create_window(0, 0, window=left, anchor="nw")
+
+        def fit_form(_event):
+            height = max(panel.winfo_height(), left.winfo_reqheight())
+            overflow = height > panel.winfo_height()
+            if overflow:
+                scroll.place(relx=1, rely=0, relheight=1, anchor="ne")
+            else:
+                scroll.place_forget()
+            width = max(1, panel.winfo_width() - (scroll.winfo_reqwidth() + 5 if overflow else 0))
+            panel.itemconfigure(form, width=width, height=0 if overflow else height)
+            panel.configure(scrollregion=(0, 0, width, height))
+
+        def scroll_form(event):
+            if not str(event.widget).startswith(str(panel) + ".") or isinstance(
+                event.widget, (ttk.Treeview, ttk.Combobox)
+            ):
+                return
+            direction = -1 if event.num == 4 or event.delta > 0 else 1
+            panel.yview_scroll(direction, "units")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind(sequence, scroll_form, add="+")
+        panel.bind("<Configure>", fit_form)
+        left.bind("<Configure>", fit_form)
+        right = self.collection_wall = ttk.Frame(main)
+        right.grid(row=0, column=0, sticky="nsew")
         left.columnconfigure(0, weight=1)
         left.rowconfigure(3, weight=1)
         right.columnconfigure(0, weight=1)
@@ -1736,8 +1780,7 @@ class CollectorGUI:
             selector.grid(row=row, column=1, sticky="ew", pady=3, padx=(8, 0))
 
             def changed(_event=None, *, source=display_var, target=variable, mapping=display_to_value):
-                target.set(mapping[source.get()])
-                self._configure_mode_ui()
+                self._change_arm_defaults(target, mapping[source.get()])
 
             selector.bind("<<ComboboxSelected>>", changed)
             self.mode_selectors.append(selector)
@@ -1799,11 +1842,11 @@ class CollectorGUI:
         self.activate_can_button.grid(row=0, column=0, padx=3, pady=3, sticky="ew")
         self.connect_button = ttk.Button(controls, text="Connect devices", command=self.toggle_connection, style="Accent.TButton")
         self.connect_button.grid(row=0, column=1, padx=3, pady=3, sticky="ew")
-        self.start_button = ttk.Button(controls, text="Start episode", command=self.start_episode, state="disabled", style="Coral.TButton")
+        self.start_button = ttk.Button(controls, text="Start episode", command=self.start_episode, state="disabled", style="Teal.TButton")
         self.start_button.grid(row=1, column=0, padx=3, pady=3, sticky="ew")
-        self.stop_button = ttk.Button(controls, text="Stop episode", command=self.stop_episode, state="disabled", style="Violet.TButton")
+        self.stop_button = ttk.Button(controls, text="Stop episode", command=self.stop_episode, state="disabled", style="Slate.TButton")
         self.stop_button.grid(row=1, column=1, padx=3, pady=3, sticky="ew")
-        self.device_settings_button = ttk.Button(controls, text="Devices...", command=self.open_device_settings)
+        self.device_settings_button = ttk.Button(controls, text="Devices", command=self.open_device_settings)
         self.device_settings_button.grid(row=0, column=2, padx=3, pady=3, sticky="ew")
         self.swap_camera_button = ttk.Checkbutton(
             options,
@@ -1812,26 +1855,19 @@ class CollectorGUI:
             command=self.swap_camera_roles,
         )
         self.swap_camera_button.grid(row=8, column=0, columnspan=2, padx=3, pady=3, sticky="w")
-        ttk.Label(controls, text="Control source").grid(row=2, column=0, sticky="w", padx=3)
+        ttk.Label(controls, text="Control source", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=3)
         quest_source = ttk.Combobox(controls, textvariable=self.collection_control_source_var,
                                    values=("passive", "quest_vr"), state="readonly", width=14)
         quest_source.grid(row=2, column=1, columnspan=2, sticky="ew", padx=3, pady=3)
-        quest_source.bind('<<ComboboxSelected>>', lambda _: self._refresh_quest_devices())
+        def source_changed(_event):
+            self._save_arm_defaults()
+            self._refresh_quest_devices()
+
+        quest_source.bind("<<ComboboxSelected>>", source_changed)
         self.mode_selectors.append(quest_source)
-        self.quest_stop_button = ttk.Button(controls, text="VR STOP", command=self._quest_emergency_stop)
+        self.quest_stop_button = ttk.Button(controls, text="VR STOP", style="Stop.TButton", command=self._quest_emergency_stop)
         self.quest_stop_button.grid(row=1, column=2, sticky="ew", padx=3)
-        ttk.Label(options, text="Quest model").grid(row=4, column=0, sticky="w", padx=3)
-        self.quest_model_entry = ttk.Entry(options, textvariable=self.quest_model_dir_var)
-        self.quest_model_entry.grid(row=4, column=1, columnspan=2, sticky="ew", padx=3)
-        ttk.Label(options, text="VR / ADB serial").grid(row=5, column=0, sticky="w", padx=3)
-        self.quest_serial_entry = ttk.Combobox(options, textvariable=self.quest_adb_serial_var)
-        self.quest_serial_entry.grid(row=5, column=1, sticky="ew", padx=3)
-        self._quest_serial_entries.append(self.quest_serial_entry)
-        self.quest_refresh_button = ttk.Button(options, text="Refresh VR", command=self._refresh_quest_devices)
-        self.quest_refresh_button.grid(row=5, column=2, sticky="ew", padx=3)
-        fluid_label(ttk.Label(options, textvariable=self.quest_device_status_var)).grid(
-            row=6, column=0, columnspan=3, sticky="ew", padx=3)
-        self.quest_controls = ttk.Frame(controls)
+        self.quest_controls = ttk.Frame(controls, style="Card.TFrame")
         self.quest_controls.grid(row=3, column=0, columnspan=3, sticky="ew", padx=3, pady=3)
         self.quest_controls.columnconfigure(0, weight=1)
         self.quest_controls.columnconfigure(1, weight=1)
@@ -1852,7 +1888,7 @@ class CollectorGUI:
         self.collection_control_source_var.trace_add('write', lambda *_: self._update_collection_source_ui())
         self._update_collection_source_ui()
 
-        arm_data_card, arm_data = make_card(left, "Robot and collection status")
+        arm_data_card, arm_data = make_card(right, "Robot status")
         arm_data_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         arm_data.columnconfigure(1, weight=1)
         status_line = ttk.Frame(arm_data, style="Card.TFrame")
@@ -1862,7 +1898,7 @@ class CollectorGUI:
             status_line,
             textvariable=self.status_var,
             style="Card.TLabel",
-            font=(ui_font, 10, "bold"),
+            font=(ui_font, -14, "bold"),
             anchor="w",
             justify="left",
         ))
@@ -1878,16 +1914,16 @@ class CollectorGUI:
             arm_data,
             textvariable=self.arm_state_header_var,
             style="Secondary.Card.TLabel",
-            font=(ui_font, 9),
+            font=(ui_font, -13),
         )
         self.arm_state_dimension_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 4))
         self.arm_state_labels = {}
         for row, side in enumerate(("left", "right"), start=3):
-            side_label = ttk.Label(arm_data, text=side.capitalize(), width=7, style="Card.TLabel", font=(ui_font, 10, "bold"))
+            side_label = ttk.Label(arm_data, text=side.capitalize(), width=7, style="Card.TLabel", font=(ui_font, -14, "bold"))
             side_label.grid(row=row, column=0, sticky="nw", pady=4)
             value_label = fluid_label(ttk.Label(
                 arm_data,
-                textvariable=self.arm_state_vars[side],
+                textvariable=self.arm_state_vars[side], style="Secondary.Card.TLabel",
                 justify="left",
             ))
             value_label.grid(row=row, column=1, sticky="ew", pady=4)
@@ -1901,19 +1937,25 @@ class CollectorGUI:
             files,
             columns=("dataset", "episode"),
             show="headings",
-            height=5,
+            height=3,
             selectmode="extended",
             style="Episodes.Treeview",
         )
         headings = {"dataset": "Dataset", "episode": "Episode"}
-        widths = {"dataset": 300, "episode": 170}
+        widths = {"dataset": 230, "episode": 140}
         for column, heading in headings.items():
             self.listbox.heading(column, text=heading)
             self.listbox.column(column, width=widths[column], minwidth=90, anchor="w", stretch=True)
         self.listbox.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(files, orient="vertical", command=self.listbox.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.listbox.configure(yscrollcommand=scrollbar.set)
+        def update_list_scroll(first, last):
+            scrollbar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid()
+        self.listbox.configure(yscrollcommand=update_list_scroll)
         self.listbox.bind("<Double-1>", lambda _event: self.preview_selected())
         fluid_label(ttk.Label(
             files,
@@ -1942,8 +1984,9 @@ class CollectorGUI:
         ttk.Button(file_actions, text="Refresh", command=self.refresh_files).grid(
             row=1, column=1, sticky="ew", padx=(3, 0), pady=(4, 0))
 
-        preview_card, preview = make_card(right, "Live cameras")
-        preview_card.grid(row=0, column=0, sticky="nsew")
+        # Reuse the same canvases in both modes. The owning process alone opens cameras.
+        preview = self.camera_wall = ttk.Frame(self.root)
+        preview.grid(in_=right, row=0, column=0, sticky="nsew")
         preview.columnconfigure(0, weight=1, uniform="wrist")
         preview.columnconfigure(1, weight=1, uniform="wrist")
         # A 2:1 row ratio gives the full-width overhead view and the two
@@ -1957,33 +2000,34 @@ class CollectorGUI:
         }
         for slot, title in PREVIEW_SLOTS:
             row, column, span = placements[slot]
-            card = tk.Frame(preview, bg=colors["camera"], bd=0, highlightthickness=1, highlightbackground="#303034")
+            card = tk.Frame(preview, bg=colors["camera"], bd=0, highlightthickness=0)
             card.grid(row=row, column=column, columnspan=span, sticky="nsew", padx=5, pady=5)
             title_label = tk.Label(
                 card,
                 text=title,
                 bg=colors["camera"],
                 fg="#f5f7fa",
-                font=(ui_font, 10, "bold"),
+                font=(ui_font, -14, "bold"),
             )
-            title_label.pack(fill="x", padx=7, pady=(6, 4))
+            title_label.configure(anchor="w")
+            title_label.pack(fill="x", padx=12, pady=(7, 6))
             label = tk.Canvas(
                 card,
-                bg="#0b0b0d",
+                bg="#0d1d2d",
                 highlightthickness=0,
                 bd=0,
                 # The grid row decides the size; frames are fitted on Configure.
                 width=1,
                 height=1,
             )
-            label.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+            label.pack(fill="both", expand=True)
             image_item = label.create_image(0, 0, anchor="nw")
             text_item = label.create_text(
                 280,
                 158,
                 text="Waiting for camera...",
-                fill="#8e8e93",
-                font=(ui_font, 10),
+                fill="#94acbe",
+                font=(ui_font, -14),
             )
             label.bind(
                 "<Configure>",
@@ -2001,40 +2045,76 @@ class CollectorGUI:
 
         self._build_inference_mode_ui()
         self._build_data_process_mode_ui()
-        # The smallest window still gives the form panel its natural width at
-        # the current font scaling; above that, both panels scale together.
-        self.root.update_idletasks()
-        form_width = left.winfo_reqwidth() * sum(panel_weights) / panel_weights[0]
-        self.root.minsize(math.ceil(form_width) + 2 * 16, 950)
+        for card in (task_card, controls_card, files_card):
+            card.bind("<Configure>", fit_form)
+        self.root.minsize(960, 600)
 
     def _build_inference_mode_ui(self) -> None:
-        """Build the separate policy/inference page.
+        container = self.inference_mode_frame = ttk.Frame(self.root, padding=10)
+        container.columnconfigure(0, weight=1)
+        container.rowconfigure(0, weight=1)
+        self.inference_wall = ttk.Frame(container)
+        self.inference_wall.grid(row=0, column=0, sticky="nsew")
+        self.inference_wall.columnconfigure(0, weight=1)
+        self.inference_wall.rowconfigure(0, weight=1)
+        self.preview_channel = None
+        self.preview_seen = {}
+        frame = ttk.Frame(container, width=532, padding=(14, 5, 6, 6))
+        frame.grid(row=0, column=1, sticky="ns")
+        frame.grid_propagate(False)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        notebook = ttk.Notebook(frame)
+        notebook.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
 
-        The bridge owns cameras and CAN while it runs, so this page deliberately
-        does not duplicate the collection preview or connection controls.
-        Shared hardware settings are edited through the same Device settings
-        dialog used by collection mode.
-        """
-        container = ttk.Frame(self.root)
-        self.inference_mode_frame = container
-        canvas = tk.Canvas(container, bg="#eef1f5", highlightthickness=0)
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        frame = ttk.Frame(canvas, padding=(16, 16))
-        canvas_window = canvas.create_window((0, 0), window=frame, anchor="nw")
-        frame.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(canvas_window, width=event.width),
-        )
-        frame.columnconfigure(0, weight=1, uniform="inference")
-        frame.columnconfigure(1, weight=1, uniform="inference")
-        frame.rowconfigure(2, weight=1)
+        def page(title, *, shared=False):
+            tab = ttk.Frame(notebook)
+            notebook.add(tab, text=title)
+            if shared:
+                # A single editor is mounted either in the collection sidebar
+                # or in the inference notebook. Both see the same draft.
+                self.device_tab = tab
+                self.device_notebook = notebook
+                tab.columnconfigure(0, weight=1)
+                tab.rowconfigure(0, weight=1)
+                tab = self.device_page = ttk.Frame(self.root, width=1, height=1)
+                tab.pack_propagate(False)
+                tab.grid(in_=self.device_tab, row=0, column=0, sticky="nsew")
+            canvas = tk.Canvas(tab, bg="white", highlightthickness=0)
+            if shared:
+                self.device_canvas = canvas
+            scroll = ttk.Scrollbar(tab, command=canvas.yview)
+            canvas.pack(side="left", fill="both", expand=True)
+            canvas.configure(yscrollcommand=scroll.set)
+            body = ttk.Frame(canvas, padding=(0, 14))
+            body.columnconfigure(0, weight=1)
+            item = canvas.create_window(0, 0, window=body, anchor="nw")
+
+            def resize(_event):
+                canvas.itemconfigure(item, width=canvas.winfo_width())
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                if body.winfo_reqheight() > canvas.winfo_height():
+                    scroll.pack(side="right", fill="y")
+                else:
+                    scroll.pack_forget()
+
+            def wheel(event):
+                if str(event.widget).startswith(str(canvas)) and scroll.winfo_ismapped():
+                    canvas.yview_scroll(-1 if event.num == 4 or event.delta > 0 else 1, "units")
+
+            for sequence in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+                self.root.bind(sequence, wheel, add="+")
+            canvas.bind("<Configure>", resize)
+            body.bind("<Configure>", resize)
+            return body
+
+        policy = page("Policy")
+        timing_page = page("Timing")
+        motion_page = page("Motion")
+        right_panel = page("Devices", shared=True)
+        recap_page = page("RECAP")
+        logs = ttk.Frame(notebook)
+        notebook.add(logs, text="Logs")
 
         def enable_when(widget: tk.Misc, *conditions: tuple[tk.BooleanVar, bool],
                         enabled_state: str = "normal") -> None:
@@ -2047,26 +2127,7 @@ class CollectorGUI:
                 variable.trace_add("write", refresh)
             refresh()
 
-        intro = tk.Frame(frame, bg="#ffffff", highlightthickness=1, highlightbackground="#d9dde5")
-        intro.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        tk.Label(
-            intro,
-            text="Model inference",
-            bg="#ffffff",
-            fg="#202124",
-            font=(self.ui_font, 16, "bold"),
-            anchor="w",
-        ).pack(fill="x", padx=18, pady=(10, 2))
-        tk.Label(
-            intro,
-            text="Run the RTC robot client with the current CAN and camera mapping.",
-            bg="#ffffff",
-            fg="#68707d",
-            font=(self.ui_font, 10),
-            anchor="w",
-        ).pack(fill="x", padx=18, pady=(0, 8))
-
-        config = ttk.LabelFrame(frame, text="Policy and task", padding=14)
+        config = ttk.LabelFrame(policy, text="Policy and task", padding=10)
         config.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
         config.columnconfigure(1, weight=1)
         ttk.Label(config, text="Policy host").grid(row=0, column=0, sticky="w", pady=5)
@@ -2077,39 +2138,7 @@ class CollectorGUI:
         ttk.Entry(config, textvariable=self.inference_port_var, width=18).grid(
             row=1, column=1, sticky="ew", padx=(12, 0), pady=5
         )
-        ttk.Label(config, text="Arm mode").grid(row=2, column=0, sticky="w", pady=5)
-        arm_display = tk.StringVar(value="Bimanual" if self.arm_mode == BIMANUAL else "Single arm")
-        arm_selector = ttk.Combobox(
-            config,
-            textvariable=arm_display,
-            values=("Single arm", "Bimanual"),
-            state="readonly",
-        )
-        arm_selector.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=5)
-        arm_selector.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._set_arm_mode_from_display(arm_display.get()),
-        )
-        self.inference_mode_selectors.append(arm_selector)
-        self.inference_mode_display_vars.append(arm_display)
-
-        ttk.Label(config, text="Arm side").grid(row=3, column=0, sticky="w", pady=5)
-        side_display = tk.StringVar(value="Both" if self.arm_side == "both" else self.arm_side.capitalize())
-        side_selector = ttk.Combobox(
-            config,
-            textvariable=side_display,
-            values=("Left", "Right", "Both"),
-            state="readonly",
-        )
-        side_selector.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=5)
-        side_selector.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._set_arm_side_from_display(side_display.get()),
-        )
-        self.inference_mode_selectors.append(side_selector)
-        self.inference_mode_display_vars.append(side_display)
-
-        timing = ttk.LabelFrame(config, text="Inference timing", padding=(10, 6))
+        timing = ttk.LabelFrame(timing_page, text="Inference timing", padding=(10, 6))
         timing.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         timing.columnconfigure(1, weight=1)
         ttk.Label(timing, text="Periodic / retry rate (Hz)").grid(row=0, column=0, sticky="w", pady=3)
@@ -2144,7 +2173,7 @@ class CollectorGUI:
         ttk.Entry(timing, textvariable=self.inference_control_hz_var, width=9).grid(
             row=4, column=1, sticky="ew", padx=(12, 0), pady=3
         )
-        ttk.Label(timing, text="Must match the policy action rate.", foreground="#68707d").grid(
+        ttk.Label(timing, text="Must match the policy action rate.", foreground="#51687c").grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(0, 3)
         )
 
@@ -2167,19 +2196,19 @@ class CollectorGUI:
             options,
             text="Allow execution",
             variable=self.inference_allow_execution_var,
-        ).pack(side="left")
+        ).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             options,
             text="Camera preview",
             variable=self.inference_camera_preview_var,
-        ).pack(side="left", padx=(18, 0))
+        ).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             options,
             text="Piper MIT mode (0xAD)",
             variable=self.inference_mit_mode_var,
-        ).pack(side="left", padx=(18, 0))
+        ).pack(anchor="w", pady=4)
         request_diagnostics = ttk.LabelFrame(
-            config, text="Policy request diagnostics", padding=(10, 6)
+            timing_page, text="Policy request diagnostics", padding=(10, 6)
         )
         request_diagnostics.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         ttk.Checkbutton(
@@ -2190,22 +2219,54 @@ class CollectorGUI:
         fluid_label(ttk.Label(
             request_diagnostics,
             text="Local monitoring continues when off. Restart inference to compare latency.",
-            foreground="#68707d",
+            foreground="#51687c",
         )).pack(anchor="w", fill="x", pady=(3, 0))
-        right_panel = ttk.Frame(frame)
-        right_panel.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(0, 8))
-        right_panel.columnconfigure(0, weight=1)
-
-        devices = ttk.LabelFrame(right_panel, text="Devices", padding=12)
+        devices = ttk.Frame(right_panel, padding=(8, 0))
         devices.grid(row=0, column=0, sticky="ew")
         devices.columnconfigure(0, weight=1)
-        fluid_label(ttk.Label(
-            devices,
-            textvariable=self.device_summary_var,
-            justify="left",
-        )).grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        arm = ttk.Frame(devices)
+        arm.grid(row=0, column=0, sticky="ew")
+        arm.columnconfigure(1, weight=1)
+        ttk.Label(arm, text="Shared hardware", font=(self.ui_font, -16, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.device_back = ttk.Button(arm, text="Back to collection", command=self._close_device_editor)
+        self.device_back.grid(row=0, column=1, sticky="e")
+        self.device_back.grid_remove()
+        ttk.Label(arm, text="Arm mode").grid(row=2, column=0, sticky="w", pady=5)
+        arm_display = tk.StringVar(value="Bimanual" if self.arm_mode == BIMANUAL else "Single arm")
+        arm_selector = ttk.Combobox(
+            arm,
+            textvariable=arm_display,
+            values=("Single arm", "Bimanual"),
+            state="readonly",
+        )
+        arm_selector.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=5)
+        arm_selector.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._set_arm_mode_from_display(arm_display.get()),
+        )
+        self.inference_mode_selectors.append(arm_selector)
+        self.inference_mode_display_vars.append(arm_display)
+
+        ttk.Label(arm, text="Arm side").grid(row=3, column=0, sticky="w", pady=5)
+        side_display = tk.StringVar(value="Both" if self.arm_side == "both" else self.arm_side.capitalize())
+        side_selector = ttk.Combobox(
+            arm,
+            textvariable=side_display,
+            values=("Left", "Right"),
+            state="readonly",
+        )
+        side_selector.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=5)
+        side_selector.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._set_arm_side_from_display(side_display.get()),
+        )
+        self.inference_mode_selectors.append(side_selector)
+        self.inference_mode_display_vars.append(side_display)
+
+        self._build_device_editor(devices)
         device_buttons = ttk.Frame(devices)
-        device_buttons.grid(row=1, column=0, sticky="ew")
+        device_buttons.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         device_buttons.columnconfigure(0, weight=1)
         device_buttons.columnconfigure(1, weight=1)
         self.inference_activate_can_button = ttk.Button(
@@ -2222,33 +2283,13 @@ class CollectorGUI:
             style="Accent.TButton",
         )
         self.inference_connect_button.grid(row=0, column=1, sticky="ew", padx=(3, 0))
-        self.inference_device_settings_button = ttk.Button(
-            device_buttons,
-            text="Device settings...",
-            command=self.open_device_settings,
-        )
-        self.inference_device_settings_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        vr = ttk.LabelFrame(devices, text="VR RECAP", padding=(8, 6))
+        vr = ttk.Frame(devices)
         vr.grid(row=4, column=0, sticky="ew", pady=(10, 0))
-        vr.columnconfigure(0, weight=1)
-        fluid_label(ttk.Label(
-            vr,
-            textvariable=self.quest_device_status_var,
-            justify="left",
-        )).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        self.inference_vr_connect_button = ttk.Button(
-            vr, text="Connect VR", command=self._connect_quest,
-        )
-        self.inference_vr_connect_button.grid(row=1, column=0, sticky="ew", padx=(0, 3))
-        self.inference_vr_settings_button = ttk.Button(
-            vr, text="VR settings...", command=self.open_quest_settings,
-        )
-        self.inference_vr_settings_button.grid(row=1, column=1, sticky="ew", padx=(3, 0))
-        fluid_label(ttk.Label(
-            vr,
-            text="The inference process owns the Quest stream during RECAP.",
-            foreground="#68707d",
-        )).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        vr.columnconfigure(1, weight=1)
+        self.inference_vr_connect_button = ttk.Button(vr, text="Connect VR", command=self._connect_quest)
+        self.inference_vr_connect_button.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        fluid_label(ttk.Label(vr, textvariable=self.quest_device_status_var, foreground="#51687c")).grid(
+            row=0, column=1, sticky="ew")
         self.inference_swap_camera_button = ttk.Checkbutton(
             devices,
             text="Swap left/right wrist cameras",
@@ -2256,13 +2297,14 @@ class CollectorGUI:
             command=self.swap_camera_roles,
             takefocus=False,
         )
-        self.inference_swap_camera_button.grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.inference_swap_camera_button.grid(row=3, column=0, sticky="w", pady=(8, 0))
         ttk.Checkbutton(
-            devices,
+            options,
             text="Pre-resize policy images to 224 px",
             variable=self.inference_preresize_policy_images_var,
-        ).grid(row=3, column=0, sticky="w", pady=(5, 0))
-        motion = ttk.LabelFrame(right_panel, text="Action continuity settings", padding=10)
+        ).pack(anchor="w", pady=4)
+        self.inference_only_devices = (device_buttons, vr, self.inference_swap_camera_button)
+        motion = ttk.LabelFrame(motion_page, text="Action continuity settings", padding=10)
         motion.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         motion.columnconfigure(0, weight=1)
         tabs = ttk.Notebook(motion)
@@ -2278,8 +2320,8 @@ class CollectorGUI:
         pose_tab = ttk.Frame(tabs, padding=10)
         gripper_tab = ttk.Frame(tabs, padding=10)
         tabs.add(chunk_tab, text="Chunk transition")
-        tabs.add(joint_tab, text="Joint reference planner")
-        tabs.add(pose_tab, text="End-effector reference")
+        tabs.add(joint_tab, text="Joint planner")
+        tabs.add(pose_tab, text="End effector")
         tabs.add(gripper_tab, text="Gripper")
         def refresh_eef_mode(*_):
             tabs.tab(joint_tab, state="disabled" if self.inference_eef_control_mode_var.get() == "piper_eef" else "normal")
@@ -2311,7 +2353,7 @@ class CollectorGUI:
                   "piper_eef: firmware IK → MOVE P + EndPoseCtrl.\n"
                   "Smoothing settings are saved separately for each mode.\n"
                   "RTC bypasses normal target smoothing; disable RTC to test it.\n"
-                  "This is host filtering, not a firmware IK switch.", foreground="#68707d",
+                  "This is host filtering, not a firmware IK switch.", foreground="#51687c",
                   justify="left").grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         rtc_checkbox = ttk.Checkbutton(
@@ -2409,7 +2451,7 @@ class CollectorGUI:
             chunk_tab,
             text="Unchecked: hold at the end of each chunk and wait for the "
             "\"Next inference\" button before launching the next request.",
-            foreground="#68707d",
+            foreground="#51687c",
             justify="left",
         )).grid(row=9, column=0, columnspan=3, sticky="ew", pady=(0, 3))
         for variable in (self.inference_async_enabled_var, self.inference_auto_next_var):
@@ -2440,7 +2482,7 @@ class CollectorGUI:
             ruckig_panel, text="Jerk limit", variable=self.inference_joint_jerk_limit_var
         )
         ruckig_jerk_check.grid(row=3, column=0, sticky="w", pady=3)
-        ttk.Label(ruckig_panel, text="rad/s³", foreground="#68707d").grid(
+        ttk.Label(ruckig_panel, text="rad/s³", foreground="#51687c").grid(
             row=3, column=1, sticky="e", padx=7
         )
         ruckig_jerk_entry = ttk.Entry(
@@ -2465,7 +2507,7 @@ class CollectorGUI:
                   "Planner limits speed and acceleration; jerk is optional.\n"
                   "Piper tracks commands. Feedback deviation is monitored.\n"
                   "Trained joint RTC uses the planned trajectory as its prefix.",
-                  foreground="#68707d", justify="left").grid(
+                  foreground="#51687c", justify="left").grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
         legacy_panel = ttk.Frame(joint_tab)
         legacy_panel.grid(row=2, column=0, columnspan=3, sticky="ew")
@@ -2483,7 +2525,7 @@ class CollectorGUI:
         for row, (label, enabled_var, value_var, unit) in enumerate(joint_controls, start=1):
             check = ttk.Checkbutton(legacy_panel, text=label, variable=enabled_var)
             check.grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Label(legacy_panel, text=unit, foreground="#68707d").grid(row=row, column=1, sticky="e", padx=(6, 7))
+            ttk.Label(legacy_panel, text=unit, foreground="#51687c").grid(row=row, column=1, sticky="e", padx=(6, 7))
             entry = ttk.Entry(legacy_panel, textvariable=value_var, width=9)
             entry.grid(row=row, column=2, sticky="e")
             if enabled_var is self.inference_ik_rate_limit_var:
@@ -2509,7 +2551,7 @@ class CollectorGUI:
         )
         for row, (label, enabled_var, value_var, unit) in enumerate(gripper_controls):
             ttk.Checkbutton(gripper_tab, text=label, variable=enabled_var).grid(row=row, column=0, sticky="w", pady=5)
-            ttk.Label(gripper_tab, text=unit, foreground="#68707d").grid(row=row, column=1, sticky="e", padx=(6, 7))
+            ttk.Label(gripper_tab, text=unit, foreground="#51687c").grid(row=row, column=1, sticky="e", padx=(6, 7))
             entry = ttk.Entry(gripper_tab, textvariable=value_var, width=9)
             entry.grid(row=row, column=2, sticky="e")
             enable_when(entry, (enabled_var, True))
@@ -2524,7 +2566,7 @@ class CollectorGUI:
             ttk.Label(gripper_tab, text=label).grid(row=row, column=0, sticky="w", pady=5)
             ttk.Entry(gripper_tab, textvariable=self.inference_eef_goal_vars[name], width=9).grid(row=row, column=2, sticky="e")
         fluid_label(ttk.Label(gripper_tab, text="Normal EEF tracking stays continuous. IK recovery holds grip until arrival; timeout stops motion.",
-                  foreground="#68707d")).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+                  foreground="#51687c")).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
 
         action = ttk.Frame(frame)
         action.grid(row=2, column=0, columnspan=2, sticky="nsew")
@@ -2532,38 +2574,39 @@ class CollectorGUI:
         action.rowconfigure(2, weight=1)
         buttons = ttk.Frame(action)
         buttons.grid(row=0, column=0, sticky="ew")
+        buttons.columnconfigure((0, 1, 2), weight=1, uniform="command")
         self.inference_start_button = ttk.Button(
             buttons,
             text="Start inference",
             command=self.start_inference,
             style="Accent.TButton",
         )
-        self.inference_start_button.pack(side="left", padx=(0, 8))
+        self.inference_start_button.grid(row=0, column=0, columnspan=1, sticky="ew", padx=3, pady=3)
         self.inference_stop_button = ttk.Button(
             buttons,
             text="Stop inference",
             command=self.stop_inference,
             state="disabled",
-            style="Violet.TButton",
+            style="Slate.TButton",
         )
-        self.inference_stop_button.pack(side="left")
+        self.inference_stop_button.grid(row=0, column=2, columnspan=1, sticky="ew", padx=3, pady=3)
         self.inference_return_button = ttk.Button(
             buttons, text="Return to saved home", command=self.return_inference_to_initial,
             state="disabled")
-        self.inference_return_button.pack(side="left", padx=(8, 0))
+        self.inference_return_button.grid(row=1, column=0, columnspan=2, sticky="ew", padx=3, pady=3)
         self.inference_next_button = ttk.Button(
             buttons,
             text="Next inference",
             command=self.trigger_next_inference,
             state="disabled",
         )
-        self.inference_next_button.pack(side="left", padx=(8, 0))
+        self.inference_next_button.grid(row=1, column=2, columnspan=1, sticky="ew", padx=3, pady=3)
         self.inference_pause_button = ttk.Button(
             buttons, text="Pause inference", command=self.toggle_inference_pause,
             state="disabled",
         )
-        self.inference_pause_button.pack(side="left", padx=(8, 0))
-        recap_frame = ttk.LabelFrame(action, text="VR RECAP", padding=6)
+        self.inference_pause_button.grid(row=0, column=1, columnspan=1, sticky="ew", padx=3, pady=3)
+        recap_frame = ttk.LabelFrame(recap_page, text="VR RECAP", padding=6)
         recap_frame.grid(row=3, column=0, sticky="ew", pady=6)
         self.recap_checkbutton = ttk.Checkbutton(
             recap_frame, text="Record human takeovers",
@@ -2576,7 +2619,8 @@ class CollectorGUI:
                                ("success", "Success"), ("failure", "Failure"), ("aborted", "Abort")):
             button = ttk.Button(recap_buttons, text=label, state="disabled",
                                 command=lambda command=command: self._request_recap(command))
-            button.pack(side="left", padx=3)
+            index = len(self.recap_buttons)
+            button.grid(row=index // 3, column=index % 3, sticky="ew", padx=3, pady=3)
             self.recap_buttons[command] = button
         fluid_label(ttk.Label(recap_frame, textvariable=self.recap_status_var)).pack(anchor="w", fill="x")
         status_grid = ttk.Frame(recap_frame)
@@ -2587,42 +2631,35 @@ class CollectorGUI:
             ttk.Label(status_grid, textvariable=variable, anchor="w", width=34).grid(
                 row=row, column=0, sticky="w")
         ttk.Label(recap_frame, text="Y/B: move. Trigger: gripper. Release Y/B to hold.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Label(recap_frame, text="Idle A: saved home. Running X: takeover / resume.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Label(recap_frame, text="Running A: stop inference and choose rollout outcome.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Button(recap_frame, text="Export labelled episodes...", command=self._export_recap_runs).pack(anchor="w", pady=4)
         ttk.Button(recap_frame, text="Upload RECAP dataset...", command=self._upload_recap_dataset).pack(anchor="w")
-        ttk.Label(
-            action,
-            textvariable=self.inference_status_var,
-            font=(self.ui_font, 11, "bold"),
-        ).grid(row=1, column=0, sticky="w", pady=(12, 2))
-        ttk.Label(action, textvariable=self.inference_pid_var, foreground="#68707d").grid(
-            row=1, column=0, sticky="e", pady=(12, 2)
-        )
+        ttk.Label(action, textvariable=self.inference_status_var, wraplength=480,
+                  font=(self.ui_font, -14, "bold")).grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(action, textvariable=self.inference_pid_var, foreground="#51687c").grid(
+            row=2, column=0, sticky="w")
         self.inference_log_widget = tk.Text(
-            action,
+            logs,
             height=8,
-            wrap="none",
+            wrap="word",
             state="disabled",
-            bg="#16181c",
+            bg="#142b40",
             fg="#e8eaed",
             insertbackground="#ffffff",
             relief="flat",
             padx=10,
             pady=8,
         )
-        self.inference_log_widget.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        self.inference_log_widget.pack(fill="both", expand=True, pady=(8, 0))
         container.pack_forget()
 
     def _data_process_roots(self) -> tuple[pathlib.Path, ...]:
         """Return read-only roots visible to the Data process page."""
-        dataset_root = pathlib.Path(self.out_var.get()).expanduser()
-        if not dataset_root.is_absolute():
-            dataset_root = PROJECT_ROOT / dataset_root
-        return (PROJECT_ROOT / "deployment_runs", dataset_root)
+        return (resolve_gui_path(self.record_root_var.get()), resolve_gui_path(self.out_var.get()))
 
     def _build_data_process_mode_ui(self) -> None:
         frame = ttk.Frame(self.root)
@@ -2633,21 +2670,53 @@ class CollectorGUI:
         self.data_process_panel.grid(row=0, column=0, sticky="nsew")
         frame.pack_forget()
 
-    def _set_arm_mode_from_display(self, value: str) -> None:
-        self.arm_mode_var.set(BIMANUAL if value == "Bimanual" else SINGLE_ARM)
+    def _arm_defaults(self):
+        return {"collection_arm_mode": self.arm_mode, "collection_arm_side": self.arm_side_var.get(),
+                "collection_schema": self.schema_var.get(),
+                "collection_control_source": self.collection_control_source_var.get()}
+
+    def _change_arm_defaults(self, variable, value):
+        if self._devices_locked():
+            self._sync_arm_displays()
+            return
+        variable.set(value)
         self._configure_mode_ui()
+        self._save_arm_defaults()
+
+    def _save_arm_defaults(self):
+        # Save the selection immediately without applying partially edited
+        # hardware, passwords or inference parameters.
+        values = {**load_gui_preferences(), **self._arm_defaults()}
+        try:
+            save_gui_preferences(values)
+        except OSError as exc:
+            messagebox.showerror("Cannot save arm defaults", str(exc), parent=self.root)
+        else:
+            self.gui_preferences.update(self._arm_defaults())
+
+    def _set_arm_mode_from_display(self, value: str) -> None:
+        self._change_arm_defaults(self.arm_mode_var, BIMANUAL if value == "Bimanual" else SINGLE_ARM)
 
     def _set_arm_side_from_display(self, value: str) -> None:
-        if value == "Both":
-            self.arm_side_var.set("right")
-        else:
-            self.arm_side_var.set(value.lower())
-        self._configure_mode_ui()
+        if value in ("Left", "Right") and self.arm_mode == SINGLE_ARM:
+            self._change_arm_defaults(self.arm_side_var, value.lower())
 
+    def _sync_arm_displays(self):
+        mode = "Bimanual" if self.arm_mode == BIMANUAL else "Single arm"
+        self.mode_display_vars[0].set(mode)
+        self.mode_display_vars[2].set(self.arm_side_var.get())
+        self.inference_mode_display_vars[0].set(mode)
+        self.inference_mode_display_vars[1].set(self.arm_side.capitalize())
 
     @property
     def dataset_root_dir(self) -> pathlib.Path:
-        path = pathlib.Path(self.out_var.get()).expanduser()
+        path = resolve_gui_path(self.out_var.get())
+        path.mkdir(parents=True, exist_ok=True)
+        return path.resolve()
+
+    @property
+    def record_root_dir(self) -> pathlib.Path:
+        path = resolve_gui_path(self.record_root_var.get())
         path.mkdir(parents=True, exist_ok=True)
         return path.resolve()
 
@@ -2716,40 +2785,27 @@ class CollectorGUI:
         canvas.itemconfigure(self.preview_text_items[slot], text=message, state="normal")
 
     def _sync_single_arm_device_selectors(self) -> None:
-        context = (self.arm_mode, self.arm_side)
-        previous = getattr(self, "_device_selector_context", None)
-        if previous is not None and context != previous and self.arm_mode == SINGLE_ARM:
-            # A resolved single-arm selector belongs to the previous side.
-            # Switching sides must also switch the CAN adapter and wrist view.
-            if self.arm_side == "left":
-                self.can_var.set(self.left_can_var.get())
-                self.wrist_var.set(self.left_wrist_var.get())
-            else:
-                self.can_var.set(self.right_can_var.get())
-                self.wrist_var.set(self.right_wrist_var.get())
-        self._device_selector_context = context
+        # Alias the selected role so binding a new serial also updates the
+        # active single-arm command, including after a restart.
+        if self.arm_side == "right":
+            self.can_var, self.wrist_var = self.right_can_var, self.right_wrist_var
+        else:
+            self.can_var, self.wrist_var = self.left_can_var, self.left_wrist_var
 
     def _configure_mode_ui(self):
         if not hasattr(self, "preview_labels"):
             return
         self._sync_single_arm_device_selectors()
         bimanual = self.arm_mode == BIMANUAL
-        if self.inference_mode_display_vars:
-            self.inference_mode_display_vars[0].set("Bimanual" if bimanual else "Single arm")
-            self.inference_mode_display_vars[1].set("Both" if bimanual else self.arm_side.capitalize())
-        if bimanual:
-            self.preview_key_to_slot = {
-                "cam_high": "high",
-                "cam_left_wrist": "primary_wrist",
-                "cam_right_wrist": "right_wrist",
-            }
-        else:
-            self.preview_key_to_slot = {
-                "cam_high": "high",
-                self.contract.camera_keys[1]: "primary_wrist",
-            }
+        self._sync_arm_displays()
+        self.preview_key_to_slot = preview_slots(self.arm_side)
         for camera_key, slot in self.preview_key_to_slot.items():
             self.preview_title_labels[slot].configure(text=self._camera_role_title(camera_key))
+        if bimanual:
+            self.preview_cards["right_wrist"].grid()
+        else:
+            self.preview_cards["right_wrist"].grid_remove()
+        self.preview_cards["primary_wrist"].grid_configure(columnspan=1 if bimanual else 2)
         active_slots = set(self.preview_key_to_slot.values())
         for slot in self.preview_labels:
             self._set_preview_message(
@@ -2820,7 +2876,18 @@ class CollectorGUI:
             if not CollectorGUI._release_idle_quest_for(self, "Mode locked"):
                 return
             self._idle_quest_wanted = False
+        if hasattr(self, "device_page") and self.app_mode == "collection":
+            self._close_device_editor()
         self.app_mode = mode
+        if hasattr(self, "camera_wall"):
+            self.camera_wall.grid_forget()
+            if mode != "data_process":
+                parent = self.collection_wall if mode == "collection" else self.inference_wall
+                self.camera_wall.grid(in_=parent, row=0, column=0, sticky="nsew")
+                self.camera_wall.lift()
+                for slot in self.preview_labels:
+                    self._set_preview_message(slot, "Waiting for camera" if mode == "collection"
+                                              else "Preview starts with inference")
         if mode == "collection":
             self.inference_mode_frame.pack_forget()
             self.data_process_frame.pack_forget()
@@ -2851,16 +2918,16 @@ class CollectorGUI:
         data_process_active = self.app_mode == "data_process"
         if hasattr(self, "collection_mode_button"):
             self.collection_mode_button.configure(
-                bg="#ffffff" if collection_active else "#44517e",
-                fg="#25315b" if collection_active else "#ffffff",
+                bg="#dbf5ef" if collection_active else "#ffffff",
+                fg="#06675e" if collection_active else "#51687c",
             )
             self.inference_mode_button.configure(
-                bg="#ffffff" if inference_active else "#44517e",
-                fg="#25315b" if inference_active else "#ffffff",
+                bg="#dbf5ef" if inference_active else "#ffffff",
+                fg="#06675e" if inference_active else "#51687c",
             )
             self.data_process_button.configure(
-                bg="#ffffff" if data_process_active else "#44517e",
-                fg="#25315b" if data_process_active else "#ffffff",
+                bg="#dbf5ef" if data_process_active else "#ffffff",
+                fg="#06675e" if data_process_active else "#51687c",
             )
         if self.inference_start_button is not None:
             self.inference_start_button.configure(state="disabled" if running or locked else "normal")
@@ -2876,12 +2943,11 @@ class CollectorGUI:
                 not self.inference_async_enabled_var.get()
                 and not self.inference_auto_next_var.get()
             )
-            if manual_mode and self.inference_next_button.winfo_manager() != "pack":
-                self.inference_next_button.pack(
-                    side="left", padx=(8, 0), before=self.inference_pause_button
-                )
-            elif not manual_mode and self.inference_next_button.winfo_manager() == "pack":
-                self.inference_next_button.pack_forget()
+            if manual_mode:
+                self.inference_next_button.grid()
+            else:
+                self.inference_next_button.grid_remove()
+            self.inference_return_button.grid_configure(columnspan=2 if manual_mode else 3)
             self.inference_next_button.configure(
                 state=("normal" if running and manual_mode
                        and self.inference_control_owner in (None, "policy") else "disabled")
@@ -2892,11 +2958,8 @@ class CollectorGUI:
             )
         if self.inference_connect_button is not None:
             self.inference_connect_button.configure(state="disabled" if running or locked else "normal")
-        if self.inference_device_settings_button is not None:
-            self.inference_device_settings_button.configure(state="disabled" if running or locked else "normal")
-        if self.inference_vr_settings_button is not None:
-            # VR settings change the live VR connection itself, so any idle VR blocks them.
-            self.inference_vr_settings_button.configure(state="disabled" if running or idle_busy else "normal")
+        if hasattr(self, "device_page"):
+            self._update_device_lock()
         if self.inference_vr_connect_button is not None:
             self.inference_vr_connect_button.configure(
                 text="Disconnect VR" if idle_busy else "Connect VR",
@@ -2914,22 +2977,13 @@ class CollectorGUI:
             )
 
     def _set_connection_config_enabled(self, enabled: bool) -> None:
-        requested = bool(enabled)
+        self._editor_lock = None
+        requested = self._config_enabled = bool(enabled)
         enabled = (requested and not self._inference_running() and not self._replay_running()
                    and not CollectorGUI._idle_quest_locks_panel(self))
         selector_state = "readonly" if enabled else "disabled"
         for selector in self.mode_selectors:
             selector.configure(state=selector_state)
-        for entry in (self.quest_model_entry, self.quest_serial_entry):
-            entry.configure(state="normal" if enabled else "disabled")
-        for selector in self.inference_mode_selectors:
-            selector.configure(state=selector_state)
-        self.device_settings_button.configure(state="normal" if enabled else "disabled")
-        if self.inference_device_settings_button is not None:
-            self.inference_device_settings_button.configure(state="normal" if enabled else "disabled")
-        if self.inference_vr_settings_button is not None:
-            self.inference_vr_settings_button.configure(
-                state="normal" if enabled and not CollectorGUI._idle_quest_busy(self) else "disabled")
         if self.inference_vr_connect_button is not None:
             # Disconnect VR stays usable while Y/B is held or after a release
             # fault; only an in-progress connection blocks the toggle.
@@ -3054,7 +3108,7 @@ class CollectorGUI:
         self._eef_mode_active = mode
         self._load_eef_pose_profile(mode)
 
-    def _save_gui_preferences(self) -> None:
+    def _save_gui_preferences(self) -> bool:
         self._store_eef_pose_profile()
         hardware = self.hardware_config
         hardware = _hardware_set_selector(hardware, "left", self.left_can_var.get())
@@ -3066,7 +3120,7 @@ class CollectorGUI:
             selector = role_selector(hardware, role)
             if selector.lower() == "auto":
                 self.status_var.set(f"Camera {role} must use a serial/model identity, not auto")
-                return
+                return False
         hardware.setdefault("quest", {})["model_dir"] = self.quest_model_dir_var.get().strip()
         hardware.setdefault("quest", {})["adb_serial"] = self.quest_adb_serial_var.get().strip()
         hardware.setdefault("resolver", {})["path"] = self.rlsok_resolver_var.get().strip()
@@ -3075,8 +3129,10 @@ class CollectorGUI:
             self.hardware_config = hardware
         except (OSError, ValueError) as exc:
             self.status_var.set(f"Could not save hardware configuration: {exc}")
-            return
+            return False
         values: dict[str, object] = {
+            "dataset_root": self.out_var.get().strip(),
+            "deployment_record_root": self.record_root_var.get().strip(),
             "inference_eef_control_mode": self.inference_eef_control_mode_var.get(),
             "inference_eef_pose_profiles": self._eef_pose_profiles,
             "can_selector": self.can_var.get().strip(),
@@ -3092,7 +3148,7 @@ class CollectorGUI:
             "inference_control_hz": self.inference_control_hz_var.get().strip(),
             "inference_trigger_mode": self.inference_trigger_mode_var.get().strip(),
             "inference_trigger_step": self.inference_trigger_step_var.get().strip(),
-            "inference_camera_preview": bool(self.inference_camera_preview_var.get()),
+            "embedded_camera_preview": bool(self.inference_camera_preview_var.get()),
             "inference_mit_mode_enabled": bool(self.inference_mit_mode_var.get()),
             "inference_send_policy_telemetry": bool(
                 self.inference_send_policy_telemetry_var.get()
@@ -3146,7 +3202,9 @@ class CollectorGUI:
             "inference_ik_rate_limit_enabled": self.inference_ik_rate_limit_var.get(),
             "inference_ik_max_joint_step_rad": self.inference_ik_max_step_var.get().strip(),
             "left_wrist_device": self.left_wrist_var.get().strip(),
-            "collection_arm_side": self.arm_side_var.get(),
+            **self._arm_defaults(),
+            "collection_fps": self.capture_fps,
+            "camera_fps": self.camera_fps,
             "right_wrist_device": self.right_wrist_var.get().strip(),
             "rlsok_resolver": self.rlsok_resolver_var.get().strip(),
             "swap_wrist_cameras": bool(self.swap_wrist_cameras_var.get()),
@@ -3159,8 +3217,9 @@ class CollectorGUI:
             save_gui_preferences(values)
         except OSError as exc:
             self.status_var.set(f"Could not save GUI preferences: {exc}")
-            return
+            return False
         self.gui_preferences = values
+        return True
 
     def _update_task_summary(self) -> None:
         self.task_summary_var.set(self.task_var.get().strip() or "Not set")
@@ -3193,7 +3252,7 @@ class CollectorGUI:
             ttk.Label(
                 body,
                 text="A running bridge must restart before a changed instruction takes effect.",
-                foreground="#68707d",
+                foreground="#51687c",
             ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         buttons = ttk.Frame(body)
         buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
@@ -3248,159 +3307,171 @@ class CollectorGUI:
         dialog.bind("<Return>", lambda _event: apply_settings())
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
 
+    def _devices_locked(self):
+        return (not getattr(self, "_config_enabled", True) or self.session is not None
+                or self._inference_running() or self._replay_running() or self._can_activation_running()
+                or self._idle_quest_busy() or self._idle_quest_locks_panel())
+
+    def _update_device_lock(self):
+        locked = self._devices_locked()
+        state = (locked, self.arm_mode)
+        if state == getattr(self, "_editor_lock", None):
+            return
+        self._editor_lock = state
+        for widget in self.device_editors:
+            widget.configure(state="disabled" if locked else "normal")
+        for selector in (self.mode_selectors[0], self.inference_mode_selectors[0]):
+            selector.configure(state="disabled" if locked else "readonly")
+        for selector in (self.mode_selectors[2], self.inference_mode_selectors[1]):
+            selector.configure(state="disabled" if locked or self.arm_mode == BIMANUAL else "readonly")
+        self.device_settings_button.configure(state="disabled" if locked else "normal")
+        self._device_feedback()
+
     def open_device_settings(self) -> None:
         if self._replay_running():
             messagebox.showwarning("Replay active", "Stop hardware replay before changing devices.")
             return
-        if self.device_settings_window is not None and self.device_settings_window.winfo_exists():
-            self.device_settings_window.lift()
-            self.device_settings_window.focus_force()
-            return
-        if self.session is not None or self._inference_running():
-            messagebox.showinfo("Device settings", "Disconnect devices before changing hardware settings.")
-            return
-        # Standby idle VR holds the arms/cameras with the current mapping: release
-        # it now and reconnect with the new settings once this dialog closes.
-        if not CollectorGUI._release_idle_quest_for(self, "Device settings"):
-            return
-        dialog = tk.Toplevel(self.root)
-        self.device_settings_window = dialog
-        CollectorGUI._hold_idle_quest_for_dialog(self, dialog)
-        dialog.title("Device settings")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.grab_set()
-        body = ttk.Frame(dialog, padding=14)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-
-        ttk.Button(
-            body, text="Configure hardware identity...",
-            command=lambda: self.open_hardware_identity_wizard(
-                on_identity_saved=sync_pending_hardware_identity,
-            ),
-        ).grid(row=0, column=2, padx=(10, 0), pady=4, sticky="ew")
-
-        rows = []
-        if self.arm_mode == BIMANUAL:
-            rows.extend(
-                (
-                    ("Left-arm CAN (serial)", self.left_can_var),
-                    ("Right-arm CAN (serial)", self.right_can_var),
-                    ("Left wrist camera", self.left_wrist_var),
-                    ("Right wrist camera", self.right_wrist_var),
-                )
-            )
+        if self.app_mode == "inference":
+            self.device_notebook.select(self.device_tab)
         else:
-            rows.extend(
-                (
-                    ("Robot CAN (serial)", self.can_var),
-                    ("Wrist camera", self.wrist_var),
-                )
-            )
-        rows.extend(
-            (
-                ("Overhead camera", self.high_var),
-                ("RLSOK resolver", self.rlsok_resolver_var),
-                ("Collection rate (Hz)", self.fps_var),
-                ("Camera rate (Hz)", self.camera_fps_var),
-                ("Dataset root", self.out_var),
-            )
-        )
-        pending = {label: tk.StringVar(value=variable.get()) for label, variable in rows}
+            self.collection_form.grid_remove()
+            self.device_page.grid_forget()
+            self.device_page.grid(in_=self.collection_mode_frame, row=0, column=1, sticky="nsew")
+            self.device_back.grid()
+            for widget in self.inference_only_devices:
+                widget.grid_remove()
+        self.device_page.lift()
+        self.device_canvas.yview_moveto(0)
 
-        def sync_pending_hardware_identity(role: str, selector: str) -> None:
-            role_variables = {
-                "left_can": self.left_can_var,
-                "right_can": self.right_can_var,
-                "overhead": self.high_var,
-                "left_wrist": self.left_wrist_var,
-                "right_wrist": self.right_wrist_var,
-            }
-            variable = role_variables.get(role)
-            if variable is None:
-                return
-            for label, row_variable in rows:
-                if row_variable is variable:
-                    pending[label].set(selector)
-            role_side = {
-                "left_can": "left",
-                "right_can": "right",
-                "left_wrist": "left",
-                "right_wrist": "right",
-            }.get(role)
-            if self.arm_mode == SINGLE_ARM and role_side == self.arm_side:
-                if role in {"left_can", "right_can"}:
-                    self.can_var.set(selector)
-                    if "Robot CAN (serial)" in pending:
-                        pending["Robot CAN (serial)"].set(selector)
-                elif role in {"left_wrist", "right_wrist"}:
-                    self.wrist_var.set(selector)
-                    if "Wrist camera" in pending:
-                        pending["Wrist camera"].set(selector)
-            self._update_device_summary()
+    def _close_device_editor(self):
+        self.device_page.grid_forget()
+        self.device_page.grid(in_=self.device_tab, row=0, column=0, sticky="nsew")
+        self.device_back.grid_remove()
+        for widget in self.inference_only_devices:
+            widget.grid()
+        self.collection_form.grid()
 
-        for row, (label, _variable) in enumerate(rows, start=1):
-            ttk.Label(body, text=label, width=20).grid(row=row, column=0, sticky="w", pady=4)
-            widget = (ttk.Combobox(body, textvariable=pending[label], width=58,
-                                  values=["serial:" + r["serial"] for r in list_can_adapters() if r["serial"]])
-                      if "CAN" in label else ttk.Entry(body, textvariable=pending[label], width=58))
-            widget.grid(
-                row=row,
-                column=1,
-                sticky="ew",
-                padx=(8, 0),
-                pady=4,
-            )
+    def _build_device_editor(self, parent):
+        body = ttk.Frame(parent)
+        body.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        body.columnconfigure(0, weight=1)
+        fields_by_tab = {
+            "Robot & CAN": {"Left CAN": self.left_can_var, "Right CAN": self.right_can_var,
+                            "RLSOK resolver": self.rlsok_resolver_var},
+            "Cameras": {"Overhead": self.high_var, "Left wrist": self.left_wrist_var,
+                        "Right wrist": self.right_wrist_var, "Camera rate (Hz)": self.camera_fps_var},
+            "Recording": {"Collection rate (Hz)": self.fps_var, "Dataset root": self.out_var,
+                          "Run / rollout root": self.record_root_var},
+            "Quest VR": {"Model directory": self.quest_model_dir_var, "ADB serial": self.quest_adb_serial_var},
+        }
+        self.device_values = {key: var for section in fields_by_tab.values() for key, var in section.items()}
+        self.device_pending = {}
+        self.device_editors = []
+        self.device_feedback = tk.StringVar()
+        groups = ttk.Notebook(body)
+        groups.grid(row=0, column=0, sticky="ew")
 
+        def browse(variable):
+            path = filedialog.askdirectory(parent=self.root, initialdir=variable.get())
+            if path:
+                variable.set(path)
+
+        def adapters():
+            return ["serial:" + row["serial"] for row in list_can_adapters() if row["serial"]]
+
+        for title, fields in fields_by_tab.items():
+            group = ttk.Frame(groups, padding=(0, 8))
+            groups.add(group, text=title)
+            group.columnconfigure(1, weight=1)
+            for row, (label, variable) in enumerate(fields.items()):
+                pending = self.device_pending[label] = tk.StringVar(value=variable.get())
+                variable.trace_add("write", lambda *_, var=variable, dst=pending: dst.set(var.get()))
+                pending.trace_add("write", self._device_feedback)
+                ttk.Label(group, text=label).grid(row=row, column=0, sticky="w", pady=6)
+                if label == "ADB serial":
+                    widget = ttk.Combobox(group, textvariable=pending, width=16)
+                    self._quest_serial_entries.append(widget)
+                    self.quest_refresh_button = ttk.Button(group, text="Refresh", width=7,
+                                                           command=self._refresh_quest_devices)
+                    self.quest_refresh_button.grid(row=row, column=2, padx=(6, 0))
+                    fluid_label(ttk.Label(group, textvariable=self.quest_device_status_var)).grid(
+                        row=row+1, column=0, columnspan=3, sticky="ew")
+                elif label.endswith("CAN"):
+                    widget = ttk.Combobox(group, textvariable=pending, width=16)
+                    widget.configure(postcommand=lambda box=widget: box.configure(values=adapters()))
+                else:
+                    widget = ttk.Entry(group, textvariable=pending, width=12)
+                if label.endswith("root") or label == "Model directory":
+                    button = ttk.Button(group, text="Browse", width=7, command=lambda var=pending: browse(var))
+                    button.grid(row=row, column=2, padx=(6, 0))
+                    self.device_editors.append(button)
+                widget.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+                self.device_editors.append(widget)
         buttons = ttk.Frame(body)
-        buttons.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        buttons.grid(row=1, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)
-        buttons.columnconfigure(1, weight=1)
+        for index, (text, command) in enumerate((
+                ("Bind hardware", self.open_hardware_identity_wizard),
+                ("Reset", self._reset_device_draft), ("Apply", self._apply_devices))):
+            button = ttk.Button(buttons, text=text, command=command,
+                                style="Accent.TButton" if text == "Apply" else "TButton")
+            button.grid(row=0, column=index, sticky="ew", padx=(0 if not index else 6, 0))
+            self.device_editors.append(button)
+        fluid_label(ttk.Label(body, textvariable=self.device_feedback, foreground="#51687c")).grid(
+            row=2, column=0, sticky="ew", pady=(8, 0))
+        self._device_feedback()
 
-        def close_dialog() -> None:
-            self.device_settings_window = None
-            dialog.destroy()
+    def _device_feedback(self, *_):
+        self._device_dirty = any(self.device_pending[k].get().strip() != v.get().strip()
+                                 for k, v in self.device_values.items())
+        if getattr(self, "_editor_lock", (False,))[0]:
+            message = "Hardware in use. Disconnect devices or VR before editing."
+        elif self._device_dirty:
+            message = "Unsaved changes · Apply to collection and inference"
+        else:
+            message = "Shared by collection and inference · Arm selection saves automatically"
+        self.device_feedback.set(message)
 
-        def apply_settings() -> None:
-            try:
-                fps = int(pending["Collection rate (Hz)"].get())
-                camera_fps = int(pending["Camera rate (Hz)"].get())
-                if fps <= 0 or camera_fps not in (15, 30) or fps > camera_fps:
-                    raise ValueError("camera rate must be 15 or 30; collection rate must be positive and no higher")
-                can_values = (
-                    (pending["Left-arm CAN (serial)"].get(), pending["Right-arm CAN (serial)"].get())
-                    if self.arm_mode == BIMANUAL
-                    else (pending["Robot CAN (serial)"].get(),)
-                )
-                names = tuple(validate_can_selector(value) for value in can_values)
-                if len(set(names)) != len(names):
-                    raise ValueError("left and right CAN names must be distinct")
-                root = pathlib.Path(pending["Dataset root"].get()).expanduser()
-                root.mkdir(parents=True, exist_ok=True)
-            except (OSError, ValueError) as exc:
-                messagebox.showerror("Invalid device settings", str(exc), parent=dialog)
-                return
-            for label, variable in rows:
-                variable.set(pending[label].get().strip())
-            self.capture_fps = fps
-            self.camera_fps = camera_fps
-            self._update_device_summary()
-            self._refresh_dataset_choices()
-            self._apply_dataset_name(self.dataset_name_var.get(), parent=dialog)
-            self._save_gui_preferences()
-            self.status_var.set("Device settings updated")
-            close_dialog()
+    def _reset_device_draft(self):
+        for label, variable in self.device_values.items():
+            self.device_pending[label].set(variable.get())
 
-        ttk.Button(buttons, text="Cancel", command=close_dialog).grid(
-            row=0, column=0, sticky="ew", padx=(0, 4)
-        )
-        ttk.Button(buttons, text="Apply", command=apply_settings).grid(
-            row=0, column=1, sticky="ew", padx=(4, 0)
-        )
-        dialog.bind("<Escape>", lambda _event: close_dialog())
-        dialog.bind("<Return>", lambda _event: apply_settings())
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+    def _apply_devices(self):
+        if self._devices_locked():
+            return
+        values = {label: variable.get().strip() for label, variable in self.device_pending.items()}
+        try:
+            fps = int(values["Collection rate (Hz)"])
+            camera_fps = int(values["Camera rate (Hz)"])
+            if camera_fps not in (15, 30) or not 0 < fps <= camera_fps:
+                raise ValueError("Camera rate must be 15 or 30 Hz and at least the collection rate.")
+            names = []
+            for side in ("Left", "Right"):
+                value = values[side + " CAN"]
+                if value or self.arm_mode == BIMANUAL or side.lower() == self.arm_side:
+                    names.append(validate_can_selector(value))
+            if len(names) != len(set(names)):
+                raise ValueError("Left and right CAN names must be distinct.")
+            for label in ("Left wrist", "Right wrist", "Overhead"):
+                selector = values[label]
+                if selector != self.device_values[label].get() and not (
+                        selector.startswith("serial:") and selector[7:].strip()):
+                    raise ValueError(f"{label} requires a stable serial. Use Bind hardware to identify it.")
+            for label in ("Dataset root", "Run / rollout root"):
+                resolve_gui_path(values[label]).mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Invalid device settings", str(exc), parent=self.root)
+            return
+        for label, variable in self.device_values.items():
+            variable.set(values[label])
+        self.capture_fps, self.camera_fps = fps, camera_fps
+        self._update_device_summary()
+        if not self._apply_dataset_name(self.dataset_name_var.get(), parent=self.root):
+            return
+        if self._save_gui_preferences():
+            self.device_feedback.set("Saved for collection and inference")
+        else:
+            self.device_feedback.set(self.status_var.get())
 
     def open_hardware_identity_wizard(self, *, on_identity_saved=None) -> None:
         """Guide first-time hardware binding by comparing before/after scans."""
@@ -3577,6 +3648,10 @@ class CollectorGUI:
             finally:
                 CollectorGUI._resume_idle_quest(self)
             return
+        if getattr(self, "_device_dirty", False):
+            self.swap_wrist_cameras_var.set(not self.swap_wrist_cameras_var.get())
+            self.open_device_settings()
+            return
         if self.arm_mode != BIMANUAL:
             self.swap_wrist_cameras_var.set(False)
             return
@@ -3647,11 +3722,6 @@ class CollectorGUI:
 
         self.cameras = self.session.cameras
         for key, info in checks.items():
-            selected_device = str(info.get("selected_device") or info.get("video_device") or "?")
-            if key == "cam_left_wrist":
-                self.left_wrist_var.set(selected_device)
-            elif key == "cam_right_wrist":
-                self.right_wrist_var.set(selected_device)
             slot = self.preview_key_to_slot.get(key)
             if slot is not None:
                 self.preview_title_labels[slot].configure(
@@ -3770,6 +3840,10 @@ class CollectorGUI:
         return result["password"]
 
     def activate_can(self) -> None:
+        if getattr(self, "_device_dirty", False):
+            self.open_device_settings()
+            messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
+            return
         if CollectorGUI._idle_quest_locks_panel(self):
             # Refuse before the password prompt; standby VR is released later.
             messagebox.showwarning("Cannot activate CAN",
@@ -4012,6 +4086,7 @@ class CollectorGUI:
             right_can=self.right_can_var.get(),
             cam_high_device=self.high_var.get(),
             cam_wrist_device=self.wrist_var.get(),
+            camera_fps=self.camera_fps,
             cam_left_wrist_device=self.left_wrist_var.get(),
             cam_right_wrist_device=self.right_wrist_var.get(),
             instruction=self.instruction_var.get(),
@@ -4077,6 +4152,7 @@ class CollectorGUI:
                 else None
             ),
         )
+        command += ["--record-root", str(self.record_root_dir)]
         # Automatic shutdown return uses the measured session-start pose.
         # The fixed home file is used only by an explicit Return action.
         endpoint = f"{self.inference_host_var.get().strip()}:{port}"
@@ -4100,6 +4176,10 @@ class CollectorGUI:
         return command, f"{endpoint} @ {hz:g} Hz"
 
     def start_inference(self) -> None:
+        if getattr(self, "_device_dirty", False):
+            self.open_device_settings()
+            messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
+            return
         if self._dataset_task_running():
             messagebox.showwarning("Cannot start inference", "Wait for the data conversion/upload task to finish.")
             return
@@ -4170,7 +4250,20 @@ class CollectorGUI:
             self.inference_log_widget.configure(state="disabled")
         self._append_inference_log("$ " + " ".join(command))
         self.inference_stop_requested = False
+        if hasattr(self, "camera_wall"):
+            for slot in self.preview_labels:
+                self._set_preview_message(slot, "Connecting camera" if "--camera-preview" in command
+                                          else "Preview disabled")
+        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        child = None
         try:
+            if "--camera-preview" in command and hasattr(self, "camera_wall"):
+                from .preview_channel import ENV_KEY
+                self.preview_channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self.preview_channel.setblocking(False)
+                self.preview_seen.clear()
+                self.preview_started = time.monotonic()
+                env[ENV_KEY] = str(child.fileno())
             self.inference_process = subprocess.Popen(
                 command,
                 cwd=str(PROJECT_ROOT),
@@ -4180,14 +4273,21 @@ class CollectorGUI:
                 text=True,
                 bufsize=1,
                 start_new_session=True,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                env=env,
+                pass_fds=(child.fileno(),) if child else (),
             )
         except OSError as exc:
+            if child:
+                self.preview_channel.close()
+                self.preview_channel = None
             self.inference_process = None
             self.inference_return_only = False
             CollectorGUI._resume_idle_quest(self)
             messagebox.showerror("Cannot start inference", str(exc))
             return
+        finally:
+            if child:
+                child.close()
         process = self.inference_process
         checked = " · RLSOK UNCHANGED (saved setup)" if device_check is not None else ""
         self.inference_status_var.set(f"Inference running · {endpoint}{checked}")
@@ -4314,7 +4414,7 @@ class CollectorGUI:
             return
         from bimanual_vla.collection.recap_gui import choose_export
         selected = choose_export(self.root,
-            pathlib.Path(os.environ.get("BIMANUAL_VLA_RECORD_ROOT", PROJECT_ROOT / "deployment_runs")),
+            self.record_root_dir,
             self.dataset_root_dir)
         if selected is None:
             return
@@ -4490,6 +4590,13 @@ class CollectorGUI:
             ))
 
     def _finish_inference(self, return_code: int | None, requested: bool) -> None:
+        if getattr(self, "preview_channel", None) is not None:
+            self.preview_channel.close()
+            self.preview_channel = None
+            self.preview_seen.clear()
+        if hasattr(self, "camera_wall") and self.app_mode == "inference":
+            for slot in self.preview_labels:
+                self._set_preview_message(slot, "Preview starts with inference")
         process = getattr(self, "inference_process", None)
         if process is not None and process.poll() is not None:
             from bimanual_vla.deployment.process_control import close_owned_process_group
@@ -4636,8 +4743,10 @@ class CollectorGUI:
             return
         try:
             # Read the field now, not when scanning began: preserve user edits.
-            selected = select_serial(devices, self.quest_adb_serial_var.get())
-            if (self.piper is None and not self._inference_running() and not self._replay_running()
+            serial = getattr(self, "device_pending", {}).get("ADB serial", self.quest_adb_serial_var)
+            selected = select_serial(devices, serial.get())
+            if (serial.get() == self.quest_adb_serial_var.get() and self.piper is None
+                    and not self._inference_running() and not self._replay_running()
                     and not CollectorGUI._idle_quest_busy(self)):
                 self.quest_adb_serial_var.set(selected)
             device = next(d for d in devices if d.serial == selected)
@@ -4653,6 +4762,9 @@ class CollectorGUI:
         if CollectorGUI._idle_quest_busy(self):
             self._idle_quest_wanted = False
             self._stop_idle_quest()
+            return
+        if getattr(self, "_device_dirty", False):
+            self.open_device_settings()
             return
         self._idle_quest_wanted = True
         self.recap_enabled_var.set(True)
@@ -4861,67 +4973,11 @@ class CollectorGUI:
             self._stop_idle_quest()
             self.recap_status_var.set(f"Idle VR stopped: {exc}")
 
-    def open_quest_settings(self) -> None:
-        """Edit the shared Quest model/ADB settings from either UI page."""
-        if getattr(self, "quest_settings_window", None) is not None and self.quest_settings_window.winfo_exists():
-            self.quest_settings_window.lift()
-            self.quest_settings_window.focus_force()
-            return
-        if self.session is not None or self._inference_running() or CollectorGUI._idle_quest_busy(self):
-            messagebox.showinfo("VR settings", "Stop the active device or inference connection before changing VR settings.")
-            return
-        dialog = tk.Toplevel(self.root)
-        self.quest_settings_window = dialog
-        dialog.title("VR RECAP settings")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.grab_set()
-        body = ttk.Frame(dialog, padding=14)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-        model = tk.StringVar(value=self.quest_model_dir_var.get())
-        serial = tk.StringVar(value=self.quest_adb_serial_var.get())
-        ttk.Label(body, text="Quest model directory", width=22).grid(row=0, column=0, sticky="w", pady=5)
-        ttk.Entry(body, textvariable=model, width=58).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=5)
-        ttk.Label(body, text="ADB serial", width=22).grid(row=1, column=0, sticky="w", pady=5)
-        serial_box = ttk.Combobox(body, textvariable=serial, width=56,
-                                  values=self.quest_serial_entry.cget("values"))
-        serial_box.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=5)
-        self._quest_serial_entries.append(serial_box)
-        ttk.Label(body, textvariable=self.quest_device_status_var, wraplength=500).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(4, 8))
-        actions = ttk.Frame(body)
-        actions.grid(row=3, column=0, columnspan=2, sticky="ew")
-        actions.columnconfigure(0, weight=1)
-        actions.columnconfigure(1, weight=1)
-        def close_dialog() -> None:
-            try:
-                self._quest_serial_entries.remove(serial_box)
-            except ValueError:
-                pass
-            self.quest_settings_window = None
-            dialog.destroy()
-
-        def apply() -> None:
-            self.quest_model_dir_var.set(model.get().strip())
-            self.quest_adb_serial_var.set(serial.get().strip())
-            self._save_gui_preferences()
-            close_dialog()
-
-        def connect() -> None:
-            apply()
-            self._connect_quest()
-
-        ttk.Button(actions, text="Connect VR", command=connect).grid(
-            row=0, column=0, sticky="ew", padx=(0, 4))
-
-        ttk.Button(actions, text="Apply", command=apply, style="Accent.TButton").grid(
-            row=0, column=1, sticky="ew", padx=(4, 0))
-        dialog.bind("<Return>", lambda _event: apply())
-        dialog.bind("<Escape>", lambda _event: close_dialog())
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
-
     def toggle_connection(self):
+        if getattr(self, "_device_dirty", False):
+            self.open_device_settings()
+            messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
+            return
         if self._replay_running():
             messagebox.showwarning("Replay active", "Stop hardware replay before changing devices.")
             return
@@ -4984,18 +5040,6 @@ class CollectorGUI:
             self.capture_thread.start()
             for key, info in checks.items():
                 video_device = str(info.get("video_device") or info.get("configured_device") or "?")
-                selected_device = str(info.get("selected_device") or video_device)
-                if key == "cam_high":
-                    self.high_var.set(selected_device)
-                elif self.arm_mode == SINGLE_ARM:
-                    self.wrist_var.set(selected_device)
-                    side_wrist = (self.left_wrist_var if self.arm_side == "left"
-                                  else self.right_wrist_var)
-                    side_wrist.set(selected_device)
-                elif key == "cam_left_wrist":
-                    self.left_wrist_var.set(selected_device)
-                elif key == "cam_right_wrist":
-                    self.right_wrist_var.set(selected_device)
                 slot = self.preview_key_to_slot.get(key)
                 if slot is not None:
                     self.preview_title_labels[slot].configure(
@@ -5404,7 +5448,32 @@ class CollectorGUI:
             if side not in visible_sides:
                 self.arm_state_vars[side].set("Waiting for data")
 
+    def _poll_inference_preview(self):
+        from .preview_channel import receive
+
+        images = receive(self.preview_channel)
+        now = time.monotonic()
+        for key in images:
+            slot = self.preview_key_to_slot.get(key)
+            if slot is not None:
+                self.preview_seen[slot] = now
+        if images:
+            self._show_preview(images)
+        for slot in set(self.preview_key_to_slot.values()):
+            if slot not in self.preview_seen:
+                if now - self.preview_started > 8:
+                    self._set_preview_message(slot, "No preview frames received")
+                    self.preview_seen[slot] = None
+                continue
+            seen = self.preview_seen[slot]
+            if seen is not None and now - seen > 2:
+                self._set_preview_message(slot, "Signal lost")
+                self.preview_seen[slot] = None
+
     def _poll_messages(self):
+        if getattr(self, "preview_channel", None) is not None:
+            self._poll_inference_preview()
+
         self._poll_recap()
         self._poll_quest_actions()
         self._update_quest_input()
@@ -5412,7 +5481,7 @@ class CollectorGUI:
             preview = {key: value.copy() for key, value in self.latest_images.items()}
             state = None if self.latest_state is None else self.latest_state.copy()
             is_recording = self.recording
-        if preview:
+        if preview and getattr(self, "preview_channel", None) is None:
             self._show_preview(preview)
         self._update_telemetry(state)
         if self.piper is not None and not is_recording:
@@ -5485,7 +5554,9 @@ class CollectorGUI:
                 if label is None:
                     continue
                 source_aspect = CAMERA_PREVIEW_ASPECT
-                if self.cameras is not None:
+                if getattr(self, "preview_channel", None) is not None:
+                    source_aspect = frame.shape[1] / frame.shape[0]
+                elif self.cameras is not None:
                     source_aspects = getattr(self.cameras, "source_aspects", {})
                     source_aspect = source_aspects.get(key, source_aspect)
                     if getattr(self.cameras, "resize_mode", "pad") == "stretch":
@@ -5691,7 +5762,7 @@ class CollectorGUI:
         log_frame.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 12))
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
-        log = tk.Text(log_frame, wrap="word", font=(self.ui_font, 10), state="disabled")
+        log = tk.Text(log_frame, wrap="word", font=(self.ui_font, -14), state="disabled")
         log.grid(row=0, column=0, sticky="nsew")
         log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=log.yview)
         log_scroll.grid(row=0, column=1, sticky="ns")
