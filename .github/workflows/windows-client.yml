@@ -1,0 +1,39 @@
+name: Windows episode viewer
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v2.0.0']
+
+permissions:
+  contents: read
+
+jobs:
+  viewer:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          activate-environment: viewer
+          python-version: '3.11'
+          channels: conda-forge
+          override-channels: true
+      - name: Install playback dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r packaging/windows/requirements.txt
+      - name: Build and run the packaged viewer self-test
+        run: ./packaging/windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bimanual-vla-viewer-windows-x64
+          path: |
+            dist/Bimanual-VLA-Viewer.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

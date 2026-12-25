@@ -1,0 +1,37 @@
+#!/bin/bash
+set -eu
+app=/opt/bimanual-vla
+unset PYTHONHOME PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX LD_LIBRARY_PATH TCL_LIBRARY TK_LIBRARY
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$app"
+export PATH="$app/base/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export BIMANUAL_VLA_DESKTOP=1
+export BIMANUAL_VLA_DATA_ROOT="${XDG_DATA_HOME:-"$HOME/.local/share"}/bimanual-vla"
+export BIMANUAL_VLA_ACT_PYTHON="$app/act/bin/python"
+export BIMANUAL_VLA_CAN_ACTIVATE_SCRIPT="$app/base/lib/python3.10/site-packages/piper_sdk/can_activate.sh"
+export BIMANUAL_VLA_ADB="$app/base/bin/adb"
+cd "$app"
+case "${1:-}" in
+  --check)
+    "$app/base/bin/python" -c '
+from bimanual_vla import __version__
+from bimanual_vla.collection.desktop import hardware_summary
+from bimanual_vla.collection.quest import DEFAULT_MODEL_DIR
+from bimanual_vla.collection.quest.ik import portable_urdf
+from pinocchio import casadi as cpin
+import cv2, pyarrow, tkinter, can, piper_sdk, pyrealsense2, ruckig, openpi_client
+portable_urdf(DEFAULT_MODEL_DIR)
+print("Bimanual VLA", __version__, "· base OK")
+print(hardware_summary())'
+    if [[ -x "$BIMANUAL_VLA_ACT_PYTHON" ]]; then
+        "$BIMANUAL_VLA_ACT_PYTHON" -c '
+import torch
+from lerobot.policies.act.modeling_act import ACTPolicy
+print("ACT available · PyTorch", torch.__version__, "· CUDA available:", torch.cuda.is_available())'
+    else
+        echo "Optional ACT component not installed."
+    fi
+    ;;
+  --version) exec "$app/base/bin/python" -c 'import bimanual_vla; print(bimanual_vla.__version__)' ;;
+  "") mkdir -p "$BIMANUAL_VLA_DATA_ROOT"; exec "$app/base/bin/python" -m bimanual_vla.collection.gui ;;
+  *) echo "Usage: bimanual-vla [--check|--version]" >&2; exit 2 ;;
+esac

@@ -1,27 +1,28 @@
 <div align="center">
 
-# 🤖 bimanual-vla
+# Bimanual VLA
 
-**End-to-end bimanual robot learning: from VR teleoperation & data collection to VLA fine-tuning and real-time deployment on Piper arms.**
+**Piper robot learning · remote VLA policies · local ACT inference · Robot-Use Agent research**
 
 <p>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/SUNNYsyy2005/bimanual-vla?style=flat&logo=github&color=yellow" /></a>
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/tree/v1.0.0"><img alt="Release: v1.0.0" src="https://img.shields.io/badge/Release-v1.0.0-blue" /></a>
+  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0"><img alt="Release v2.0.0" src="https://img.shields.io/badge/Release-v2.0.0-08796f" /></a>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-D22128.svg" /></a>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%20%2F%203.11-3776AB?logo=python&logoColor=white" /></a>
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><img alt="Ubuntu" src="https://img.shields.io/badge/Ubuntu-22.04-E95420?logo=ubuntu&logoColor=white" /></a>
-  <a href="https://github.com/huggingface/lerobot"><img alt="LeRobot" src="https://img.shields.io/badge/LeRobot-v2.1-FFD21E" /></a>
+  <a href="https://github.com/huggingface/lerobot"><img alt="LeRobot dataset v2.1" src="https://img.shields.io/badge/LeRobot%20dataset-v2.1-FFD21E" /></a>
   <a href="https://github.com/Physical-Intelligence/openpi"><img alt="OpenPI" src="https://img.shields.io/badge/OpenPI-pi0%20%7C%20pi0.5-6C5CE7" /></a>
   <a href="#real-robot-deployment"><img alt="RTC" src="https://img.shields.io/badge/Deployment-RTC_%2B_Ruckig-2E8B57" /></a>
 </p>
 
 <p>
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla"><strong>Code</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0"><strong>v2.0.0 packages</strong></a> &nbsp;·&nbsp;
   <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4"><strong>Video Demo</strong></a> &nbsp;·&nbsp;
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/README.md"><strong>Documentation</strong></a> &nbsp;·&nbsp;
   <a href="https://github.com/SUNNYsyy2005/bimanual-vla/wiki"><strong>Wiki Guide</strong></a> &nbsp;·&nbsp;
   <a href="#released-models-and-datasets"><strong>Models & Datasets</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/SUNNYsyy2005/bimanual-vla/blob/master/docs/INSTALLATION.md"><strong>Installation</strong></a>
+  <a href="#installation"><strong>Installation</strong></a> &nbsp;·&nbsp;
+  <a href="#robot-use-agent-research"><strong>RUA research</strong></a>
 </p>
 
 <a href="https://huggingface.co/SUNNYsyy2005/pi05_pick_place_clean_joint_20261025_12k_rtc12_20261206/resolve/main/media/pick-place-real-robot-20261210.mp4">
@@ -40,11 +41,13 @@
 - [Overview](#overview)
 - [Highlights](#highlights)
 - [System Overview](#system-overview)
+- [Robot-Use Agent Research](#robot-use-agent-research)
 - [Hardware Setup](#hardware-setup)
 - [Installation](#installation)
 - [Data Collection](#data-collection)
 - [Dataset Pipeline](#dataset-pipeline)
 - [VLA Training](#vla-training)
+- [Local ACT Inference](#local-act-inference)
 - [Real-Robot Deployment](#real-robot-deployment)
 - [Released Models and Datasets](#released-models-and-datasets)
 - [Dashboard](#dashboard)
@@ -58,73 +61,76 @@
 
 ## Overview
 
-`bimanual-vla` connects the complete real-robot learning loop in one repository:
-collect synchronized Piper demonstrations, validate and export LeRobot datasets,
-manage datasets and checkpoints across workstations and GPU clusters, fine-tune
-OpenPI `pi0` / `pi0.5` policies, and deploy action chunks through a latency-aware
-execution stack with local safety checks.
+Bimanual VLA began with **vision-language-action (VLA)** policies that turn
+camera views, robot state and a language instruction into motion on Piper arms.
+We now also study **Robot-Use Agents (RUA)**. Our research asks how an agent
+can use perception and motion tools to plan a task, check its progress and
+recover when an action fails.
 
-```text
-Piper + RGB Cameras  ->  Robot Demonstrations  ->  LeRobot Dataset
-        ->  OpenPI Fine-tuning  ->  Policy Server
-        ->  Real-Time Chunking  ->  Safety Layer  ->  Piper Execution
-```
+Choose a workflow based on what you want the robot to learn or what you want
+to test.
 
-Training workflows cover **supervised fine-tuning (SFT)** with OpenPI and
-**reinforcement learning (RL)** through the simulation Dashboard's RLinf
-integration, with shared experiment, checkpoint, and evaluation-video management.
-The workflow supports single-arm and bimanual Piper operation, joint-space and
-end-effector (`delivery`) data contracts, and GUI/CLI workflows.
+| Goal | Workflow | Where it runs |
+|---|---|---|
+| Learn an instruction-conditioned task | [OpenPI π0 / π0.5](#vla-training) with joint or end-effector targets | A policy server sends action chunks to a single-arm or bimanual client |
+| Repeat a specific two-arm task locally | [LeRobot ACT](#local-act-inference) with three RGB views and 14D joint targets | The robot workstation loads a checkpoint and runs inference locally |
+| Explore tool-based planning | [Fast-RUA research](#robot-use-agent-research) with recorded or synthetic observations | A separate branch previews actions offline, without sending CAN commands |
 
-<details>
-<summary><strong>📌 v1.0.0 — First Stable Release</strong></summary>
-
-The first stable release supports **joint-angle and end-effector pose control**,
-**Quest VR and master/slave-arm teleoperation**, **human takeover during policy
-execution**, and **RECAP recording, export, and offline training integration**.
-
-Joint-angle and end-effector pose policy execution have completed real-robot
-testing. The previously observed policy-execution jitter has been resolved in
-the tested configuration, as confirmed by the robot operator on November 6, 2026.
-
-| Capability | v1.0.0 support |
-|---|---|
-| Robot control | Joint-angle targets and end-effector pose targets, for single-arm and bimanual Piper workflows |
-| Teleoperation | Master/slave arms and Quest VR controllers |
-| Human intervention | Policy takeover/resume, multiple clutch segments, and GUI/controller status synchronization |
-| RECAP data | Policy and human segments, success/failure labels, segment-aware export, and timestamp validation |
-| RECAP training | RLinf returns, value learning, and advantage labels with the existing OpenPI/JAX policy adapter |
-
-See the [v1.0.0 release notes](docs/releases/v1.0.0.md) for validation scope and
-known issues, including initialization after hardware zero recalibration.
-
-</details>
+The [v2.0.0 desktop packages](#installation) target Ubuntu 22.04 on amd64. See the [release notes](docs/releases/v2.0.0.md) for installation and validation details.
+For the source workflow, start with the [installation guide](docs/INSTALLATION.md).
 
 ## Highlights
 
-- **End-to-end real-robot pipeline** from demonstrations to closed-loop policy execution.
-- **Multi-camera Piper collection** with GUI operation, teleoperation, replay, and episode management.
-- **Quest VR teleoperation** over ADB, with live controller diagnostics, clutch-based hand control, saved-home reset, and guarded Piper commands.
-- **Joint-angle and end-effector pose control**, with real-robot-tested policy execution and resolved deployment jitter in the validated configuration.
-- **VR RECAP interventions** that hand control between the policy and Quest without a second CAN writer, record intervention metadata, and export valid policy and human segments.
-- **LeRobot-compatible data** with versioned contracts, validation, conversion, and upload tools.
-- **Multi-node Dashboard** for dataset locations and transfers, checkpoint synchronization, training jobs, metrics, and evaluation videos.
-- **SFT and RL workflows**: OpenPI supervised fine-tuning with configurable full/LoRA tuning and π0.5 RTC training; RLinf integration for simulation RL training and evaluation.
-- **Real-time, safety-aware deployment** with model-side RTC, asynchronous inference, an independent Ruckig command loop, and local execution checks.
+- **Robot console.** Configure devices once, collect or replay demonstrations,
+  preview wrist and overhead cameras during inference, and review synchronized
+  recordings in the analysis view.
+- **Teleoperation and intervention.** Collect with leader arms or Quest VR.
+  VR RECAP lets an operator take over and resume a policy while recording
+  intervention boundaries and outcome labels.
+- **Training and evaluation.** Export validated LeRobot v2.1 datasets, fine-tune
+  OpenPI policies, train ACT, and manage simulation RL runs with RLinf. The
+  Dashboard tracks dataset copies, jobs, metrics, checkpoints and evaluation videos.
+- **Shared execution checks.** The client validates the action contract,
+  observation freshness, motion limits and operator authorization before
+  issuing commands. Compatible remote policies can use real-time chunking (RTC).
+
+<details>
+<summary><strong>What was validated on hardware?</strong></summary>
+
+The v1.0.0 real-robot tests covered joint and end-effector policy execution.
+On November 6, 2026, the operator confirmed that the previously observed
+jitter had been resolved in the tested configuration. See the
+[v1.0.0 release notes](docs/releases/v1.0.0.md) for the scope and known issues,
+including initialization after hardware zero recalibration. The video above
+shows the December 2026 π0.5 pick-and-place run. These results apply to the
+tested policies and hardware settings. ACT and the RUA research branch have
+separate validation requirements.
+
+</details>
 
 ## System Overview
 
-<p align="center">
-  <img src="assets/architecture_overview_v3.png" width="100%" alt="bimanual-vla architecture: real-robot Quest VR and RECAP, simulation LIBERO and RoboTwin SFT and RLinf training, Piper deployment, unified data management platform and Dashboard">
-</p>
+![Piper demonstrations feed remote OpenPI and local ACT policies. Both paths share a robot client. The Fast-RUA research branch previews tool calls offline.](assets/architecture_v2.svg)
 
-The public workflow is organized into three stages:
+The Dashboard manages data and jobs across the robot workstation, policy server
+and optional Slurm cluster. During execution, the robot client owns the hardware
+connection. It can receive action chunks over WebSocket or compute them locally
+from an ACT checkpoint.
 
-| Stage | Input | Core Components | Output |
-|---|---|---|---|
-| **Data Collection** | Piper feedback, RGB views, language instruction | GUI or teleoperation, synchronized recording, episode validation | Raw robot episodes and LeRobot v2.1 datasets |
-| **VLA Training** | Demonstrations for SFT; simulation rollouts/rewards for RL | OpenPI SFT, RLinf RL profiles, local/Slurm job management | Checkpoints, metrics, and evaluation artifacts |
-| **Deployment** | Live observation and Policy checkpoint | Asynchronous WebSocket inference, model-side RTC, action queues, safety gates | Validated Piper commands at the configured control rate |
+## Robot-Use Agent Research
+
+We are investigating how a **Robot-Use Agent** can use perception tools,
+inspect the results of an action and decide what to do next. The experimental
+`feat/rua` branch connects the [Fast-RUA](https://github.com/roboterax/Fast-RUA)
+Python interface to a Piper adapter. Its offline preview accepts a 20D
+bimanual end-effector observation and calibrated base and tool transforms.
+For example, a relative `robot.goto("left", by=[0, 0, 0.02])` call updates
+the virtual pose and records a 14D action relative to the preceding state.
+
+The preview uses ideal endpoints. It cannot establish physical reachability,
+collision clearance or grasp success. **SAM 3 perception and closed-loop agent
+planning remain research goals.** The Ubuntu packages do not enable agent
+control of the robot.
 
 ## Hardware Setup
 
@@ -145,13 +151,43 @@ The public workflow is organized into three stages:
 
 | Role | Typical Platform | Responsibility |
 |---|---|---|
-| Robot workstation | Ubuntu 22.04, x86_64 | CAN control, camera capture, GUI, RTC client |
+| Robot workstation | Ubuntu 22.04, x86_64 | CAN control, camera capture, GUI, remote policy client and optional local ACT inference |
 | Policy & Dashboard server | NVIDIA RTX 4090 workstation | Multi-node data management, Policy inference, telemetry |
 | Training cluster | NVIDIA H100 / H200 with Slurm | Multi-GPU fine-tuning and evaluation |
 
 > ROS, ROS2, gRPC, and EtherCAT are not required by the current stack.
 
 ## Installation
+
+### Ubuntu desktop packages
+
+Use the [v2.0.0 GitHub Release](https://github.com/SUNNYsyy2005/bimanual-vla/releases/tag/v2.0.0)
+for Ubuntu 22.04 amd64. The console includes its own Python runtime, Piper SDK
+and RealSense libraries. You can collect data and use a remote policy without
+installing the ACT package or a local NVIDIA driver.
+
+| Package | Purpose |
+|---|---|
+| `bimanual-vla_2.0.0_amd64.deb` | Robot console, capture, replay, analysis and remote inference |
+| `bimanual-vla-act_2.0.0_amd64.deb` | Optional local ACT runtime with LeRobot, PyTorch and CUDA user-space libraries |
+
+For ACT, put `join-act.sh`, `SHA256SUMS` and both
+`bimanual-vla-act_2.0.0_amd64.deb.part-00` and
+`bimanual-vla-act_2.0.0_amd64.deb.part-01` in one directory. Run
+`bash join-act.sh` there to reconstruct the ACT package. See the
+[Ubuntu packaging guide](packaging/ubuntu/README.md) for installation and checks.
+
+The host provides SocketCAN, USB permissions and the NVIDIA driver for CUDA
+inference. Keep model weights outside the application directory. Quest
+teleoperation also requires the headset setup described below.
+
+**Windows scope.** The [experimental Windows viewer](packaging/windows/)
+supports offline playback of NPZ episodes. Use Ubuntu for robot control and ACT inference.
+
+### Source setup
+
+The shell examples below assume a source checkout and the corresponding
+environment. For the desktop packages, launch the console from the application menu.
 
 ```bash
 git clone https://github.com/SUNNYsyy2005/bimanual-vla.git
@@ -261,7 +297,7 @@ replay with joint or EEF commands. See the
 
 ```text
 Raw NPZ Episodes  ->  Contract Validation  ->  LeRobot v2.1
-       ->  Dataset Inspection / Merge  ->  OpenPI Training Dataset
+       ->  Dataset Inspection / Merge  ->  OpenPI or ACT Training
 ```
 
 Each episode combines RGB observations, robot state, actions, language
@@ -306,7 +342,7 @@ trajectories, marks chunk transitions, and visualizes both arms' EEF paths.
 
 ## VLA Training
 
-The platform supports two training modes:
+The Dashboard offers two workflows for VLA training.
 
 | Mode | Backend | Workflow |
 |---|---|---|
@@ -342,6 +378,27 @@ python -m scripts.models.download_openpi_checkpoint \
 > environment. Follow the [installation guide](docs/INSTALLATION.md#9-openpi-policy-and-training-server)
 > for the pinned upstream revision and server configuration.
 
+## Local ACT Inference
+
+[Action Chunking with Transformers (ACT)](docs/deployment/ACT.md) predicts
+absolute joint and gripper targets. Each checkpoint controls one task,
+regardless of the text in the instruction field.
+
+1. Train on a compatible bimanual joint dataset with overhead, left wrist
+   and right wrist RGB views. The real-robot Dashboard needs an `act_python`
+   interpreter configured on the training target. See [ACT training and
+   resume](docs/deployment/ACT.md#train) for the CLI and Dashboard settings.
+2. Copy the complete `checkpoints/<step>/pretrained_model` directory to the
+   robot workstation. Preserve the configuration, weights and action contract.
+3. In **Model inference**, select bimanual operation, enable **Local ACT**,
+   choose the checkpoint directory and select the device. Use CPU mode for
+   offline checks. Leave **Allow execution** off while verifying observations
+   and predicted actions.
+
+ACT runs in the client without a separate policy server or model-side RTC.
+See the [local CLI example](docs/deployment/ACT.md#run-on-the-clients-gpu)
+for the equivalent command.
+
 ## Real-Robot Deployment
 
 <p align="center">
@@ -358,8 +415,8 @@ Action queue + safety       <-WebSocket-- Timestamped action chunk
         +-->  Reference updates --> Ruckig --> Validated Piper commands
 ```
 
-Start the Dashboard/Policy stack on a configured inference server, then run the
-robot client in **shadow mode** first:
+For a **remote OpenPI policy**, start the Dashboard and policy service on the
+inference server. Run the robot client in **shadow mode** first.
 
 ```bash
 export BIMANUAL_VLA_POLICY_HOST="<policy-server-host>"
@@ -466,7 +523,7 @@ H100/H200 Slurm targets.
 |---|---|
 | Multi-node data catalog | Group dataset copies by ID, inspect per-node locations and counts, filter real/simulation sources, and synchronize datasets to a training target |
 | Dataset preparation | Resumable uploads, episode and camera previews, metadata editing, merge/trim tools, time-alignment inspection, and persistent train/test splits |
-| SFT and RL training | Manage OpenPI SFT and configured RLinf simulation RL runs, submit jobs, inspect GPU resources, and follow task logs, loss/reward curves, and evaluation metrics |
+| Training | Submit OpenPI, ACT and configured RLinf jobs, inspect GPU resources and follow task logs, loss or reward curves and evaluation metrics |
 | Checkpoint management | Browse local and remote checkpoints, retain action contracts and normalization assets, and synchronize trained weights to the inference server |
 | Deployment and review | Manage Policy processes, inspect live telemetry and trajectories, and browse/synchronize simulation evaluation videos |
 | Storage and node settings | Configure data/checkpoint roots and extension nodes for the available workstation and cluster infrastructure |
@@ -500,7 +557,8 @@ See [Dashboard operations](server_4090/README.md) and the
 |   |-- collection/           # GUI, cameras, teleoperation, robot sessions
 |   |-- data/                 # Contracts, validation, export, upload, analysis
 |   |-- deployment/           # RTC client, Ruckig, Policy adapters, safety
-|   `-- training/             # OpenPI model, fine-tuning settings, RTC sampling
+|   `-- training/             # OpenPI fine-tuning, RTC sampling and ACT training
+|-- packaging/ubuntu/         # Desktop and optional ACT packages
 |-- server_4090/              # Dashboard backend, frontend, Policy services
 |-- docs/                     # Installation, collection, and deployment guides
 |-- scripts/                  # Model, maintenance, analysis, and smoke tools
@@ -513,6 +571,8 @@ See [Dashboard operations](server_4090/README.md) and the
 
 | Topic | Guide |
 |---|---|
+| Desktop packages | [Ubuntu console and ACT installation](packaging/ubuntu/README.md) |
+| ACT | [Training, checkpoints and local inference](docs/deployment/ACT.md) |
 | Installation and hardware | [Installation](docs/INSTALLATION.md) |
 | Collection GUI | [GUI operation guide](docs/collection/GUI_OPERATION_GUIDE.md) |
 | Data collection | [Data collection guide](docs/collection/DATA_COLLECTION_GUIDE.md) |
@@ -528,6 +588,7 @@ See [Dashboard operations](server_4090/README.md) and the
 
 ```bash
 python -m unittest discover -s tests -v
+python -m pytest -q tests/test_act_support.py
 ```
 
 Hardware and Policy smoke tests are available under `scripts/smoke/`. Run them
@@ -550,6 +611,8 @@ the **[Apache License 2.0](LICENSE)**, except where otherwise indicated.
 
 This project builds on [OpenPI](https://github.com/Physical-Intelligence/openpi),
 [LeRobot](https://github.com/huggingface/lerobot), and the Piper robot SDK.
+Our agent research uses the [Fast-RUA](https://github.com/roboterax/Fast-RUA)
+tool interface.
 
 ---
 
