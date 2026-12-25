@@ -130,7 +130,8 @@ def start():
         return jsonify(error=f"GPU 不可用或空闲显存不足，至少需要 {minimum} MiB"), 409
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", PORT))
-    launch(UNIT, "--setenv=CUDA_VISIBLE_DEVICES=" + gpu["uuid"], "--setenv=HF_HUB_OFFLINE=1",
+    launch(UNIT, "--setenv=CUDA_DEVICE_ORDER=PCI_BUS_ID", f"--setenv=CUDA_VISIBLE_DEVICES={index}",
+           "--setenv=HF_HUB_OFFLINE=1",
            "--setenv=VLLM_NO_USAGE_STATS=1", str(ENV / "vllm"), "serve", str(directory(model)),
            "--served-model-name", f"Fast-RUA-{model}-SFT", "--host", "127.0.0.1",
            "--port", str(PORT), "--gpu-memory-utilization", fraction, "--max-model-len", "8192",

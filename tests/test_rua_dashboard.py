@@ -40,7 +40,7 @@ def test_launch(client):
     assert client.post("/api/rua/start", json={"model": "4B", "gpu": 1}).status_code == 202
     unit, *args = rua.launch.call_args.args
     assert unit == rua.UNIT and "127.0.0.1" in args and "Fast-RUA-4B-SFT" in args
-    assert "--setenv=CUDA_VISIBLE_DEVICES=GPU-test" in args
+    assert "--setenv=CUDA_VISIBLE_DEVICES=1" in args
 
 
 @pytest.mark.parametrize("model,gpu,code", [
