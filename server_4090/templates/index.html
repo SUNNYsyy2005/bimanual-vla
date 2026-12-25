@@ -265,6 +265,22 @@
     .transfer-progress-meta { display:flex; justify-content:space-between; gap:8px; color:var(--text); font-size:12px; }
     .transfer-progress-meta + .progress-track { margin-top:6px; }
     .transfer-detail { color:var(--muted); font-size:11px; line-height:1.45; }
+    /* Bound each sticky footer to its own table, including on multi-list pages. */
+    .paged-table { min-width:0; scroll-margin-top:calc(var(--nav-height) + 8px); }
+    .paged-table > [id$="Pagination"]:not(:empty) {
+      position:sticky; bottom:0; z-index:5; container-type:inline-size;
+      background:var(--surface-raised); border-top:1px solid var(--line);
+      box-shadow:0 -5px 14px rgba(15,32,53,.06);
+      padding:8px 6px calc(8px + env(safe-area-inset-bottom));
+    }
+    .paged-table .list-pagination { margin:0; }
+    .paged-table .table-wrap { scroll-padding-bottom:64px; }
+    @container (max-width:470px) {
+      .paged-table .list-pagination { gap:4px; font-size:12px; justify-content:space-between; }
+      .paged-table .list-pagination > span:first-of-type { display:none; }
+      .paged-table .list-pagination select { min-width:52px; padding:4px 2px; }
+      .paged-table .list-pagination .inline { padding:6px; font-size:12px; }
+    }
     .list-pagination { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:10px; }
     .list-pagination label { display:flex; align-items:center; gap:6px; margin:0; color:var(--muted); font-size:12px; font-weight:600; }
     .list-pagination select { width:auto; min-width:78px; min-height:34px; padding:6px 8px; }
@@ -383,7 +399,7 @@
     .training-history-scroll .history-name { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
     .training-history-scroll details summary { cursor:pointer; color:var(--muted); }
     .training-history-scroll button { padding:6px 8px; margin-top:6px; font-size:12px; }
-    .training-process-card { overflow:hidden; }
+    .training-process-card { overflow:clip; }
     .training-output-view[hidden] { display:none; }
     .training-output-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; margin-bottom:12px; }
     .training-output-heading h2 { margin:0; }
@@ -926,7 +942,7 @@ ${item.path}
         <div class="card">
           <div class="training-output-heading"><h2>传输任务</h2><div class="toolbar"><span id="transferTasksSummary" class="muted">等待加载</span><button class="inline secondary" type="button" onclick="loadTransferTasks()">刷新任务</button></div></div>
           <p class="muted">统一查看数据集、SFT / RLinf checkpoint、Rollout 产物的传输与删除任务。删除任务不显示字节传输进度。</p>
-          <div class="toolbar task-bulk-toolbar"><label style="margin:0; display:flex; align-items:center; gap:6px;"><input type="checkbox" class="task-select-all" data-task-scope="transfer" onchange="toggleTaskSelection('transfer', this.checked)" aria-label="全选当前页数据传输任务">全选本页</label><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('transfer')" disabled data-bulk-delete-scope="transfer">批量删除已选任务（<span data-selected-task-count>0</span>）</button><span class="muted">仅可选择已结束传输任务；不会删除数据集、checkpoint 或 Rollout 产物。</span></div><div class="table-wrap"><table><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="transfer" onchange="toggleTaskSelection('transfer', this.checked)" aria-label="全选当前页数据传输任务"></th><th>任务</th><th>方向 / 路径</th><th>进度</th><th>状态 / 详情</th><th>操作</th></tr></thead><tbody id="transferJobs"></tbody></table></div><div id="transferTasksPagination"></div>
+          <div class="toolbar task-bulk-toolbar"><label style="margin:0; display:flex; align-items:center; gap:6px;"><input type="checkbox" class="task-select-all" data-task-scope="transfer" onchange="toggleTaskSelection('transfer', this.checked)" aria-label="全选当前页数据传输任务">全选本页</label><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('transfer')" disabled data-bulk-delete-scope="transfer">批量删除已选任务（<span data-selected-task-count>0</span>）</button><span class="muted">仅可选择已结束传输任务；不会删除数据集、checkpoint 或 Rollout 产物。</span></div><div class="paged-table"><div class="table-wrap"><table><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="transfer" onchange="toggleTaskSelection('transfer', this.checked)" aria-label="全选当前页数据传输任务"></th><th>任务</th><th>方向 / 路径</th><th>进度</th><th>状态 / 详情</th><th>操作</th></tr></thead><tbody id="transferJobs"></tbody></table></div><div id="transferTasksPagination"></div></div>
         </div>
 <div class="card"><h3>任务日志</h3><pre id="transferLog">选择任务查看日志。</pre></div>
     </section>
@@ -941,7 +957,7 @@ ${item.path}
       <div class="grid">
         <div class="card half" data-pane="upload"><h2>上传数据集</h2><p>{{ "仿真数据上传执行：" if dashboard_profile == "simulation" else "真机采集机执行：" }}</p><pre id="uploadCommand">bin/bimanual-vla data-upload LEROBOT_OR_GUI_NPZ_DIR --name my_dataset --dataset-origin {{ upload_default_origin }} --server http://192.168.101.9:{{ server_port }} --token TOKEN --workers 4 --merge</pre><p class="muted">{{ "仿真 Dashboard 默认只接收并显示 --dataset-origin simulation 的数据；正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" if dashboard_profile == "simulation" else "仿真数据上传时仍使用 --dataset-origin simulation，其暂存目录与真机数据隔离，并且不会出现在实机 Dashboard 列表或训练/Policy 数据集选择器中。正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" }}</p></div>
         <div class="card half" data-pane="upload"><h2>格式与媒体说明</h2><div class="section-note">Dashboard 可识别单臂 7D / 10D、双臂 14D / 20D 和其他自定义维度，并显示所有 <code>dtype: video</code> / <code>dtype: image</code> 相机。{{ "这里只呈现仿真数据集；可从本页面统一提交 4×4090 本地训练/评测或 H100/H200 Slurm 训练/评测。" if dashboard_profile == "simulation" else "这里只呈现真机和未分类数据集；将来源标记为仿真后，该数据集会从 Dashboard 隐藏，但数据集 ID 和底层训练加载路径不会改变。" }}</div></div>
-        <div class="card" data-pane="list"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><input type="search" id="datasetSearch" placeholder="搜索数据集名称" aria-label="搜索数据集名称"><label style="margin:0" for="datasetOriginFilter">来源</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="table-wrap"><table class="dataset-table"><thead><tr><th>数据集</th><th>规模 / 训练准备</th><th>存储位置</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div>
+        <div class="card" data-pane="list"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><input type="search" id="datasetSearch" placeholder="搜索数据集名称" aria-label="搜索数据集名称"><label style="margin:0" for="datasetOriginFilter">来源</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="paged-table"><div class="table-wrap"><table class="dataset-table"><thead><tr><th>数据集</th><th>规模 / 训练准备</th><th>存储位置</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div></div>
         <div class="card" id="datasetTimingPanel" data-pane="list" hidden>
           <h2>时间对齐 · <span id="timingDatasetName"></span></h2>
           <p class="muted">检查相机、状态和动作的接收时间戳，按最近真实样本生成新数据集。原数据保留；低帧率图像不会复制成高帧率。缺少真实时间戳的数据不能自动修复。</p>
@@ -1101,7 +1117,7 @@ ${item.path}
             <span id="trainingTaskFilterSummary" class="muted">-</span>
           </div>
           <div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('training')" disabled data-bulk-delete-scope="training">删除选中历史及日志 / 指标（<span data-selected-task-count>0</span>）</button><span class="muted">仅限已结束任务；清理本次运行的日志、曲线和指标，保留模型及 Rollout 产物。</span></div>
-          <div class="table-wrap training-jobs-wrap"><table class="training-jobs-table"><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="training" onchange="toggleTaskSelection('training', this.checked)" aria-label="全选当前页训练历史任务"></th><th>任务 / PID</th><th>状态</th><th>参数</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><div id="trainingTasksPagination"></div>
+          <div class="paged-table"><div class="table-wrap training-jobs-wrap"><table class="training-jobs-table"><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="training" onchange="toggleTaskSelection('training', this.checked)" aria-label="全选当前页训练历史任务"></th><th>任务 / PID</th><th>状态</th><th>参数</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><div id="trainingTasksPagination"></div></div>
         </section>
 
         </div>
@@ -1140,13 +1156,13 @@ ${item.path}
             <div class="checkpoint-step-filter"><label>Step 范围</label><div class="toolbar"><input id="checkpointMinStep" type="number" min="0" placeholder="最小"><span class="muted">至</span><input id="checkpointMaxStep" type="number" min="0" placeholder="最大"></div></div>
           </div>
           <div class="toolbar checkpoint-toolbar"><button class="inline secondary" type="button" onclick="resetCheckpointFilters()">清空筛选</button><button class="inline danger" type="button" onclick="batchDeleteSelectedCheckpoints()" disabled data-bulk-delete-checkpoint-scope="training">批量删除已选 checkpoint（<span data-selected-checkpoint-count>0</span>）</button></div>
-          <div class="table-wrap"><table><thead><tr><th class="checkpoint-selection-cell"><input type="checkbox" class="checkpoint-select-all" data-checkpoint-scope="training" onchange="toggleCheckpointSelection('training', this.checked)" aria-label="全选当前页 checkpoint"></th><th>实验 / step</th><th>数据集</th><th>大小 / 时间</th></tr></thead><tbody id="checkpoints"></tbody></table></div><div id="checkpointsPagination"></div><div class="toolbar" style="margin-top:16px"><strong>拓展节点 Checkpoints</strong><button type="button" class="secondary" onclick="discoverCheckpointsNow()">读取所选节点 / 实验</button><span id="remoteCheckpointStatus" class="muted"></span></div>
+          <div class="paged-table"><div class="table-wrap"><table><thead><tr><th class="checkpoint-selection-cell"><input type="checkbox" class="checkpoint-select-all" data-checkpoint-scope="training" onchange="toggleCheckpointSelection('training', this.checked)" aria-label="全选当前页 checkpoint"></th><th>实验 / step</th><th>数据集</th><th>大小 / 时间</th></tr></thead><tbody id="checkpoints"></tbody></table></div><div id="checkpointsPagination"></div></div><div class="toolbar" style="margin-top:16px"><strong>拓展节点 Checkpoints</strong><button type="button" class="secondary" onclick="discoverCheckpointsNow()">读取所选节点 / 实验</button><span id="remoteCheckpointStatus" class="muted"></span></div>
           <div class="table-wrap"><table><thead><tr><th>位置</th><th>实验 / step</th><th>数据集 / 微调</th><th>操作</th></tr></thead><tbody id="remoteCheckpoints"></tbody></table></div>
         </section>
         <section class="card model-catalog-card" data-pane="models">
           <div class="training-output-heading"><div><h2>基础模型</h2><p class="muted">仅列出 π0.5_base、π0_base 等原始预训练权重。</p></div><span id="baseModelSummary" class="muted">等待模型数据。</span></div>
           <div class="checkpoint-filter-grid"><div><label for="baseModelSearch">模型 / 路径包含</label><input id="baseModelSearch" type="search" placeholder="搜索基础模型名称或路径"></div><div><label for="baseModelVariantFilter">模型系列</label><select id="baseModelVariantFilter"><option value="all">全部模型</option></select></div><div><label for="baseModelSourceFilter">资源类型</label><select id="baseModelSourceFilter"><option value="all">全部资源</option><option value="foundation">基础模型</option></select></div></div>
-          <div class="table-wrap"><table class="model-catalog-table"><thead><tr><th>名称</th><th>模型系列</th><th>资源类型</th><th>路径</th></tr></thead><tbody id="baseModels"></tbody></table></div><div id="baseModelsPagination"></div>
+          <div class="paged-table"><div class="table-wrap"><table class="model-catalog-table"><thead><tr><th>名称</th><th>模型系列</th><th>资源类型</th><th>路径</th></tr></thead><tbody id="baseModels"></tbody></table></div><div id="baseModelsPagination"></div></div>
         </section>
         <div class="card manual-eval-card" data-pane="eval" id="manualEvalCard">
           <h2>手动评测</h2>
@@ -1174,7 +1190,7 @@ ${item.path}
             <div class="training-output-heading"><div><h2>评测进程管理</h2><p class="muted">这里只显示 Eval 任务；Norm / Train 任务保留在上方训练进程表。</p></div><span id="evalTaskFilterSummary" class="muted">-</span></div>
             <div class="eval-task-filter-grid"><div><label for="evalExperimentFilter">实验名称包含</label><input id="evalExperimentFilter" type="search" placeholder="筛选 experiment / task name"></div><div><label for="evalTaskStateFilter">状态</label><select id="evalTaskStateFilter"><option value="all">全部状态</option><option value="running">运行中</option><option value="completed">已完成</option><option value="failed">失败</option><option value="skipped">已跳过</option></select></div></div>
             <div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('evaluation')" disabled data-bulk-delete-scope="evaluation">批量删除已选日志（<span data-selected-task-count>0</span>）</button></div>
-          <div class="table-wrap training-jobs-wrap"><table class="training-jobs-table"><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="evaluation" onchange="toggleTaskSelection('evaluation', this.checked)" aria-label="全选当前页评测历史任务"></th><th>任务 / PID</th><th>状态</th><th>参数</th><th>操作</th></tr></thead><tbody id="evalJobs"></tbody></table></div><div id="evaluationTasksPagination"></div>
+          <div class="paged-table"><div class="table-wrap training-jobs-wrap"><table class="training-jobs-table"><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="evaluation" onchange="toggleTaskSelection('evaluation', this.checked)" aria-label="全选当前页评测历史任务"></th><th>任务 / PID</th><th>状态</th><th>参数</th><th>操作</th></tr></thead><tbody id="evalJobs"></tbody></table></div><div id="evaluationTasksPagination"></div></div>
           </section>
           <section class="card evaluation-log-card" id="evalTaskLogCard">
             <div class="training-output-heading"><div><h2>评测任务日志</h2><p class="muted">从左侧评测进程点击“日志”，或提交手动评测后查看输出。</p></div><span id="evalLogSelection" class="pill">尚未选择评测任务</span></div>
@@ -1193,7 +1209,7 @@ ${item.path}
       </details>
 <p class="muted">仅列出 RLinf 训练产出的 checkpoint。</p>
       <div class="toolbar"><input id="rlinfModelQuery" type="search" aria-label="筛选 RLinf checkpoint" placeholder="实验 / 任务 / step" oninput="resetListPage('rlinfModels');renderRlinfModels()"><select id="rlinfModelNode" aria-label="Checkpoint 存放位置" onchange="resetListPage('rlinfModels');renderRlinfModels()"><option value="all">全部服务器 / 磁盘</option></select><button class="inline secondary" type="button" onclick="loadRlinfModels()">刷新 checkpoint</button></div>
-      <div class="table-wrap rlinf-model-table-wrap"><table class="rlinf-model-table"><thead><tr><th>实验 / 任务</th><th>Step</th><th>存放位置</th><th>大小</th><th>格式</th><th>详情</th></tr></thead><tbody id="rlinfModelRows"></tbody></table></div><div id="rlinfModelsPagination"></div></section>
+      <div class="paged-table"><div class="table-wrap rlinf-model-table-wrap"><table class="rlinf-model-table"><thead><tr><th>实验 / 任务</th><th>Step</th><th>存放位置</th><th>大小</th><th>格式</th><th>详情</th></tr></thead><tbody id="rlinfModelRows"></tbody></table></div><div id="rlinfModelsPagination"></div></div></section>
       <div class="module-heading"><div><h2>RLinf 训练监控 · GRPO / PPO</h2><p>对比 GRPO、PPO 及其 Lagrangian 版本的训练、固定集评测和 critic 指标。</p></div><div class="toolbar"><span id="rlinfRefreshTime" class="muted">尚未刷新</span><button class="inline secondary" type="button" onclick="loadRlinfRuns()">刷新曲线</button></div></div>
       <div class="grid rlinf-grid">
         <section class="card" data-pane="create"><h2>启动 RLinf 训练</h2><p id="rlinfLaunchHint" class="muted">提交配置由服务器端 profile 管理。</p>
@@ -1214,8 +1230,8 @@ ${item.path}
           <div class="training-output-heading"><div><h2>RLinf 训练进程 / 历史</h2><div class="toolbar"><select id="rlinfDiscoverySource"></select><button type="button" onclick="discoverRlinfNow()">发现新实验</button><span id="rlinfDiscoveryStatus" class="muted"></span></div><p class="muted">可多选不同算法、随机种子和硬件的运行记录进行对比。</p></div><span id="rlinfRunsSummary" class="muted">等待数据</span></div>
           <div class="toolbar"><input id="rlinfRunFilter" aria-label="筛选 RLinf 运行" placeholder="搜索运行名称、算法、目标或状态"><select id="rlinfAlgorithmFilter" aria-label="按算法筛选"><option value="">全部算法</option><option value="ppo-lag">PPO-Lag</option><option value="ppo">PPO</option><option value="grpo-lag">GRPO-Lag</option><option value="grpo">GRPO</option></select><select id="rlinfStateFilter" aria-label="按运行状态筛选" onchange="resetListPage('rlinfRuns');renderRlinfRuns()"><option value="all">全部状态（运行中置顶）</option><option value="active">运行中 / 排队中</option><option value="terminal">已结束</option></select><button type="button" class="inline secondary" onclick="document.getElementById('rlinfRunFilter').value='';document.getElementById('rlinfAlgorithmFilter').value='';document.getElementById('rlinfStateFilter').value='active';resetListPage('rlinfRuns');renderRlinfRuns()">查看运行中</button><button id="rlinfDeleteSelected" class="inline danger" type="button" onclick="deleteRlinfRuns([...rlinfDeleteSelection])" disabled>删除已选记录</button></div>
           <p class="muted">勾选“对比”可跨页比较曲线；“删除”清理已结束运行的历史、日志、曲线和指标；保留模型和 Rollout 产物。</p>
-          <div class="table-wrap process-table-scroll"><table><thead><tr><th>对比</th><th>目标 / 运行</th><th>状态 / 阶段</th><th>训练 / 更新 / 评测</th><th>评测 SR / 风险率</th><th>结果时间 / 同步时间</th><th><label><input id="rlinfDeletePage" type="checkbox" aria-label="选择本页可删除记录">删除</label></th><th>操作</th></tr></thead><tbody id="rlinfRuns"></tbody></table></div>
-          <div id="rlinfRunsPagination"></div>
+          <div class="paged-table"><div class="table-wrap process-table-scroll"><table><thead><tr><th>对比</th><th>目标 / 运行</th><th>状态 / 阶段</th><th>训练 / 更新 / 评测</th><th>评测 SR / 风险率</th><th>结果时间 / 同步时间</th><th><label><input id="rlinfDeletePage" type="checkbox" aria-label="选择本页可删除记录">删除</label></th><th>操作</th></tr></thead><tbody id="rlinfRuns"></tbody></table></div>
+          <div id="rlinfRunsPagination"></div></div>
           <div id="rlinfLogPanel" hidden><div class="toolbar"><strong id="rlinfLogTitle">训练日志</strong><button class="inline secondary" type="button" onclick="rlinfLogRunId ? loadRlinfRunLog(rlinfLogRunId) : loadRlinfLog(rlinfLogTaskId)">刷新日志</button><button class="inline secondary" type="button" onclick="document.getElementById('rlinfLogPanel').hidden = true">收起</button></div><pre id="rlinfLog"></pre></div>
           <div class="chart-toolbar"><div><label for="rlinfMetric">指标</label><select id="rlinfMetric"></select></div><div><label for="rlinfXAxis">横坐标</label><select id="rlinfXAxis"><option value="round">训练轮次（round）</option><option value="actor_updates">Actor updates</option></select></div><div><label for="rlinfCohort">评测集</label><select id="rlinfCohort"><option value="fixed_validation">固定验证集</option><option value="extra_development">补充开发集</option><option value="">未标注评测集</option></select></div></div>
           <p class="muted">训练 SR 来自当轮采集；评测 SR 仅在评测轮次更新。初始化风险排除后按有效轨迹计算 SR；实际 Actor 更新次数可能小于训练轮数。</p>
@@ -1238,7 +1254,7 @@ ${item.path}
           <p id="rlinfEvalHint" class="muted">请选择运行记录，加载可评测 checkpoint。</p>
           <div class="toolbar"><button id="rlinfEvalButton" type="submit" disabled>提交 rollout 评测</button><button class="inline secondary" type="button" onclick="loadRlinfCheckpoints()">刷新 checkpoint</button><button class="inline secondary" type="button" onclick="openRlinfVideos()">前往 Rollout 产物</button></div>
         </form>
-        <div class="table-wrap"><table><thead><tr><th>运行 / 评测任务</th><th>Checkpoint step</th><th>目标 / 状态</th><th>结果</th><th>视频</th><th>操作</th></tr></thead><tbody id="rlinfEvalTasks"></tbody></table></div><div id="rlinfEvalPagination"></div>
+        <div class="paged-table"><div class="table-wrap"><table><thead><tr><th>运行 / 评测任务</th><th>Checkpoint step</th><th>目标 / 状态</th><th>结果</th><th>视频</th><th>操作</th></tr></thead><tbody id="rlinfEvalTasks"></tbody></table></div><div id="rlinfEvalPagination"></div></div>
       </section>
     </section>
     <section id="module-eval-videos" class="dashboard-module" data-module="eval-videos" hidden>
@@ -1388,7 +1404,7 @@ ${item.path}
       <div class="module-heading"><div><h2>Policy 管理</h2><p>从 checkpoint 启动、切换、健康检测和实机执行授权。</p></div></div>
       <div class="grid policy-workspace">
         <div class="card third"><h2>新建 / 切换 Policy</h2><form id="policyForm" class="compact-submission"><label>操作对象</label><select name="replace_task_id" id="replacePolicy"><option value="">新建独立 Policy 进程</option></select><p id="replaceInfo" class="muted">留空会创建新进程。</p><label>训练所用数据集</label><select name="dataset_id" id="policyDataset" class="dataset-select"></select><div class="row"><div><label>机械臂侧</label><select name="arm_side" id="policyArm"><option value="right">right</option><option value="left">left</option><option value="both">both（双臂）</option></select></div><div><label>GPU ID</label><input name="gpu_ids" id="policyGpu" value="0"></div></div><label>Checkpoint</label><select name="checkpoint" id="checkpointSelect" required></select><input type="hidden" name="model_variant" id="policyModelVariant" value="pi05"><div id="checkpointInfo" class="muted">尚未发现匹配 checkpoint。</div><div class="row"><div><label>Policy port</label><input name="port" id="policyPort" type="number" value="8000"></div><div><label>服务端去噪步数</label><input name="denoising_steps" id="policyDenoisingSteps" type="number" min="1" max="50" step="1" value="5"></div></div><p class="muted">Prompt 与 RTC 运行参数由机械臂客户端配置；去噪步数可在下方运行中的 Policy 直接调整。</p><p><button id="policySubmit" type="submit">新建 Policy 进程</button></p><p class="warn">切换模型会断开旧 WebSocket，但不会自动开启动作执行。</p></form></div>
-        <div class="card two-third"><h2>Policy 进程</h2><p class="muted">动作执行由客户端 <code>--allow-execution</code> 控制，并要求 <code>action_horizon &gt;= 16</code> 和本地逐 20 Hz command 安全检查。异步客户端按所选固定频率或 chunk 步数触发推理，旧 chunk 在推理期间持续执行；新 chunk 到达后按实际延迟过期 prefix，再融合切换 generation。已结束的历史进程可删除记录和日志。</p><div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('policy')" disabled data-bulk-delete-scope="policy">批量删除已选日志（<span data-selected-task-count>0</span>）</button><span class="muted">仅可选择已结束 Policy；不会删除模型或其他输出。</span></div><div class="table-wrap"><table><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="policy" onchange="toggleTaskSelection('policy', this.checked)" aria-label="全选当前页 Policy 历史任务"></th><th>Policy / PID</th><th>进程与健康</th><th>GPU / 端口 / Schema</th><th>模型</th><th>客户端状态 / 延迟摘要</th><th>操作</th></tr></thead><tbody id="policies"></tbody></table></div><div id="policyTasksPagination"></div></div>
+        <div class="card two-third"><h2>Policy 进程</h2><p class="muted">动作执行由客户端 <code>--allow-execution</code> 控制，并要求 <code>action_horizon &gt;= 16</code> 和本地逐 20 Hz command 安全检查。异步客户端按所选固定频率或 chunk 步数触发推理，旧 chunk 在推理期间持续执行；新 chunk 到达后按实际延迟过期 prefix，再融合切换 generation。已结束的历史进程可删除记录和日志。</p><div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('policy')" disabled data-bulk-delete-scope="policy">批量删除已选日志（<span data-selected-task-count>0</span>）</button><span class="muted">仅可选择已结束 Policy；不会删除模型或其他输出。</span></div><div class="paged-table"><div class="table-wrap"><table><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="policy" onchange="toggleTaskSelection('policy', this.checked)" aria-label="全选当前页 Policy 历史任务"></th><th>Policy / PID</th><th>进程与健康</th><th>GPU / 端口 / Schema</th><th>模型</th><th>客户端状态 / 延迟摘要</th><th>操作</th></tr></thead><tbody id="policies"></tbody></table></div><div id="policyTasksPagination"></div></div></div>
         <div class="card" id="policyTaskLogCard"><h2>Policy 进程日志</h2><p class="muted">从 Policy 进程表点击“日志”查看最近输出。</p><pre id="policyTaskLog">尚未选择 Policy 进程。</pre></div>
         <div class="card"><h2>机械臂客户端命令</h2><p class="muted">以下只生成连接/设备示例；prompt 和 RTC 运行参数属于客户端。连接后以 telemetry 中的 client prompt/RTC 为准。</p><pre id="policyClientCommand">bin/bimanual-vla rtc-client --host 192.168.101.9 --port 8000 --hz 4 --arm-mode single --arm-side right --can can0 --cam-high-device /dev/video8 --cam-wrist-device /dev/video16</pre></div>
       </div>
@@ -1613,11 +1629,22 @@ function rerenderPaginatedList(key) {
   else if (key === 'rlinfEvaluations') renderRlinfEvaluations();
 }
 
+function showListPage(key) {
+  rerenderPaginatedList(key);
+  const section = document.querySelector(`[data-list-pagination="${key}"]`)?.closest('.paged-table');
+  if (!section) return;
+  section.querySelector('.table-wrap').scrollTop = 0;
+  const top = parseFloat(getComputedStyle(section).scrollMarginTop) || 0;
+  if (section.getBoundingClientRect().top < top) {
+    section.scrollIntoView({block:'start', behavior:'instant'});
+  }
+}
+
 function changeListPage(key, direction) {
   const state = listPageStates[key];
   if (!state) return;
   state.page += Number(direction) || 0;
-  rerenderPaginatedList(key);
+  showListPage(key);
 }
 
 function setListPageSize(key, value) {
@@ -1627,7 +1654,7 @@ function setListPageSize(key, value) {
   if (!LIST_PAGE_SIZE_OPTIONS.includes(pageSize)) return;
   state.pageSize = pageSize;
   state.page = 1;
-  rerenderPaginatedList(key);
+  showListPage(key);
 }
 
 function scheduleEvalVideoRefresh() {
