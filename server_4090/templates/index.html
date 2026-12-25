@@ -1520,6 +1520,24 @@ ${item.path}
     <section id="module-policy" class="dashboard-module" data-module="policy" hidden>
       <div class="module-heading"><div><h2>Policy 管理</h2><p>从 checkpoint 启动、切换、健康检测和实机执行授权。</p></div></div>
       <div class="grid policy-workspace">
+        {% if enable_policy and dashboard_profile == "real" %}
+        <div class="card" id="ruaPanel">
+          <h2>Fast-RUA · 多模态推理</h2>
+          <p class="muted">独立运行于本机 GPU，提供工具调用和图像理解。SAM3 在机器人工作站运行。</p>
+          <div class="toolbar">
+            <label for="ruaModel">模型</label>
+            <select id="ruaModel"><option value="4B">Fast-RUA-4B-SFT</option><option value="9B">Fast-RUA-9B-SFT</option></select>
+            <label for="ruaGPU">设备</label><select id="ruaGPU"><option value="">读取中…</option></select>
+            <button type="button" id="ruaRefresh" class="secondary">刷新</button>
+            <button type="button" id="ruaDownload" class="secondary" disabled>下载权重</button>
+            <button type="button" id="ruaStart" disabled>启动</button>
+            <button type="button" id="ruaStop" class="danger" disabled>停止 RUA</button>
+          </div>
+          <p id="ruaStatus" role="status"></p>
+          <p id="ruaError" class="warn" role="alert" hidden></p>
+          <details id="ruaDetails"><summary>服务日志</summary><pre id="ruaLogs" style="max-height:260px;overflow:auto"></pre></details>
+        </div>
+        {% endif %}
         <div class="card third"><h2>新建 / 切换 Policy</h2><form id="policyForm" class="compact-submission"><label>操作对象</label><select name="replace_task_id" id="replacePolicy"><option value="">新建独立 Policy 进程</option></select><p id="replaceInfo" class="muted">留空会创建新进程。</p><label>训练所用数据集</label><select name="dataset_id" id="policyDataset" class="dataset-select"></select><div class="row"><div><label>机械臂侧</label><select name="arm_side" id="policyArm"><option value="right">right</option><option value="left">left</option><option value="both">both（双臂）</option></select></div><div><label>GPU ID</label><input name="gpu_ids" id="policyGpu" value="0"></div></div><label>Checkpoint</label><select name="checkpoint" id="checkpointSelect" required></select><input type="hidden" name="model_variant" id="policyModelVariant" value="pi05"><div id="checkpointInfo" class="muted">尚未发现匹配 checkpoint。</div><div class="row"><div><label>Policy port</label><input name="port" id="policyPort" type="number" value="8000"></div><div><label>服务端去噪步数</label><input name="denoising_steps" id="policyDenoisingSteps" type="number" min="1" max="50" step="1" value="5"></div></div><p class="muted">Prompt 与 RTC 运行参数由机械臂客户端配置；去噪步数可在下方运行中的 Policy 直接调整。</p><p><button id="policySubmit" type="submit">新建 Policy 进程</button></p><p class="warn">切换模型会断开旧 WebSocket，但不会自动开启动作执行。</p></form></div>
         <div class="card two-third"><h2>Policy 进程</h2><p class="muted">动作执行由客户端 <code>--allow-execution</code> 控制，并要求 <code>action_horizon &gt;= 16</code> 和本地逐 20 Hz command 安全检查。异步客户端按所选固定频率或 chunk 步数触发推理，旧 chunk 在推理期间持续执行；新 chunk 到达后按实际延迟过期 prefix，再融合切换 generation。已结束的历史进程可删除记录和日志。</p><div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('policy')" disabled data-bulk-delete-scope="policy">批量删除已选日志（<span data-selected-task-count>0</span>）</button><span class="muted">仅可选择已结束 Policy；不会删除模型或其他输出。</span></div><div class="paged-table"><div class="table-wrap"><table><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="policy" onchange="toggleTaskSelection('policy', this.checked)" aria-label="全选当前页 Policy 历史任务"></th><th>Policy / PID</th><th>进程与健康</th><th>GPU / 端口 / Schema</th><th>模型</th><th>客户端状态 / 延迟摘要</th><th>操作</th></tr></thead><tbody id="policies"></tbody></table></div><div id="policyTasksPagination"></div></div></div>
         <div class="card" id="policyTaskLogCard"><h2>Policy 进程日志</h2><p class="muted">从 Policy 进程表点击“日志”查看最近输出。</p><pre id="policyTaskLog">尚未选择 Policy 进程。</pre></div>
@@ -8686,4 +8704,64 @@ if (tokenInput.value) {
 setInterval(() => { if (tokenInput.value) refreshAll(); }, 8000);
 setInterval(refreshObservation, 1500);
 
+function setupRua() {
+  const panel = document.getElementById('ruaPanel');
+  if (!panel) return;
+  const el = name => document.getElementById('rua'+name);
+  let snapshot, busy = false;
+  function draw() {
+    if (!snapshot) return;
+    const {environment, models, state, model, gpus} = snapshot;
+    const entry = models[el('Model').value];
+    const gpu = gpus.find(item => String(item.index) === el('GPU').value);
+    const enough = gpu && gpu.free >= entry.min_free_mib;
+    const weight = entry.ready ? '权重已校验' : entry.downloading ? '下载与校验 '+entry.percent+'%' : entry.percent ? '待续传或校验 '+entry.percent+'%' : '未下载';
+    const status = {stopped:'已停止',starting:'正在启动',ready:'运行中'}[state];
+    el('Status').textContent = [environment?'环境已安装':'缺少 rua_serve 环境', weight,
+      (model || '服务')+' '+status, (enough?'':'显存不足，')+'需空闲 '+entry.min_free_mib+' MiB'].join(' · ');
+    el('Download').disabled = busy || !environment || entry.ready || entry.downloading;
+    el('Start').disabled = busy || !environment || !entry.ready || !enough || state !== 'stopped';
+    el('Stop').disabled = busy || state === 'stopped';
+  }
+  async function update(action) {
+    if (busy) return;
+    busy = true;
+    draw();
+    const previous = el('GPU').value;
+    try {
+      if (action) {
+        await api('/api/rua/'+action, {method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({model:el('Model').value, gpu:Number(previous)})});
+      }
+      snapshot = await api('/api/rua/status');
+      const devices = snapshot.gpus.sort((a,b)=>b.free-a.free);
+      el('GPU').replaceChildren(...devices.map(g=>new Option('GPU '+g.index+' · '+g.free+' MiB 可用', g.index)));
+      if (devices.some(g=>String(g.index)===previous)) el('GPU').value=previous;
+      if (el('Details').open) el('Logs').textContent=(await api('/api/rua/logs')).log || '暂无日志';
+      if (action || el('Error').dataset.action !== 'true') el('Error').hidden=true;
+    } catch (error) {
+      el('Error').textContent=error.message;
+      el('Error').dataset.action=String(Boolean(action));
+      el('Error').hidden=false;
+    } finally {
+      busy=false;
+      draw();
+    }
+  }
+  for (const key of ['Start','Download','Stop']) {
+    el(key).onclick=()=>{
+      if (key==='Stop' && !confirm('停止当前 Fast-RUA 推理服务？')) return;
+      update(key.toLowerCase());
+    };
+  }
+  el('Refresh').onclick=()=>{el('Error').hidden=true; update();};
+  el('Model').onchange=el('GPU').onchange=draw;
+  el('Details').ontoggle=()=>{if(el('Details').open) update();};
+  const section=panel.closest('section');
+  const refresh=()=>{if(!section.hidden && !document.hidden) update();};
+  new MutationObserver(refresh).observe(section,{attributes:true,attributeFilter:['hidden']});
+  setInterval(refresh, 8000);
+  refresh();
+}
+setupRua();
 </script></body></html>

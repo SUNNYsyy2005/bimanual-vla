@@ -21,6 +21,7 @@ rsync -av --relative --exclude='__pycache__/' --exclude='*.py[cod]' \
   "$LOCAL_ROOT/./server_4090/bimanual-vla-dashboard.service" \
   "$LOCAL_ROOT/./server_4090/bimanual-vla-sim-dashboard.service" \
   "$LOCAL_ROOT/./server_4090/start_server.sh" \
+  "$LOCAL_ROOT/./server_4090/setup_rua.sh" \
   "$LOCAL_ROOT/./server_4090/stop_server.sh" \
   "$LOCAL_ROOT/./server_4090/templates/index.html" \
   "$LOCAL_ROOT/./server_4090/README.md" \

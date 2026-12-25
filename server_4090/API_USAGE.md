@@ -1588,3 +1588,55 @@ RLinf 模型的 `backend` 为 `rlinf`。节点和路径以列表为准。远端�
 发起 GET，按流保存响应。不要把令牌放进 URL。单文件保持原格式，目录返回未压缩
 的 `.tar`，保留顶层目录名。仅允许管理员在工作区 `model-download-links.json` 中核实并登记了目标路径、设备号和 inode 的模型文件链接。未登记的链接和特殊文件会阻止导出。排除的未完成文件会列在包内 `DOWNLOAD_EXCLUSIONS.txt`。
 下载中断后重新申请。写入中的目录没有快照保证。
+
+## Fast-RUA 推理服务
+
+在实机 Dashboard 的 **Policy 管理 → Fast-RUA** 中选择模型和本机 GPU。仅在
+`dashboard_profile=real` 且启用 Policy 时注册。RUA 与 π0.5 分开管理，
+停止 RUA 仅操作本用户的 `bimanual-rua-vllm.service`。SAM3 保留在机器人工作站。
+接口返回模型生成的内容和工具调用，Dashboard 不执行生成的代码或控制机械臂。
+
+### 环境与模型
+
+仅在独立 4090 主机的项目根目录执行下列命令。要求用户级 systemd、Conda、
+curl 和可用的 NVIDIA 驱动。省略末尾的 4B 可仅安装环境，再通过页面下载权重。
+
+```bash
+bash server_4090/setup_rua.sh 4B
+```
+
+- 环境位于 `~/miniconda3/envs/rua_serve`，使用 Python 3.12 和 vLLM 0.19.0。
+- 模型存储在 `~/rua-dashboard/models/Fast-RUA-{4B,9B}-SFT`。通过 HF 镜像下载固定版本的
+  [4B](https://huggingface.co/Haodong082399/Fast-RUA-4B-SFT) 或
+  [9B](https://huggingface.co/Haodong082399/Fast-RUA-9B-SFT)，校验 safetensors 的 SHA256。
+  断点续传可重新执行同一命令。校验失败的文件移到 `model.safetensors.invalid`。
+- 单实例 BF16，最大上下文 8192，单并发，最多 3 张图，每张上限 524288 像素。
+  4B 和 9B 启动前分别检查 19456 和 23552 MiB 空闲显存。这是预检阈值，
+  其他进程在启动期间增加占用仍可能使加载失败。9B 在 24 GiB 上需单独验证。
+- vLLM 仅监听 `127.0.0.1:18301`。运行日志可用
+  `journalctl --user -u bimanual-rua-vllm.service -n 60` 查看。服务不会随主机重启自动恢复。
+
+### 鉴权接口
+
+使用现有 Dashboard Bearer 鉴权，POST 请求发送 JSON。不要在 URL 中传令牌。
+
+| 方法与路径 | 请求及用途 |
+| --- | --- |
+| GET /api/rua/status | 环境、GPU、模型下载百分比与校验状态、当前服务状态 |
+| POST /api/rua/download | `{"model":"4B"}` 或 `{"model":"9B"}` |
+| POST /api/rua/start | `{"model":"4B","gpu":0}`，使用 status 返回的实际 GPU 编号 |
+| POST /api/rua/stop | `{}`，异步停止当前 RUA 实例 |
+| GET /api/rua/logs | 最近 60 行服务和下载日志 |
+| POST /api/rua/v1/chat/completions | OpenAI 格式，支持 tools、tool_choice、流式 SSE 与非流式响应 |
+
+启动返回 HTTP 202 后轮询 status，直到 state 为 ready。Fast-RUA 客户端的
+`base_url` 设为实机 Dashboard 地址加 `/api/rua/v1`，`api_key` 运行时读取 Dashboard 令牌，
+`model` 使用 status 返回的值，例如 `Fast-RUA-4B-SFT`。聊天请求上限 12 MiB，
+图像只允许内嵌 PNG/JPEG 数据 URL。请求示例：
+
+```json
+{"model":"Fast-RUA-4B-SFT","messages":[{"role":"user","content":"Describe the next observation you need."}],"max_tokens":128,"stream":false}
+```
+
+服务处于 stopped 时检查日志。若 18301 已占用，查明进程归属后另行处理。
+部署到已有工作站前，核对线上 app.py 和 templates/index.html，保留其本地改动。

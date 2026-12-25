@@ -4280,6 +4280,9 @@ def create_app(config_path: Path) -> Flask:
     login_user = os.environ.get("BIMANUAL_VLA_LOGIN_USER", "")
     login_password = os.environ.get("BIMANUAL_VLA_LOGIN_PASSWORD", "")
     app = Flask(__name__, template_folder=str(APP_DIR / "templates"))
+    if config.get("enable_policy", True) and config.get("dashboard_profile", "real") == "real":
+        from server_4090.rua_service import api as rua_api
+        app.register_blueprint(rua_api)
     from server_4090.json_response import FiniteJSONProvider
     app.json = FiniteJSONProvider(app)
     dashboard_template_path = APP_DIR / "templates" / "index.html"
