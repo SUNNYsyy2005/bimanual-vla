@@ -511,6 +511,121 @@
       .card { padding-top:14px; }
       #message { top:8px; }
     }
+    /* Workspace navigation and focused views */
+    :root { --rail:216px; --nav-height:70px; }
+    body.rail-small { --rail:68px; }
+    .top-shell { z-index:60; }
+    .topbar { max-width:none; padding:12px 26px 12px 16px; }
+    .brand { gap:10px; }
+    .brand h1 { font-size:16px; }
+    #railToggle { width:34px; min-height:34px; display:grid; place-items:center; padding:0; background:transparent; color:var(--muted); border:none; }
+    #railToggle:hover { background:var(--surface-inset); color:var(--heading); }
+    #moduleNav { position:fixed; inset:var(--nav-height) auto 0 0; width:var(--rail); z-index:49; flex-direction:column; gap:5px; padding:24px 12px 16px; background:var(--card); border-right:1px solid var(--line-soft); overflow:auto; }
+    #moduleNav .nav-button { justify-content:flex-start; border-radius:8px; padding:12px; width:100%; gap:12px; color:var(--muted); font-size:14px; box-shadow:none; white-space:nowrap; }
+    #moduleNav .nav-button:hover { background:var(--surface-inset); color:var(--heading); }
+    #moduleNav .nav-button.active { background:color-mix(in srgb,var(--green) 11%,transparent); color:var(--green); font-weight:700; }
+    #moduleNav svg { flex:none; width:19px; height:19px; }
+    #moduleNav .nav-count { margin-left:auto; }
+    #moduleNav [data-module="settings"] { margin-top:auto; }
+    #navSettingsCount { display:none; }
+    .rail-small #moduleNav :is(.nav-count,.nav-label) { display:none; }
+    body { padding-left:var(--rail); }
+    .top-shell { margin-left:calc(-1 * var(--rail)); }
+    main { padding:26px clamp(22px,2.5vw,44px) 64px; }
+    [data-pane].pane-hidden,[data-stage].stage-hidden { display:none !important; }
+    .workspace-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }
+    .workspace-heading h2 { margin:0; font-size:25px; }
+    .workspace-heading button { width:auto; min-height:36px; padding:7px 16px; }
+    .workspace-tabs,.step-tabs { display:flex; gap:24px; overflow-x:auto; scrollbar-width:thin; border-bottom:1px solid var(--line); margin-bottom:20px; }
+    .workspace-tabs button,.step-tabs button { flex:none; width:auto; border:0; border-radius:0; background:none; padding:10px 1px; font-weight:550; color:var(--muted); }
+    .workspace-tabs button:hover,.step-tabs button:hover { color:var(--heading); transform:none; }
+    :is(.workspace-tabs,.step-tabs) button[aria-pressed="true"] { color:var(--green); box-shadow:inset 0 -2px currentColor; }
+    .workspace-tabs + .card,.dashboard-module .card[data-pane],.training-workspace .card,.evaluation-workspace .card { padding-top:0; border-top:0; }
+    #module-training .training-workspace { grid-template-columns:minmax(340px, .92fr) minmax(0,1.48fr); gap:clamp(20px,2.6vw,48px); }
+    #module-training .training-workspace .training-process-card { min-width:0; }
+    .training-process-card > h2 { margin:0; }
+    .discovery { margin:12px 0; color:var(--muted); font-size:13px; }
+    .discovery summary { cursor:pointer; }
+    .discovery select { width:auto; max-width:100%; }
+    .training-process-card .task-filter-toolbar { gap:7px; display:grid; grid-template-columns:1fr 1fr; }
+    .training-process-card .task-filter-toolbar > label { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden; }
+    .training-process-card .task-filter-toolbar :is(select,input) { width:100%; min-width:0; min-height:34px; font-size:13px; padding:7px; }
+    #trainingTaskSearch,#trainingTaskFilterSummary { grid-column:1/-1; }
+    #jobs tr[data-job] { display:grid; grid-template-columns:22px minmax(0,1fr) auto; gap:6px 8px; align-items:center; padding:12px 8px; border-bottom:1px solid var(--line-soft); cursor:pointer; }
+    #jobs tr[data-job]:hover { background:var(--table-row-hover); }
+    #jobs tr[data-job].selected-job { background:color-mix(in srgb,var(--green) 8%,transparent); box-shadow:inset 3px 0 var(--green); }
+    #jobs tr[data-job] td { display:block; width:auto!important; min-width:0!important; padding:0; border:0; background:none; }
+    #jobs tr[data-job] td:nth-child(2) { overflow:hidden; }
+    #jobs tr[data-job] td:nth-child(3) { max-width:116px; font-size:12px; }
+    #jobs tr[data-job] td:nth-child(n+4) { grid-column:2/-1; }
+    #jobs .job-title { width:100%; display:block; padding:0; min-height:22px; text-align:left; color:var(--heading); text-overflow:ellipsis; overflow:hidden; white-space:nowrap; background:transparent; border:0; }
+    #jobs .job-title:hover { color:var(--green); }
+    #jobs details summary { cursor:pointer; color:var(--muted); }
+    #jobs td:last-child button.inline { font-size:12px; min-height:24px; padding:3px 5px; margin:1px 6px 1px 0; border:none; background:none; color:var(--code); }
+    #jobs td:last-child button.danger { color:var(--red); }
+    #jobs td:last-child button:hover { text-decoration:underline; }
+    .training-process-card .training-jobs-table,.training-process-card :is(tbody,thead) { display:block; }
+    .training-process-card thead tr { display:flex; align-items:center; }
+    .training-process-card thead th:not(:first-child) { display:none; }
+    .training-process-card thead th:first-child { display:flex; align-items:center; gap:8px; width:100%; padding:6px 10px; }
+    .training-process-card thead th:first-child::after { content:"全选可删除任务"; font-size:12px; font-weight:500; }
+    .training-process-card .training-jobs-wrap { max-height:clamp(320px,52vh,720px); }
+    .training-output-card .chart-toolbar { display:block; }
+    .training-output-card { scroll-margin-top:calc(var(--nav-height) + 12px); }
+    #module-training [data-pane="create"],#module-rlinf .rlinf-grid > [data-pane] { grid-column:1/-1; }
+    #module-training [data-pane="create"],#module-rlinf [data-pane="create"] { width:100%; max-width:980px; }
+    #module-rlinf [data-pane="create"] { max-width:780px; }
+    .step-tabs { gap:20px; margin:0 0 18px; }
+    .step-actions { display:flex; gap:12px; margin-top:18px; }
+    .step-actions button { width:auto; }
+    .step-actions button[hidden] { display:none; }
+    #module-training[data-current="history"] > .grid,#module-datasets[data-current="storage"] > .grid,#module-rlinf:is([data-current="models"],[data-current="eval"]) .rlinf-grid { display:none; }
+    @media(max-width:1160px) {
+      :root { --rail:184px; }
+      #moduleNav { padding-inline:8px; }
+      #moduleNav .nav-button { gap:8px; }
+      #module-training .training-workspace { grid-template-columns:minmax(300px, .9fr) minmax(0,1.2fr); gap:18px; }
+    }
+    @media(max-width:960px) {
+      body,body.rail-small { --rail:0px; }
+      #railToggle { display:none; }
+      #moduleNav { position:sticky; top:var(--bar-height); width:100%; flex-direction:row; gap:6px; padding:5px 12px; border:0; border-bottom:1px solid var(--line); }
+      #moduleNav .nav-button { width:auto; padding:8px 10px; min-height:34px; font-size:13px; }
+      #moduleNav svg { display:none; }
+      .rail-small #moduleNav .nav-label { display:inline; }
+      #module-training .training-workspace { grid-template-columns:1fr; }
+      .training-process-card .training-jobs-wrap { max-height:340px; }
+      .topbar { padding:10px 14px; flex-wrap:wrap; }
+    }
+    @media(max-width:760px) {
+      #moduleNav { top:0; }
+      .workspace-heading h2 { font-size:21px; }
+      .workspace-tabs,.step-tabs { gap:17px; }
+      main { padding:18px 14px 48px; }
+      #message { top:48px; }
+    }
+    .training-process-card .task-bulk-toolbar:has(button:disabled) { display:none; }
+    .training-process-card .task-bulk-toolbar { margin:6px 0; font-size:12px; }
+    .training-process-card thead th:first-child input { margin:0; }
+    #trainingTaskFilterSummary { font-size:12px; margin-bottom:6px; }
+    .training-process-card .task-filter-toolbar input#trainingTaskSearch { width:100%; max-width:none; }
+    #module-training .card[data-pane="create"] summary { cursor:pointer; color:var(--code); }
+    #module-training .card[data-pane="create"] details[open] > summary { margin-bottom:15px; }
+    #module-datasets [data-pane="list"] > .toolbar { margin:0 0 14px; }
+    #datasetSearch { flex:1 1 170px; max-width:340px; }
+    #datasets .dataset-actions { min-width:126px; }
+    #datasets .dataset-actions summary { cursor:pointer; margin:6px 0; color:var(--muted); }
+    #datasets .dataset-actions select { display:block; margin:6px 0; }
+    #datasets .dataset-actions button.inline { margin:2px 4px 2px 0; font-size:12px; min-height:30px; padding:5px 9px; }
+    #datasets .dataset-actions .secondary { background:transparent; color:var(--code); border-color:transparent; }
+    #datasets .dataset-actions .secondary:hover { background:var(--surface-inset); }
+    .activity-row button.activity-link { padding:0; min-height:0; color:inherit; background:none; text-align:left; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; border:0; }
+    .activity-row button.activity-link:hover { color:var(--green); text-decoration:underline; }
+    @media(max-width:760px) {
+      .training-process-card .task-filter-toolbar input#trainingTaskSearch { min-width:0; }
+      .workspace-heading button { padding:6px 10px; }
+      .step-tabs { gap:14px; font-size:13px; }
+    }
   </style>
   <script>
     (() => {
@@ -733,6 +848,7 @@ ${item.path}
   <div class="top-shell">
     <header class="topbar">
       <div class="brand">
+        <button type="button" id="railToggle" aria-label="切换侧边导航" aria-controls="moduleNav" aria-expanded="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
         <div class="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h4l5 12 5-12h4M3 18h3l2-5m13 5h-3l-2-5"/></svg></div>
         <div><h1>{{ dashboard_title }}</h1></div>
       </div>
@@ -743,6 +859,7 @@ ${item.path}
         <div class="toolbar theme-toolbar"><button id="themeToggle" class="inline secondary theme-toggle" type="button" aria-pressed="false" aria-label="切换主题"><span id="themeToggleIcon" class="theme-toggle-icon" aria-hidden="true">☾</span><span id="themeToggleLabel">亮色</span></button></div>
       </div>
     </header>
+  </div>
     <nav id="moduleNav" class="module-nav" aria-label="Dashboard modules">
       <button class="nav-button active" data-module="overview">总览 <span id="navOverviewCount" class="nav-count">-</span></button>
       <button class="nav-button" data-module="datasets">数据集 <span id="navDatasetCount" class="nav-count">-</span></button>
@@ -755,7 +872,6 @@ ${item.path}
       <button class="nav-button" data-module="settings">设置 <span id="navSettingsCount" class="nav-count">⚙</span></button>
 
     </nav>
-  </div>
 
   <dialog id="checkpointActionDialog" style="max-width:720px;width:90%;border-radius:12px;padding:24px">
     <h3 id="checkpointActionTitle"></h3><p id="checkpointActionPath" style="overflow-wrap:anywhere"></p><p id="checkpointActionHint"></p>
@@ -796,17 +912,17 @@ ${item.path}
     </section>
 
     <section id="module-datasets" class="dashboard-module" data-module="datasets" hidden>
-      <div class="card" style="margin-bottom:16px"><h3>数据集存放位置</h3>
+      <div class="card" data-pane="storage"><h3>数据集存放位置</h3>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
         <div class="toolbar"><select id="storageNode-datasets"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-datasets"><option value="dataset">数据集</option></select><input id="storageQuery-datasets" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('datasets','datasets',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('datasets')">刷新所选来源</button></div>
         <div id="storageStatus-datasets" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-datasets"></div><div id="storagePages-datasets" class="toolbar"></div>
       </div>
       <div class="module-heading"><div><h2>{{ "仿真数据集管理" if dashboard_profile == "simulation" else "真机数据集管理" }}</h2><p>{{ "上传、检查、编辑仿真 Episode，并独立预览每一路相机媒体。" if dashboard_profile == "simulation" else "上传、检查、编辑真机 Episode，并独立预览每一路相机媒体；仿真数据集不会在 Dashboard 中显示。" }}</p></div></div>
       <div class="grid">
-        <div class="card half"><h2>上传数据集</h2><p>{{ "仿真数据上传执行：" if dashboard_profile == "simulation" else "真机采集机执行：" }}</p><pre id="uploadCommand">bin/bimanual-vla data-upload LEROBOT_OR_GUI_NPZ_DIR --name my_dataset --dataset-origin {{ upload_default_origin }} --server http://192.168.101.9:{{ server_port }} --token TOKEN --workers 4 --merge</pre><p class="muted">{{ "仿真 Dashboard 默认只接收并显示 --dataset-origin simulation 的数据；正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" if dashboard_profile == "simulation" else "仿真数据上传时仍使用 --dataset-origin simulation，其暂存目录与真机数据隔离，并且不会出现在实机 Dashboard 列表或训练/Policy 数据集选择器中。正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" }}</p></div>
-        <div class="card half"><h2>格式与媒体说明</h2><div class="section-note">Dashboard 可识别单臂 7D / 10D、双臂 14D / 20D 和其他自定义维度，并显示所有 <code>dtype: video</code> / <code>dtype: image</code> 相机。{{ "这里只呈现仿真数据集；可从本页面统一提交 4×4090 本地训练/评测或 H100/H200 Slurm 训练/评测。" if dashboard_profile == "simulation" else "这里只呈现真机和未分类数据集；将来源标记为仿真后，该数据集会从 Dashboard 隐藏，但数据集 ID 和底层训练加载路径不会改变。" }}</div></div>
-        <div class="card"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><label style="margin:0">来源筛选</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="table-wrap"><table class="dataset-table"><thead><tr><th>ID / 来源</th><th>位置 / 同步</th><th>规模</th><th>Schema / 相机</th><th>动作语义</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div>
-        <div class="card" id="datasetTimingPanel" hidden>
+        <div class="card half" data-pane="upload"><h2>上传数据集</h2><p>{{ "仿真数据上传执行：" if dashboard_profile == "simulation" else "真机采集机执行：" }}</p><pre id="uploadCommand">bin/bimanual-vla data-upload LEROBOT_OR_GUI_NPZ_DIR --name my_dataset --dataset-origin {{ upload_default_origin }} --server http://192.168.101.9:{{ server_port }} --token TOKEN --workers 4 --merge</pre><p class="muted">{{ "仿真 Dashboard 默认只接收并显示 --dataset-origin simulation 的数据；正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" if dashboard_profile == "simulation" else "仿真数据上传时仍使用 --dataset-origin simulation，其暂存目录与真机数据隔离，并且不会出现在实机 Dashboard 列表或训练/Policy 数据集选择器中。正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" }}</p></div>
+        <div class="card half" data-pane="upload"><h2>格式与媒体说明</h2><div class="section-note">Dashboard 可识别单臂 7D / 10D、双臂 14D / 20D 和其他自定义维度，并显示所有 <code>dtype: video</code> / <code>dtype: image</code> 相机。{{ "这里只呈现仿真数据集；可从本页面统一提交 4×4090 本地训练/评测或 H100/H200 Slurm 训练/评测。" if dashboard_profile == "simulation" else "这里只呈现真机和未分类数据集；将来源标记为仿真后，该数据集会从 Dashboard 隐藏，但数据集 ID 和底层训练加载路径不会改变。" }}</div></div>
+        <div class="card" data-pane="list"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><input type="search" id="datasetSearch" placeholder="搜索数据集名称" aria-label="搜索数据集名称"><label style="margin:0" for="datasetOriginFilter">来源</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="table-wrap"><table class="dataset-table"><thead><tr><th>ID / 来源</th><th>位置 / 同步</th><th>规模</th><th>Schema / 相机</th><th>动作语义</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div>
+        <div class="card" id="datasetTimingPanel" data-pane="list" hidden>
           <h2>时间对齐 · <span id="timingDatasetName"></span></h2>
           <p class="muted">检查相机、状态和动作的接收时间戳，按最近真实样本生成新数据集。原数据保留；低帧率图像不会复制成高帧率。缺少真实时间戳的数据不能自动修复。</p>
           <div id="timingOptions" class="toolbar">
@@ -820,7 +936,7 @@ ${item.path}
           <div id="timingReport" class="table-wrap"></div>
           <details><summary onclick="loadTimingJobs()">最近的时间对齐任务（关闭页面后继续执行）</summary><div id="timingJobs"></div></details>
         </div>
-        <div class="card">
+        <div class="card" data-pane="editor">
           <h2>Episode 级数据集编辑与相机预览</h2>
           <p class="muted">参数编辑不修改 state/action/图像帧；合并、删除或编辑会先构造临时数据集并校验，成功后原子替换。已有 norm stats 将失效。</p>
           <div class="row3"><div><label>目标数据集</label><select id="editorDataset"></select></div><div><label>合并来源</label><select id="mergeSourceDataset"></select></div><div><label>&nbsp;</label><button type="button" id="mergeDatasetButton" onclick="mergeDatasetEpisodes()">增量合并到目标</button></div></div>
@@ -877,25 +993,25 @@ ${item.path}
     </section>
 
     <section id="module-training" class="dashboard-module" data-module="training" hidden>
-      <div class="card" style="margin-bottom:16px">
-        <h2>统一训练历史</h2><p class="muted">π0.5 SFT、RLinf 及其他后端共用运行清单；输出缺失和仅有指标镜像的历史会明确标记。</p>
-        <div class="toolbar"><select id="artifactRunBackendFilter" style="width:auto" onchange="loadArtifactRuns()"><option value="all">全部训练后端</option></select><input id="artifactRunQueryFilter" style="max-width:320px" placeholder="来源、任务、实验、运行或状态" oninput="renderArtifactRuns()"><button class="inline secondary" onclick="loadArtifactRuns()">刷新训练历史</button></div>
-        <div id="artifactRunSummary" class="muted"></div><div class="table-scroll"><table><thead><tr><th>来源 / 任务</th><th>实验 / 运行</th><th>训练类型</th><th>状态 / 产物</th><th>存放位置</th></tr></thead><tbody id="artifactRunRows"></tbody></table></div>
+      <div class="card training-history-card" data-pane="history">
+        <h2>已归档 SFT 训练历史</h2><p class="muted">按相同规则管理已归档运行；删除历史保留模型与 Rollout 产物。</p>
+        <div class="toolbar"><input id="artifactRunQueryFilter" style="max-width:320px" placeholder="来源、任务、实验、运行或状态" oninput="renderArtifactRuns()"><button class="inline secondary" onclick="loadArtifactRuns()">刷新训练历史</button></div>
+        <div id="artifactRunSummary" class="muted"></div><div class="table-wrap training-history-scroll" tabindex="0" aria-label="已归档 SFT 训练历史，可滚动"><table><thead><tr><th>来源 / 任务</th><th>实验 / 运行</th><th>训练类型</th><th>状态 / 产物</th><th>存放位置</th></tr></thead><tbody id="artifactRunRows"></tbody></table></div>
       </div>
       <div class="module-heading"><div><h2>训练中心</h2><p>归一化、LoRA 微调、训练进度和 loss 曲线。</p></div></div>
       <div class="grid">
-        <div class="card third">
-          <h2>1. 数据集归一化</h2><p class="muted">只统计数据集训练 split 的 state/actions；不读取模型权重数值。模型系列仅用于匹配动作序列与数据合同。</p>
+        <div class="card" data-pane="create">
+          <details><summary>单独计算数据集归一化统计</summary><p class="muted">只统计数据集训练 split 的 state/actions；不读取模型权重数值。模型系列仅用于匹配动作序列与数据合同。</p>
           <form id="normForm" class="compact-submission">
             <label>数据集</label><select name="dataset_id" class="dataset-select"></select>
             <div class="row"><div><label>模型系列</label><select name="model_variant" class="model-variant-select"><option value="pi05">π0.5</option><option value="pi0">π0</option></select></div><div><label>机械臂侧</label><select name="arm_side"><option value="right">right</option><option value="left">left</option><option value="both">both（双臂）</option></select></div></div>
             <div class="row"><div><label>Norm batch size</label><input name="batch_size" type="number" value="16" min="1"></div><div><label>Workers</label><input name="num_workers" type="number" value="2" min="1"></div></div><p class="muted">Norm batch size 只影响统计计算吞吐和显存/内存占用，不需要与训练 batch size 一致。</p>
             <div class="row"><div><label>测试集比例</label><input name="test_ratio" type="number" value="0.1" min="0" max="0.9" step="0.01"></div><div><label>划分种子</label><input name="split_seed" type="number" value="42" min="0"></div></div>
             <label>最多帧数（留空=全部训练集帧）</label><input name="max_frames" type="number" min="1"><p><button type="submit">提交 norm stats</button></p>
-          </form>
+          </form></details>
         </div>
-        <div class="card two-third">
-          <h2>2. 提交模型微调</h2>
+        <div class="card" data-pane="create">
+          <h2>模型微调</h2>
           <form id="trainForm" class="compact-submission">
             <div class="row"><div><label>数据集</label><select name="dataset_id" class="dataset-select"></select></div><div><label>实验名</label><input id="trainExperimentName" name="exp_name" list="trainExperimentOptions" required autocomplete="off" placeholder="选择已有实验或输入新名称"><datalist id="trainExperimentOptions"></datalist></div></div>
             <div class="toolbar weight-scene-toolbar"><label for="trainWeightScene">权重任务场景</label><select id="trainWeightScene" onchange="fillBaseModels(latestStatus?.base_models||[])"><option value="all">全部任务场景（含未标注）</option></select><button type="button" class="inline secondary" onclick="bindDatasetScene()">设置场景</button></div>
@@ -928,7 +1044,7 @@ ${item.path}
           <p class="muted">Checkpoint 存储目录为单一写入位置；“允许扫描 / 读取的 checkpoint 目录”支持多个只读来源，存储目录会自动包含在其中。</p>
         </div>
         {% if dashboard_profile != 'simulation' %}
-        <div class="card">
+        <div class="card" data-pane="create">
           <h2>ACT 双臂训练</h2>
           <form id="actTrainForm" class="compact-submission">
             <div class="row"><div><label>数据集</label><select name="dataset_id" class="dataset-select" required></select></div><div><label>实验名</label><input name="exp_name" required></div></div>
@@ -943,21 +1059,20 @@ ${item.path}
           <button type="button" class="inline secondary" onclick="loadActOptions()">刷新 ACT checkpoint</button>
         </div>
         {% endif %}
-        <div class="training-workspace">
+        <div class="training-workspace" data-pane="monitor">
         <div class="training-management-column">
         <section class="card training-process-card">
-          <h2>SFT 训练进程 / 历史</h2><select id="trainingDiscoveryTarget" class="execution-target-select"><option value="local_4090">4090 本地</option></select><button type="button" class="inline secondary" onclick="discoverTrainingNow()">发现新训练进程</button><span id="trainingDiscoveryStatus" class="muted"></span>
-          <p class="muted">这里只显示 Norm / Train 任务；点击“日志”或“曲线”会自动切换右侧内容。</p>
+          <h2>训练任务</h2><details class="discovery"><summary>发现其他训练进程</summary><select id="trainingDiscoveryTarget" class="execution-target-select"><option value="local_4090">4090 本地</option></select><button type="button" class="inline secondary" onclick="discoverTrainingNow()">发现新训练进程</button><span id="trainingDiscoveryStatus" class="muted"></span></details>
           <div class="toolbar task-filter-toolbar"><label for="trainingTaskSearch" style="margin:0">搜索</label><input id="trainingTaskSearch" type="search" placeholder="实验名 / 任务 ID / 状态" style="max-width:250px">
             <label style="margin:0">任务类型</label>
-            <select id="trainingTaskTypeFilter">
-              <option value="all">全部</option>
+            <select id="trainingTaskTypeFilter" aria-label="任务类型">
+              <option value="all">全部任务</option>
               <option value="train">Train</option>
               <option value="norm">Norm</option>
             </select>
             <label style="margin:0">训练曲线</label>
-            <select id="trainingMetricFilter">
-              <option value="all">全部</option>
+            <select id="trainingMetricFilter" aria-label="曲线筛选">
+              <option value="all">全部曲线</option>
               <option value="has_metrics">有指标曲线</option>
               <option value="no_metrics">无指标曲线</option>
               <option value="no_metrics_terminal">无指标曲线且已结束</option>
@@ -968,16 +1083,12 @@ ${item.path}
           <div class="toolbar task-bulk-toolbar"><button class="inline danger" type="button" onclick="batchDeleteSelectedTasks('training')" disabled data-bulk-delete-scope="training">删除选中历史及日志 / 指标（<span data-selected-task-count>0</span>）</button><span class="muted">仅限已结束任务；清理本次运行的日志、曲线和指标，保留模型及 Rollout 产物。</span></div>
           <div class="table-wrap training-jobs-wrap"><table class="training-jobs-table"><thead><tr><th class="task-selection-cell"><input type="checkbox" class="task-select-all" data-task-scope="training" onchange="toggleTaskSelection('training', this.checked)" aria-label="全选当前页训练历史任务"></th><th>任务 / PID</th><th>状态</th><th>参数</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><div id="trainingTasksPagination"></div>
         </section>
-      <div class="card training-history-card">
-        <h2>已归档 SFT 训练历史</h2><p class="muted">按相同规则管理已归档运行；删除历史保留模型与 Rollout 产物。</p>
-        <div class="toolbar"><input id="artifactRunQueryFilter" style="max-width:320px" placeholder="来源、任务、实验、运行或状态" oninput="renderArtifactRuns()"><button class="inline secondary" onclick="loadArtifactRuns()">刷新训练历史</button></div>
-        <div id="artifactRunSummary" class="muted"></div><div class="table-wrap training-history-scroll" tabindex="0" aria-label="已归档 SFT 训练历史，可滚动"><table><thead><tr><th>来源 / 任务</th><th>实验 / 运行</th><th>训练类型</th><th>状态 / 产物</th><th>存放位置</th></tr></thead><tbody id="artifactRunRows"></tbody></table></div>
-      </div>
+
         </div>
         <section id="trainingOutputCard" class="card training-output-card">
           <div class="training-output-tabs" role="tablist" aria-label="训练输出">
             <button type="button" class="active" data-training-view="metrics" role="tab" aria-selected="true" onclick="setTrainingOutputView('metrics')">训练曲线</button>
-            <button type="button" data-training-view="log" role="tab" aria-selected="false" onclick="setTrainingOutputView('log')">任务日志</button>
+            <button type="button" data-training-view="log" role="tab" aria-selected="false" onclick="openTrainingView('log',document.getElementById('trainingLogView').hidden ? document.getElementById('trainMetricsTask').value : selectedTaskLogs.training)">任务日志</button>
           </div>
           <section id="trainingMetricsView" class="training-output-view" data-training-view-panel="metrics" role="tabpanel">
             <div class="training-output-heading"><div><h2>训练指标曲线</h2><p class="muted">选择左侧 Train 任务或在下方下拉框切换实验。</p></div><button class="inline secondary" type="button" onclick="loadTrainingMetrics()">刷新曲线</button></div>
@@ -993,7 +1104,7 @@ ${item.path}
           </section>
         </section>
         </div>
-        <section class="card checkpoint-card">
+        <section class="card checkpoint-card" data-pane="models">
       <details class="rollout-storage-tools checkpoint-storage-tools"><summary>模型存放位置、传输与删除</summary>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
         <div class="toolbar"><select id="storageNode-training"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-training"><option value="model">训练模型 / checkpoint</option></select><input id="storageQuery-training" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('training','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('training')">刷新所选来源</button></div>
@@ -1012,12 +1123,12 @@ ${item.path}
           <div class="table-wrap"><table><thead><tr><th class="checkpoint-selection-cell"><input type="checkbox" class="checkpoint-select-all" data-checkpoint-scope="training" onchange="toggleCheckpointSelection('training', this.checked)" aria-label="全选当前页 checkpoint"></th><th>实验 / step</th><th>数据集</th><th>大小 / 时间</th></tr></thead><tbody id="checkpoints"></tbody></table></div><div id="checkpointsPagination"></div><div class="toolbar" style="margin-top:16px"><strong>拓展节点 Checkpoints</strong><button type="button" class="secondary" onclick="discoverCheckpointsNow()">读取所选节点 / 实验</button><span id="remoteCheckpointStatus" class="muted"></span></div>
           <div class="table-wrap"><table><thead><tr><th>位置</th><th>实验 / step</th><th>数据集 / 微调</th><th>操作</th></tr></thead><tbody id="remoteCheckpoints"></tbody></table></div>
         </section>
-        <section class="card model-catalog-card">
+        <section class="card model-catalog-card" data-pane="models">
           <div class="training-output-heading"><div><h2>基础模型</h2><p class="muted">仅列出 π0.5_base、π0_base 等原始预训练权重。</p></div><span id="baseModelSummary" class="muted">等待模型数据。</span></div>
           <div class="checkpoint-filter-grid"><div><label for="baseModelSearch">模型 / 路径包含</label><input id="baseModelSearch" type="search" placeholder="搜索基础模型名称或路径"></div><div><label for="baseModelVariantFilter">模型系列</label><select id="baseModelVariantFilter"><option value="all">全部模型</option></select></div><div><label for="baseModelSourceFilter">资源类型</label><select id="baseModelSourceFilter"><option value="all">全部资源</option><option value="foundation">基础模型</option></select></div></div>
           <div class="table-wrap"><table class="model-catalog-table"><thead><tr><th>名称</th><th>模型系列</th><th>资源类型</th><th>路径</th></tr></thead><tbody id="baseModels"></tbody></table></div><div id="baseModelsPagination"></div>
         </section>
-        <div class="card manual-eval-card" id="manualEvalCard">
+        <div class="card manual-eval-card" data-pane="eval" id="manualEvalCard">
           <h2>手动评测</h2>
           <p class="muted">用于仿真模型 held-out loss / 安全阈值评测；可选择 4×4090 本地或 H100/H200 Slurm 目标。H100/H200 通过 SSH 提交 sbatch，实际 GPU 工作在 Slurm 节点执行。</p>
           <form id="evalForm" class="manual-eval-form compact-submission">
@@ -1038,7 +1149,7 @@ ${item.path}
             <p><button type="submit">提交评测</button></p>
           </form>
         </div>
-        <div class="evaluation-workspace">
+        <div class="evaluation-workspace" data-pane="eval">
           <section class="card evaluation-process-card">
             <div class="training-output-heading"><div><h2>评测进程管理</h2><p class="muted">这里只显示 Eval 任务；Norm / Train 任务保留在上方训练进程表。</p></div><span id="evalTaskFilterSummary" class="muted">-</span></div>
             <div class="eval-task-filter-grid"><div><label for="evalExperimentFilter">实验名称包含</label><input id="evalExperimentFilter" type="search" placeholder="筛选 experiment / task name"></div><div><label for="evalTaskStateFilter">状态</label><select id="evalTaskStateFilter"><option value="all">全部状态</option><option value="running">运行中</option><option value="completed">已完成</option><option value="failed">失败</option><option value="skipped">已跳过</option></select></div></div>
@@ -1055,7 +1166,7 @@ ${item.path}
 
 {% if dashboard_profile == "simulation" %}
     <section id="module-rlinf" class="dashboard-module" data-module="rlinf" hidden>
-      <section class="card rlinf-model-card"><div class="training-output-heading"><h2>RLinf Checkpoint</h2><span id="rlinfModelSummary" class="muted">等待加载</span></div>      <details class="rollout-storage-tools"><summary>模型存放位置、传输与删除</summary>
+      <section class="card rlinf-model-card" data-pane="models"><div class="training-output-heading"><h2>RLinf Checkpoint</h2><span id="rlinfModelSummary" class="muted">等待加载</span></div>      <details class="rollout-storage-tools"><summary>模型存放位置、传输与删除</summary>
         <p>查看各服务器和磁盘实际保存的文件。展开目录查看文件状态；传输或删除只作用于选定位置。</p>
         <div class="toolbar"><select id="storageNode-rlinf"><option value="all">全部服务器 / 磁盘</option></select><select id="storageKind-rlinf"><option value="model">训练模型 / checkpoint</option></select><input id="storageQuery-rlinf" placeholder="任务、实验或路径" style="max-width:320px"><button class="secondary" onclick="loadStorageItems('rlinf','training',0)">查询目录</button><button class="secondary" onclick="refreshStorageItems('rlinf')">刷新所选来源</button></div>
         <div id="storageStatus-rlinf" class="muted">按需查询，不自动加载文件列表。</div><div id="storageRows-rlinf"></div><div id="storagePages-rlinf" class="toolbar"></div>
@@ -1065,7 +1176,7 @@ ${item.path}
       <div class="table-wrap rlinf-model-table-wrap"><table class="rlinf-model-table"><thead><tr><th>实验 / 任务</th><th>Step</th><th>存放位置</th><th>大小</th><th>格式</th><th>详情</th></tr></thead><tbody id="rlinfModelRows"></tbody></table></div><div id="rlinfModelsPagination"></div></section>
       <div class="module-heading"><div><h2>RLinf 训练监控 · GRPO / PPO</h2><p>对比 GRPO、PPO 及其 Lagrangian 版本的训练、固定集评测和 critic 指标。</p></div><div class="toolbar"><span id="rlinfRefreshTime" class="muted">尚未刷新</span><button class="inline secondary" type="button" onclick="loadRlinfRuns()">刷新曲线</button></div></div>
       <div class="grid rlinf-grid">
-        <section class="card"><h2>启动 RLinf 训练</h2><p id="rlinfLaunchHint" class="muted">提交配置由服务器端 profile 管理。</p>
+        <section class="card" data-pane="create"><h2>启动 RLinf 训练</h2><p id="rlinfLaunchHint" class="muted">提交配置由服务器端 profile 管理。</p>
           <form id="rlinfLaunchForm" class="compact-submission">
             <label>计算目标</label><select id="rlinfTarget" name="target" required></select>
             <label>训练配置</label><select id="rlinfProfile" name="profile" required></select>
@@ -1079,7 +1190,7 @@ ${item.path}
           </form>
           <p class="muted">已有运行目录不会被覆盖。4090 本地启动会检查 GPU 占用；H100/H200 通过 Slurm 提交。</p>
         </section>
-        <section class="card rlinf-runs-card">
+        <section class="card rlinf-runs-card" data-pane="monitor">
           <div class="training-output-heading"><div><h2>RLinf 训练进程 / 历史</h2><div class="toolbar"><select id="rlinfDiscoverySource"></select><button type="button" onclick="discoverRlinfNow()">发现新实验</button><span id="rlinfDiscoveryStatus" class="muted"></span></div><p class="muted">可多选不同算法、随机种子和硬件的运行记录进行对比。</p></div><span id="rlinfRunsSummary" class="muted">等待数据</span></div>
           <div class="toolbar"><input id="rlinfRunFilter" aria-label="筛选 RLinf 运行" placeholder="搜索运行名称、算法、目标或状态"><select id="rlinfAlgorithmFilter" aria-label="按算法筛选"><option value="">全部算法</option><option value="ppo-lag">PPO-Lag</option><option value="ppo">PPO</option><option value="grpo-lag">GRPO-Lag</option><option value="grpo">GRPO</option></select><select id="rlinfStateFilter" aria-label="按运行状态筛选" onchange="resetListPage('rlinfRuns');renderRlinfRuns()"><option value="all">全部状态（运行中置顶）</option><option value="active">运行中 / 排队中</option><option value="terminal">已结束</option></select><button type="button" class="inline secondary" onclick="document.getElementById('rlinfRunFilter').value='';document.getElementById('rlinfAlgorithmFilter').value='';document.getElementById('rlinfStateFilter').value='active';resetListPage('rlinfRuns');renderRlinfRuns()">查看运行中</button><button id="rlinfDeleteSelected" class="inline danger" type="button" onclick="deleteRlinfRuns([...rlinfDeleteSelection])" disabled>删除已选记录</button></div>
           <p class="muted">勾选“对比”可跨页比较曲线；“删除”清理已结束运行的历史、日志、曲线和指标；保留模型和 Rollout 产物。</p>
@@ -1092,7 +1203,7 @@ ${item.path}
           <div class="chart-shell"><canvas id="rlinfChart" aria-label="RLinf multi-run metric chart"></canvas></div><div id="rlinfLegend" class="metric-legend"></div>
         </section>
       </div>
-      <section class="card rlinf-eval-card">
+      <section class="card rlinf-eval-card" data-pane="eval">
         <div class="training-output-heading"><div><h2>RLInf checkpoint rollout 评测</h2><p class="muted">从指定训练步数的模型启动独立 rollout。评测在模型所在的计算目标执行。</p></div><button class="inline secondary" type="button" onclick="loadRlinfEvaluations()">刷新评测任务</button></div>
         <form id="rlinfEvalForm" class="compact-submission">
           <div class="rlinf-eval-settings">
@@ -1523,6 +1634,7 @@ function saveToken() {
   localStorage.setItem('bimanualVlaToken', tokenInput.value);
   setAuthState(true, loginUserInput.value || 'Token');
   show('Token 已保存。', false);
+  showModule(currentRoute, false);
   refreshAll();
   refreshObservation();
 }
@@ -1557,6 +1669,7 @@ async function requestToken() {
     loginPasswordInput.value = '';
     setAuthState(true, username);
     show('账号密码验证成功，Token 已获取并保存。', false);
+    showModule(currentRoute, false);
     await refreshAll();
     await refreshObservation();
   } catch (error) {
@@ -2590,7 +2703,7 @@ async function syncEvalVideo(source, root, relativePath) {
       body: JSON.stringify({source, root, relative_path: relativePath, overwrite: false}),
     });
     show(`视频同步任务已启动：${task.id}`, false);
-    showModule('training');
+    showModule('transfers');
     refreshAll();
   } catch (error) {
     show(error.message);
@@ -2619,38 +2732,219 @@ function shortTaskId(id) {
   return value.length > 23 ? `${value.slice(0, 13)}…${value.slice(-8)}` : value;
 }
 
-function showModule(name, updateHash = true) {
-  if(name==='transfers')loadTransferTasks();
-  if (name === 'training') {loadTrainingModelCatalog();loadArtifactRuns();loadRemoteCheckpoints(false);discoverCheckpointsNow(true);discoverTrainingNow();loadActOptions();}
-  if (name === 'rlinf') {loadTrainingDiscoverySources().catch(e=>show(e.message));loadRlinfModels();refreshRlinfModelRuns().catch(e=>show(e.message));}
-  if (name === 'eval-videos') loadEvalVideoScopes();
-  const moduleName = MODULES.has(name) ? name : 'overview';
-  document.querySelectorAll('.dashboard-module').forEach(section => {
-    section.hidden = section.dataset.module !== moduleName;
-  });
-  document.querySelectorAll('.nav-button').forEach(button => {
-    const active = button.dataset.module === moduleName;
-    button.classList.toggle('active', active);
-    button.setAttribute('aria-current', active ? 'page' : 'false');
-  });
-  if (updateHash && location.hash !== `#${moduleName}`) {
-    history.replaceState(null, '', `#${moduleName}`);
+const workspaceViews = {
+  training: [['monitor','运行监控'],['history','训练历史'],['models','模型管理'],['eval','评测'],['create','新建训练']],
+  datasets: [['list','数据集列表'],['editor','预览与编辑'],['storage','存储位置'],['upload','上传说明']],
+  rlinf: [['monitor','运行监控'],['models','模型管理'],['eval','Rollout 评测'],['create','新建训练']],
+};
+const pageOffsets = new Map();
+let currentRoute = '';
+const navIcons = {
+  overview:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  datasets:'M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0',
+  training:'M3 3v18h18M6 15l5-6 4 3 6-8', rlinf:'M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  policy:'M5 3v18l15-9z', telemetry:'M2 12h5l3-9 4 18 3-9h5',
+  'eval-videos':'M3 5h13v14H3zM16 10l5-3v10l-5-3',
+  transfers:'M3 7h17l-4-4M21 17H4l4 4',
+  settings:'M3 7h4m4 0h10M3 17h10m4 0h4M7 4h4v6H7zM13 14h4v6h-4z',
+};
+function initWorkspace() {
+  const nav = document.getElementById('moduleNav');
+  const toggle = document.getElementById('railToggle');
+  for (const button of nav.querySelectorAll('[data-module]')) {
+    const label = button.firstChild.textContent.trim();
+    button.title = label;
+    button.setAttribute('aria-label',label);
+    button.firstChild.remove();
+    button.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="${navIcons[button.dataset.module]}"/></svg><span class="nav-label">${esc(label)}</span>`);
   }
-  if (moduleName === 'training') {
+  function collapse(small) {
+    document.body.classList.toggle('rail-small',small);
+    toggle.setAttribute('aria-expanded',String(!small));
+    toggle.title = small ? '展开导航' : '收起导航';
     requestAnimationFrame(drawTrainingMetrics);
-    if (document.getElementById('trainMetricsTask').value && !trainingMetricsData) {
-      loadTrainingMetrics({quiet: true});
+  }
+  try { collapse(localStorage.getItem('dashboardRail') === 'small'); } catch {}
+  toggle.onclick = () => {
+    collapse(!document.body.classList.contains('rail-small'));
+    try { localStorage.setItem('dashboardRail',document.body.classList.contains('rail-small') ? 'small' : 'full'); } catch {}
+  };
+  function measureHeader() {
+    const height = document.querySelector('.top-shell').offsetHeight;
+    document.documentElement.style.setProperty('--bar-height',height+'px');
+    document.documentElement.style.setProperty('--nav-height',(innerWidth<=760 ? nav.offsetHeight : height+(innerWidth<=960 ? nav.offsetHeight : 0))+'px');
+  }
+  new ResizeObserver(measureHeader).observe(document.querySelector('.top-shell'));
+  window.addEventListener('resize',measureHeader);
+  measureHeader();
+  for (const [name,views] of Object.entries(workspaceViews)) {
+    const section = document.getElementById('module-'+name);
+    if (!section) continue;
+    const heading = section.querySelector('.module-heading');
+    heading.className = 'workspace-heading';
+    heading.querySelector('p')?.remove();
+    if (name==='rlinf') heading.querySelector('h2').textContent = 'RLinf 训练';
+    section.prepend(heading);
+    const tabs = document.createElement('nav');
+    tabs.className = 'workspace-tabs';
+    tabs.setAttribute('aria-label',heading.textContent.trim());
+    for (const [key,label] of views) {
+      const button = document.createElement('button');
+      button.type='button';
+      button.dataset.view=key;
+      button.textContent=(key==='create'?'＋ ':'')+label;
+      button.onclick=()=>showModule(name+'/'+key);
+      (key==='create'?heading:tabs).append(button);
+    }
+    heading.after(tabs);
+  }
+  initTrainingSteps();
+  document.getElementById('overviewActivity').addEventListener('click',event=>{
+    const button=event.target.closest('[data-activity-id]');
+    if (!button) return;
+    const task=latestStatus?.tasks?.find(t=>t.id===button.dataset.activityId);
+    if (!task) return;
+    if (task.type==='transfer') { showModule('transfers'); loadTransferLog(task.id); }
+    else if (task.type==='eval') loadLog(task.id,'eval');
+    else if (task.metadata?.framework==='RLinf' || task.metadata?.rlinf_output_dir) showModule('rlinf/monitor');
+    else {
+      showModule('training/monitor');
+      openTrainingView(task.type==='train'?'metrics':'log',task.id);
+    }
+  });
+  const jobs = document.getElementById('jobs');
+  jobs.addEventListener('click',event=>{
+    if (event.target.closest('input,button,details,a,select,label')) return;
+    event.target.closest('tr[data-job]')?.querySelector('.job-title')?.click();
+  });
+  if ('scrollRestoration' in history) history.scrollRestoration='manual';
+}
+
+function initTrainingSteps() {
+  const form = document.getElementById('trainForm');
+  const steps = [['data','数据与权重'],['tuning','微调参数'],['runtime','算力与提交']];
+  const fields = [...form.children];
+  let stage='data';
+  for (const el of fields) {
+    if (el.querySelector('[name="action_expert_tuning"]')) stage='tuning';
+    if (el.querySelector('[name="execution_target"]')) stage='runtime';
+    el.dataset.stage=stage;
+  }
+  const tabs=document.createElement('div');
+  tabs.className='step-tabs';
+  const actions=document.createElement('div');
+  actions.className='step-actions';
+  actions.innerHTML='<button type="button" class="secondary">上一步</button><button type="button">下一步</button>';
+  const [prev,next]=actions.children;
+  let index=0;
+  function selectStep(i) {
+    index=i;
+    for (const field of fields) field.classList.toggle('stage-hidden',field.dataset.stage!==steps[i][0]);
+    [...tabs.children].forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+    prev.hidden=i===0;
+    next.hidden=i===steps.length-1;
+    if (tabs.offsetWidth && tabs.getBoundingClientRect().top<document.querySelector('.top-shell').offsetHeight) tabs.scrollIntoView({block:'center'});
+  }
+  steps.forEach(([,label],i)=>{
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=(i+1)+'  '+label;
+    button.onclick=()=>selectStep(i);
+    tabs.append(button);
+  });
+  prev.onclick=()=>selectStep(index-1);
+  next.onclick=()=>selectStep(index+1);
+  // Native form validation can target a field in a different step.
+  let revealing=false;
+  form.addEventListener('invalid',event=>{
+    if (revealing) return;
+    const key=event.target.closest('[data-stage]')?.dataset.stage;
+    const i=steps.findIndex(step=>step[0]===key);
+    if (i<0) return;
+    revealing=true;
+    selectStep(i);
+    event.target.closest('details')?.setAttribute('open','');
+    setTimeout(()=>{revealing=false;},0);
+  },true);
+  form.addEventListener('submit',event=>{
+    if (index===steps.length-1) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    selectStep(index+1);
+  },true);
+  form.before(tabs);
+  form.after(actions);
+  selectStep(0);
+}
+
+function showModule(route, updateHash = true) {
+  const [requested,view] = route.split('/');
+  const moduleName = MODULES.has(requested) ? requested : 'overview';
+  const section = document.getElementById('module-'+moduleName);
+  const views = workspaceViews[moduleName];
+  const pane = views?.find(([key])=>key===view)?.[0] || (updateHash && !view && section.dataset.current) || views?.[0][0] || '';
+  const key = moduleName+(pane && pane!==views?.[0][0] ? '/'+pane : '');
+  if (currentRoute===key && updateHash) return;
+  if (currentRoute) pageOffsets.set(currentRoute,window.scrollY);
+  const switching=currentRoute.split('/')[0]!==moduleName;
+  currentRoute=key;
+  document.querySelectorAll('.dashboard-module').forEach(el=>el.hidden=el!==section);
+  document.querySelectorAll('.nav-button').forEach(button=>{
+    const active=button.dataset.module===moduleName;
+    button.classList.toggle('active',active);
+    button.setAttribute('aria-current',active?'page':'false');
+    if (active && innerWidth<=960) {
+      const bar=button.parentElement;
+      if (button.offsetLeft < bar.scrollLeft || button.offsetLeft+button.offsetWidth > bar.scrollLeft+bar.clientWidth)
+        bar.scrollLeft=button.offsetLeft-14;
+    }
+  });
+  section.dataset.current=pane;
+  section.querySelectorAll('[data-pane]').forEach(el=>el.classList.toggle('pane-hidden',el.dataset.pane!==pane));
+  section.querySelectorAll('.workspace-tabs [data-view],.workspace-heading [data-view]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.view===pane)));
+  if (updateHash && location.hash!=='#'+key) history.pushState(null,'','#'+key);
+  window.scrollTo({top:pageOffsets.get(key)||0,behavior:'instant'});
+  if (!tokenInput.value) return;
+  if (moduleName==='transfers') loadTransferTasks();
+  if (moduleName==='training') {
+    if (pane==='history') loadArtifactRuns();
+    if (pane==='monitor') {
+      if (switching && updateHash) discoverTrainingNow();
+      requestAnimationFrame(drawTrainingMetrics);
+      if (document.getElementById('trainMetricsTask').value && !trainingMetricsData) loadTrainingMetrics({quiet:true});
+    }
+    if (['models','create','eval'].includes(pane)) {
+      loadTrainingModelCatalog();
+      loadRemoteCheckpoints(false);
+      discoverCheckpointsNow(true);
+      if (pane==='create' && typeof loadActOptions==='function') loadActOptions();
     }
   }
-  if (moduleName === 'rlinf') {
-    loadRlinfConfig();
-    loadRlinfRuns();
-    loadRlinfEvaluations();
+  if (moduleName==='rlinf') {
+    if (pane==='monitor') {
+      loadTrainingDiscoverySources().catch(e=>show(e.message));
+      refreshRlinfModelRuns().catch(e=>show(e.message));
+      loadRlinfRuns();
+      requestAnimationFrame(drawRlinfChart);
+    }
+    if (pane==='models') loadRlinfModels();
+    if (pane==='create' && !rlinfDashboardConfig) loadRlinfConfig();
+    if (pane==='eval' || pane==='create') refreshRlinfModelRuns().catch(e=>show(e.message));
+    if (pane==='eval') { loadRlinfRuns(); loadRlinfEvaluations(); }
   }
+  if (moduleName==='datasets' && pane==='editor' && !episodeDatasetData && document.getElementById('editorDataset').value) {
+    requestAnimationFrame(()=>{ if (!episodeDatasetData && !episodeListPending && currentRoute===key) loadDatasetEpisodes(0); });
+  }
+  if (moduleName==='datasets' && pane==='editor' && episodeAnalysisData) {
+    requestAnimationFrame(()=>{
+      const frame = episodeFrameCache.current?.frame_index || 0;
+      drawEpisodeIdleTimeline(episodeAnalysisData,frame);
+      drawEpisodeTrajectory(episodeAnalysisData,frame,episodeFrameCache.current);
+    });
+  }
+  if (moduleName==='eval-videos') loadEvalVideoScopes();
   if (moduleName === 'settings') {
-    // Settings are loaded when the panel is opened, rather than relying on an
-    // unrelated dataset-editor render to populate the form.  This keeps the
-    // configured/default directory values visible immediately after login.
+    // Settings are loaded when the panel is opened, independent of dataset refreshes.
     loadSettings({quiet: true});
   }
 }
@@ -2819,7 +3113,7 @@ async function syncDatasetTo(datasetId, selectId, source) {
       body: JSON.stringify({source, target, overwrite, skip_existing: !overwrite, parallelism: 4}),
     });
     show(`数据集同步任务已启动：${task.id}（${source} → ${target}）`, false);
-    showModule('training');
+    showModule('transfers');
     refreshAll();
   } catch (error) {
     show(error.message);
@@ -2887,7 +3181,9 @@ function fillDatasets(items) {
   document.getElementById('datasetOriginSummary').textContent =
     DASHBOARD_PROFILE === 'simulation' ? `仿真 ${counts.simulation}` : `真机 ${counts.real} · 未分类 ${counts.unknown} · 仿真数据集已隐藏`;
 
-  const visible = filter === 'all' ? items : items.filter(item => (item.dataset_origin || 'unknown') === filter);
+  const query = document.getElementById('datasetSearch').value.trim().toLowerCase();
+  const visible = items.filter(item => (filter === 'all' || (item.dataset_origin || 'unknown') === filter)
+    && (!query || String(item.id).toLowerCase().includes(query)));
   const pageItems = paginateList('datasets', visible);
   const rows = [];
   for (const origin of ['real', 'simulation', 'unknown'].filter(origin => VISIBLE_DATASET_ORIGINS.has(origin))) {
@@ -2902,11 +3198,13 @@ function fillDatasets(items) {
           <td>${esc(d.episodes)} episodes<br>${esc(d.frames)} frames @ ${esc(d.fps)}fps<br>${d.train_episodes == null ? '<span class="muted">尚未生成 train/test 划分</span>' : `<span class="pill">${esc(d.train_episodes)} train</span> <span class="pill">${esc(d.test_episodes)} test</span>`}<br>${(d.norm_model_variants || []).length ? `<span class="ok">norm ready: ${esc((d.norm_model_variants || []).map(modelVariantLabel).join(', '))}</span>` : '<span class="warn">norm 需计算或划分已变化</span>'}</td>
           <td>${datasetSchemaCell(d)}</td>
           <td>${datasetActionCell(d)}</td>
-          <td>${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<select class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><br><button class="inline secondary" onclick="openDatasetEditor('${esc(d.id)}')">编辑 episodes</button><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>` : ''}</td>
+          <td class="dataset-actions">${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<button class="inline" onclick="openDatasetEditor('${esc(d.id)}')">预览与编辑</button><details data-manage="${esc(d.id)}"><summary>管理</summary><select aria-label="数据集来源" class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button></details>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>` : ''}</td>
         </tr>`);
     }
   }
+  const expanded = new Set([...document.querySelectorAll('#datasets details[data-manage][open]')].map(el=>el.dataset.manage));
   document.getElementById('datasets').innerHTML = rows.join('') || '<tr><td colspan="6" class="muted">当前筛选下暂无数据集</td></tr>';
+  document.querySelectorAll('#datasets details[data-manage]').forEach(el=>el.open=expanded.has(el.dataset.manage));
   const pagination = document.getElementById('datasetsPagination');
   if (pagination) pagination.innerHTML = renderListPagination('datasets', visible.length);
 
@@ -2918,7 +3216,10 @@ function fillDatasets(items) {
       : trainable;
     select.innerHTML = options.map(d => `<option value="${esc(d.id)}">[${esc(datasetOriginLabel(d.dataset_origin))}] ${esc(d.id)} · ${esc(datasetSchemaLabel(d))}</option>`).join('') || '<option value="" disabled>没有兼容训练的数据集</option>';
     if (options.some(d => d.id === old)) select.value = old;
-    syncArmSideForDatasetSelect(select);
+    if (select.dataset.syncedDataset!==select.value) {
+      syncArmSideForDatasetSelect(select);
+      select.dataset.syncedDataset=select.value;
+    }
   });
   const editor = document.getElementById('editorDataset');
   const previous = editor.value;
@@ -3073,11 +3374,12 @@ async function reopenTimingTask(taskId) {
 }
 
 async function openDatasetEditor(datasetId) {
-  showModule('datasets');
+  showModule('datasets/editor');
   document.getElementById('editorDataset').value = datasetId;
   updateMergeSourceOptions();
   await loadDatasetEpisodes(0);
-  document.getElementById('episodeEditorSummary').scrollIntoView({behavior: 'smooth', block: 'center'});
+  if (currentRoute==='datasets/editor' && document.getElementById('editorDataset').value===datasetId)
+    document.getElementById('episodeEditorSummary').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
 
 async function setDatasetOrigin(datasetId, datasetOrigin) {
@@ -3201,7 +3503,10 @@ async function saveDatasetEventSemantics() {
   }
 }
 
+let episodeListPending = null;
 async function loadDatasetEpisodes(offset = episodeOffset) {
+  const request = {};
+  episodeListPending = request;
   clearEpisodeMedia();
   const eventBox = document.getElementById('episodeEventTrack');
   if (eventBox) {
@@ -3210,16 +3515,21 @@ async function loadDatasetEpisodes(offset = episodeOffset) {
   }
   const datasetId = document.getElementById('editorDataset').value;
   if (!datasetId) {
+    episodeListPending = null;
     document.getElementById('episodeRows').innerHTML = '<tr><td colspan="8" class="muted">暂无数据集</td></tr>';
     return;
   }
   try {
     episodeOffset = Math.max(0, offset);
-    episodeDatasetData = await api(`/api/datasets/${encodeURIComponent(datasetId)}?offset=${episodeOffset}&limit=${episodeLimit}`);
+    const response = await api(`/api/datasets/${encodeURIComponent(datasetId)}?offset=${episodeOffset}&limit=${episodeLimit}`);
+    if (episodeListPending!==request || document.getElementById('editorDataset').value!==datasetId) return;
+    episodeDatasetData = response;
     renderDatasetEventSemantics(episodeDatasetData.event_semantics);
     renderEpisodeRows();
   } catch (error) {
-    show(error.message);
+    if (episodeListPending===request) show(error.message);
+  } finally {
+    if (episodeListPending===request) episodeListPending=null;
   }
 }
 
@@ -4553,7 +4863,7 @@ async function createVideoPlayer(container, datasetId, episode, media) {
 }
 
 async function editEpisode(index) {
-  showModule('datasets');
+  showModule('datasets/editor');
   const episode = ((episodeDatasetData && episodeDatasetData.episodes) || [])
     .find(item => Number(item.episode_index) === Number(index));
   if (!episode) return;
@@ -5258,6 +5568,7 @@ function fillTrainingTasks(items) {
     return `<option value="${esc(task.id)}">${esc(exp)} · ${esc(task.state)} · ${esc(task.id)}</option>`;
   }).join('');
   if (tasks.some(task => task.id === old)) select.value = old;
+  highlightTrainingTask();
   if (!tasks.length) {
     trainingMetricsData = null;
     trainingMetricRange = null;
@@ -6154,7 +6465,8 @@ function updateTrainingTaskFilterSummary(allJobs, shownJobs) {
       if (TERMINAL_STATES.has(task.state)) noMetricsTerminal += 1;
     } else if (status === 'unknown') unknownMetrics += 1;
   }
-  el.textContent = `显示 ${shownJobs.length}/${allJobs.length} · train ${counts.train} / norm ${counts.norm} · 曲线 ${withMetrics} 有 / ${noMetrics} 无（已结束 ${noMetricsTerminal}） / ${unknownMetrics} 未知`;
+  el.title = `显示 ${shownJobs.length}/${allJobs.length} · train ${counts.train} / norm ${counts.norm} · 曲线 ${withMetrics} 有 / ${noMetrics} 无（已结束 ${noMetricsTerminal}） / ${unknownMetrics} 未知`;
+  el.textContent = `显示 ${shownJobs.length} / ${allJobs.length} 项 · 训练 ${counts.train} · 归一化 ${counts.norm}`;
 }
 
 
@@ -6364,6 +6676,7 @@ function fillTasks(items) {
   const jobs = filteredTrainingJobs(items);
   const pageJobs = paginateList('trainingTasks', jobs);
   updateTrainingTaskFilterSummary(allJobs, jobs);
+  const expandedJobs = new Set(Array.from(document.querySelectorAll('#jobs [data-job-details][open]'), el=>el.dataset.jobDetails));
   const expandedParams = new Set(Array.from(document.querySelectorAll('#jobs details[data-task-params][open]'), el => el.dataset.taskParams));
   document.getElementById('jobs').innerHTML = pageJobs.map(t => {
     const m = t.metadata || {};
@@ -6388,8 +6701,11 @@ function fillTasks(items) {
     const logModule = t.type === 'eval' ? 'eval' : 'training';
     const logLabel = t.type === 'eval' ? '评测日志' : '日志';
     const metricButton = t.type === 'train' ? `<button class="inline secondary" onclick="openTrainingView('metrics','${esc(t.id)}')">曲线</button>` : '';
-    return `<tr><td class="task-selection-cell">${checkbox}</td><td><code class="task-ref" title="${esc(t.id)}">${esc(shortTaskId(t.id))}</code><br>${esc(t.type)} · PID ${esc(t.pid || '-')}</td><td class="${stateClass(t.state)}">${esc(t.state)}${stateDetails}</td><td>${params}</td><td><button class="inline secondary" onclick="checkTaskNow('${esc(t.id)}')">核对最新状态</button><span data-live-task="${esc(t.id)}"></span><button class="inline secondary" onclick="loadLog('${esc(t.id)}','${logModule}')">${logLabel}</button>${metricButton}${active ? `<button class="inline danger" onclick="stopTask('${esc(t.id)}',false)">${t.state.startsWith('waiting_') ? '取消' : '停止'}</button>` : ''}${t.state === 'stopping' ? `<button class="inline danger" onclick="stopTask('${esc(t.id)}',true)">强制结束</button>` : ''}${deletable ? `<button class="inline danger" onclick="deleteTask('${esc(t.id)}','${logModule}')">删除记录</button>` : ''}</td></tr>`;
+    const title = m.exp_name || m.dataset_id || shortTaskId(t.id);
+    return `<tr data-job="${esc(t.id)}"><td class="task-selection-cell">${checkbox}</td><td><button type="button" class="job-title" title="${esc(title)}" onclick="openTrainingView(this.dataset.view,this.closest('tr').dataset.job)" data-view="${t.type==='train'?'metrics':'log'}">${esc(title)}</button><code class="task-ref" title="${esc(t.id)}">${esc(shortTaskId(t.id))}</code> · ${esc(t.type)} · PID ${esc(t.pid || '-')}</td><td class="${stateClass(t.state)}">${esc(t.state)}${stateDetails}</td><td><details data-job-details="${esc(t.id)}"><summary>运行参数</summary>${params}</details></td><td><button class="inline secondary" onclick="checkTaskNow('${esc(t.id)}')">核对最新状态</button><span data-live-task="${esc(t.id)}"></span><button class="inline secondary" onclick="loadLog('${esc(t.id)}','${logModule}')">${logLabel}</button>${metricButton}${active ? `<button class="inline danger" onclick="stopTask('${esc(t.id)}',false)">${t.state.startsWith('waiting_') ? '取消' : '停止'}</button>` : ''}${t.state === 'stopping' ? `<button class="inline danger" onclick="stopTask('${esc(t.id)}',true)">强制结束</button>` : ''}${deletable ? `<button class="inline danger" onclick="deleteTask('${esc(t.id)}','${logModule}')">删除记录</button>` : ''}</td></tr>`;
   }).join('') || '<tr><td colspan="5" class="muted">暂无 Norm / Train 任务</td></tr>';
+  document.querySelectorAll('#jobs [data-job-details]').forEach(el=>el.open=expandedJobs.has(el.dataset.jobDetails));
+  highlightTrainingTask();
   document.querySelectorAll('#jobs details[data-task-params]').forEach(el => { el.open = expandedParams.has(el.dataset.taskParams); });
   const trainingPagination = document.getElementById('trainingTasksPagination');
   if (trainingPagination) trainingPagination.innerHTML = renderListPagination('trainingTasks', jobs.length);
@@ -6416,7 +6732,7 @@ function renderActivity(tasks, history = []) {
     const m = task.metadata || {};
     const title = esc(m.exp_name || m.dataset_id || task.name || task.id || '—');
     return `<div class="activity-row"><span>${types[task.type]}</span>
-      <strong title="${title}">${title}</strong><span class="muted">${esc(m.execution_target || m.runtime || '—')}</span>
+      <strong title="${title}"><button type="button" class="activity-link" data-activity-id="${esc(task.id)}">${title}</button></strong><span class="muted">${esc(m.execution_target || m.runtime || '—')}</span>
       <span class="${stateClass(task.state)}">${esc(states[task.state] || task.state)}</span></div>`;
   }).join('') || '<span class="muted">当前没有活跃任务。</span>';
 }
@@ -6868,17 +7184,23 @@ async function refreshAll() {
     fillTransferTasks(data.tasks || []);
     refreshSelectedLogs();
     fillObservation(data.robot_observation);
-    if (!episodeDatasetData && document.getElementById('editorDataset').value) loadDatasetEpisodes(0);
+    if (!episodeDatasetData && !episodeListPending && currentRoute==='datasets/editor' && document.getElementById('editorDataset').value) loadDatasetEpisodes(0);
     const evalVideoModule = document.getElementById('module-eval-videos');
     if (evalVideoModule && !evalVideoModule.hidden) loadEvalVideoScopes();
     const trainingVisible = !document.getElementById('module-training').hidden;
-    if (trainingVisible && Date.now() - artifactRunLastRefresh > 20000) loadArtifactRuns();
-    if (trainingVisible && document.getElementById('trainMetricsTask').value) loadTrainingMetrics({quiet: true});
+    if (trainingVisible && document.getElementById('module-training').dataset.current==='history' && Date.now() - artifactRunLastRefresh > 20000) loadArtifactRuns();
+    if (trainingVisible && document.getElementById('module-training').dataset.current==='monitor' && document.getElementById('trainMetricsTask').value) loadTrainingMetrics({quiet: true});
     loadDatasetLocations(false);
     loadClusterResources({quiet: true});
   } catch (error) {
     show(error.message);
   }
+}
+
+function highlightTrainingTask() {
+  const id = document.getElementById('trainingLogView').hidden
+    ? document.getElementById('trainMetricsTask').value : selectedTaskLogs.training;
+  document.querySelectorAll('#jobs tr[data-job]').forEach(row=>row.classList.toggle('selected-job',row.dataset.job===id));
 }
 
 function setTrainingOutputView(view) {
@@ -6891,6 +7213,7 @@ function setTrainingOutputView(view) {
     button.classList.toggle('active', active);
     button.setAttribute('aria-selected', String(active));
   });
+  highlightTrainingTask();
   if (selected === 'metrics') requestAnimationFrame(drawTrainingMetrics);
 }
 
@@ -6918,7 +7241,8 @@ function openTrainingView(view, taskId = '') {
   } else if (view === 'log' && taskId) {
     loadLog(taskId, 'training');
   }
-  document.getElementById('trainingOutputCard')?.scrollIntoView({behavior: 'smooth', block: 'center'});
+  highlightTrainingTask();
+  if (innerWidth<=960) document.getElementById('trainingOutputCard').scrollIntoView({behavior:'smooth',block:'start'});
 }
 
 function taskLogTarget(moduleName = 'training') {
@@ -6931,27 +7255,54 @@ function taskLogTarget(moduleName = 'training') {
   return {module: 'training', viewModule: 'training', logId: 'taskLog', cardId: 'trainingOutputCard', empty: '尚未选择任务。', kind: '训练'};
 }
 
+const logRequests = new Map();
 async function loadLog(id, moduleName = 'training', options = {}) {
   const target = taskLogTarget(moduleName);
+  const output = document.getElementById(target.logId);
+  if (!options.quiet) {
+    if (selectedTaskLogs[target.module] !== id) output.textContent = '正在读取日志…';
+    selectedTaskLogs[target.module] = id;
+    const route = {training:'training/monitor',eval:'training/eval',policy:'policy'}[target.module];
+    showModule(route);
+    if (target.module === 'training') {
+      const select = document.getElementById('trainMetricsTask');
+      if (select.value!==id && [...select.options].some(option=>option.value===id)) {
+        select.value=id;
+        select.dispatchEvent(new Event('change'));
+      }
+      setTrainingLogSelection(id);
+      setTrainingOutputView('log');
+    }
+    if (target.module === 'eval') setEvaluationLogSelection(id);
+    if (target.module !== 'training' || innerWidth<=960) {
+      document.getElementById(target.cardId).scrollIntoView({behavior:'smooth',block:'start'});
+    }
+  }
+  if (logRequests.get(target.module)?.id===id) return;
+  const request={id};
+  logRequests.set(target.module,request);
+  const current=()=>logRequests.get(target.module)===request && selectedTaskLogs[target.module]===id;
   try {
     const data = await api(`/api/tasks/${encodeURIComponent(id)}/log?max_bytes=131072`);
-    document.getElementById(target.logId).textContent = data.log || data.sync?.error || (data.sync&&!data.sync.ready?'正在同步日志到 Dashboard…':'(empty)');
-    selectedTaskLogs[target.module] = id;
-    if (target.module === 'training') setTrainingLogSelection(id);
-    if (target.module === 'eval') setEvaluationLogSelection(id);
-    if (!options.quiet) {
-      showModule(target.viewModule);
-      if (target.module === 'training') setTrainingOutputView('log');
-      document.getElementById(target.cardId).scrollIntoView({behavior: 'smooth', block: 'center'});
+    if (!current()) return;
+    const text=data.log || data.sync?.error || (data.sync&&!data.sync.ready?'正在同步日志到 Dashboard…':'(empty)');
+    if (output.textContent!==text) {
+      const top=output.scrollTop;
+      const follow=output.scrollHeight-output.clientHeight-top<12;
+      output.textContent=text;
+      output.scrollTop=follow?output.scrollHeight:top;
     }
   } catch (error) {
-    if (!options.quiet) show(error.message);
+    if (current() && !options.quiet) output.textContent='日志读取失败：'+error.message;
+  } finally {
+    if (logRequests.get(target.module)===request) logRequests.delete(target.module);
   }
 }
 
 async function refreshSelectedLogs() {
   for (const [moduleName, id] of Object.entries(selectedTaskLogs)) {
-    if (id) await loadLog(id, moduleName, {quiet: true});
+    if (!id || document.getElementById(taskLogTarget(moduleName).logId).getClientRects().length===0) continue;
+    await loadLog(id, moduleName, {quiet:true});
   }
 }
 
@@ -7155,12 +7506,17 @@ window.addEventListener('beforeunload', () => {
   previewUrls.forEach(URL.revokeObjectURL);
 });
 
+document.getElementById('datasetSearch').addEventListener('input', () => {
+  resetListPage('datasets');
+  fillDatasets(latestStatus?.datasets || []);
+});
 document.getElementById('datasetOriginFilter').addEventListener('change', () => {
   resetListPage('datasets');
   fillDatasets((latestStatus && latestStatus.datasets) || []);
 });
 document.querySelectorAll('.dataset-select').forEach(select => select.addEventListener('change', () => {
   syncArmSideForDatasetSelect(select);
+  select.dataset.syncedDataset=select.value;
   if (select.id === 'policyDataset') fillCheckpoints((latestStatus && latestStatus.checkpoints) || []);
   if (select.closest('form') && select.closest('form').id === 'evalForm') fillEvalCheckpoints((latestStatus && latestStatus.checkpoints) || []);
   if (select.closest('form') && select.closest('form').id === 'trainForm') {
@@ -7211,6 +7567,7 @@ document.getElementById('episodeEditorSelector').addEventListener('change', even
   if (Number.isInteger(index)) editEpisode(index);
 });
 document.getElementById('trainMetricsTask').addEventListener('change', () => {
+  highlightTrainingTask();
   trainingMetricsData = null;
   trainingMetricRange = null;
   enabledMetrics = new Set();
@@ -7397,7 +7754,7 @@ async function refreshSelectedResources() {
 }
 document.querySelectorAll('.base-model-select,.eval-checkpoint-select,#checkpointSelect').forEach(select=>select.addEventListener('change',()=>inspectSelectedModel(select)));
 setInterval(refreshSelectedResources,10000);
-setInterval(()=>{if(document.hidden||!tokenInput.value)return;if(!document.getElementById('module-training').hidden){if(document.getElementById('liveCheckpointNode')?.value==='local_4090')discoverCheckpointsNow();if(document.getElementById('trainingDiscoveryTarget')?.value==='local_4090')discoverTrainingNow();}if((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)&&document.getElementById('rlinfDiscoverySource')?.selectedOptions[0]?.dataset.requiresSlurm!=='true')discoverRlinfNow();},10000);
+setInterval(()=>{if(document.hidden||!tokenInput.value)return;if(currentRoute==='training' || currentRoute.startsWith('training/')){if(['training/models','training/create','training/eval'].includes(currentRoute) && document.getElementById('liveCheckpointNode')?.value==='local_4090')discoverCheckpointsNow();if(currentRoute==='training' && document.getElementById('trainingDiscoveryTarget')?.value==='local_4090')discoverTrainingNow();}if((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)&&document.getElementById('rlinfDiscoverySource')?.selectedOptions[0]?.dataset.requiresSlurm!=='true')discoverRlinfNow();},10000);
 
 document.getElementById('normForm').onsubmit = async event => {
   event.preventDefault();
@@ -7406,6 +7763,7 @@ document.getElementById('normForm').onsubmit = async event => {
   try {
     await api('/api/tasks/norm', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
     show('norm stats 任务已提交。', false);
+    showModule('training/monitor');
     refreshAll();
   } catch (error) {
     show(error.message);
@@ -7484,7 +7842,7 @@ function renderRlinfEvaluations() {
     const active = !['completed','failed','lost','stopped','skipped'].includes(task.state);
     return `<tr><td>${esc(meta.run_name || '')}<br><span class="muted">${esc(task.id)}</span></td><td>${esc(meta.checkpoint_step)}</td><td>${esc(meta.execution_target)}<br><span class="pill">${esc(task.state)}</span></td><td title="${esc(result)}">${sr != null ? `成功率 ${formatRlinfPercent(sr)}<br>` : ''}${esc(result || '等待评测结果')}</td><td>${meta.record_video ? '开启' : '关闭'}</td><td><button class="inline secondary" data-rlinf-log="${esc(task.id)}">日志</button>${meta.record_video ? `<button class="inline secondary" data-rlinf-video="${esc(meta.video_dir || '')}">视频</button>` : ''}${active ? `<button class="inline danger" data-rlinf-stop="${esc(task.id)}">停止</button>` : `<button class="inline danger" data-rlinf-eval-delete="${esc(task.id)}">删除日志</button>`}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="muted">暂无 RLInf rollout 评测任务。</td></tr>';
-  body.querySelectorAll('[data-rlinf-log]').forEach(button => button.addEventListener('click', () => { loadRlinfLog(button.dataset.rlinfLog); document.getElementById('rlinfLogPanel').scrollIntoView({behavior:'smooth',block:'center'}); }));
+  body.querySelectorAll('[data-rlinf-log]').forEach(button => button.addEventListener('click', () => { showModule('rlinf/monitor'); loadRlinfLog(button.dataset.rlinfLog); document.getElementById('rlinfLogPanel').scrollIntoView({behavior:'smooth',block:'center'}); }));
   body.querySelectorAll('[data-rlinf-video]').forEach(button => button.addEventListener('click', () => openRlinfVideos(button.dataset.rlinfVideo)));
   body.querySelectorAll('[data-rlinf-stop]').forEach(button => button.addEventListener('click', async () => { await stopTask(button.dataset.rlinfStop); await loadRlinfEvaluations(); }));
   body.querySelectorAll('[data-rlinf-eval-delete]').forEach(button => button.addEventListener('click', async () => {
@@ -7749,7 +8107,7 @@ setInterval(async()=>{
   if(livePanelRefresh||document.hidden||!tokenInput.value)return;
   livePanelRefresh=true;
   try{
-    if(!document.getElementById('module-training').hidden){await loadTrainingMetrics({quiet:true});await refreshSelectedLogs();}
+    if(currentRoute==='training'){await loadTrainingMetrics({quiet:true});await refreshSelectedLogs();}
     if((document.getElementById('module-rlinf') && !document.getElementById('module-rlinf').hidden)){await loadRlinfSelectedMetrics();if(rlinfLogRunId&&!document.getElementById('rlinfLogPanel').hidden)await loadRlinfRunLog(rlinfLogRunId,true);}
   }finally{livePanelRefresh=false;}
 },3000);
@@ -7933,6 +8291,7 @@ document.getElementById('rlinfLaunchForm')?.addEventListener('submit', async eve
   try {
     document.getElementById('rlinfLaunchButton').disabled = true;
     const task = await api('/api/rlinf/launch', {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    showModule('rlinf/monitor');
     show(`RLinf training submitted: ${task.id}`, false);
     await loadRlinfRuns();
   } catch (error) { show(`RLinf submission failed: ${error.message}`); }
@@ -8012,7 +8371,7 @@ document.getElementById('trainForm').onsubmit = async event => {
     if (task.state === 'waiting_norm') show(`训练已排队；正在自动计算 norm stats：${dependency}`, false);
     else if (task.state === 'waiting_gpu') show(`norm stats 已就绪；训练正在等待 GPU：${task.waiting_reason || ''}`, false);
     else show(`训练任务已启动：${task.id}`, false);
-    showModule('training');
+    showModule('training/monitor');
     refreshAll();
   } catch (error) {
     show(error.message);
@@ -8032,7 +8391,7 @@ document.getElementById('evalForm').onsubmit = async event => {
     selectedTaskLogs.eval = task.id;
     document.getElementById('evalTaskLog').textContent = `评测任务已启动：${task.id}\n等待日志输出...`;
     setEvaluationLogSelection(task.id);
-    showModule('training');
+    showModule('training/eval');
     document.getElementById('evalTaskLogCard').scrollIntoView({behavior: 'smooth', block: 'center'});
     refreshAll();
   } catch (error) {
@@ -8071,6 +8430,7 @@ function setupContextualFormHelp() {
 }
 
 setupContextualFormHelp();
+initWorkspace();
 showModule(location.hash.slice(1), false);
 if (tokenInput.value) {
   refreshAll();
