@@ -25,32 +25,33 @@
     }
     html[data-theme="light"] {
       color-scheme:light;
-      --bg:#f4f7fb; --bg-soft:#eaf0f7; --card:#ffffff; --card-strong:#f9fbfe;
+      --bg:#f2f6fa; --bg-soft:#eaf0f7; --card:#ffffff; --card-strong:#f9fbfe;
       --surface:rgba(255,255,255,.94); --surface-raised:#ffffff; --surface-inset:#f7f9fc;
       --control:#ffffff; --table-head:#e7eff8; --table-head-text:#1e4666; --table-head-border:#bfd0e2; --table-row-hover:rgba(43,112,217,.07); --table-row-alt:#f9fbfd; --topbar-bg:rgba(255,255,255,.92);
-      --page-bg:radial-gradient(circle at 8% -8%,rgba(88,155,230,.2) 0,transparent 33%),radial-gradient(circle at 94% 8%,rgba(52,190,157,.14) 0,transparent 26%),linear-gradient(145deg,#f8fafd,#edf3f9);
+      --page-bg:#f1f5f9;
       --line:#d2deeb; --line-soft:#e3eaf2; --line-hover:#a6bfd9; --muted:#64768b; --text:#25364b;
       --heading:#10243c; --control-text:#203247; --code:#1d6e9c;
-      --blue:#2b7de9; --blue-strong:#2563d3; --green:#159b79; --yellow:#b7791f;
-      --red:#d94b68; --purple:#7657c5; --button-start:#3f86dc; --button-end:#2866c4; --button-border:#3578ca; --danger-bg:#c44a68; --danger-border:#b93b5b;
+      --blue:#2b7de9; --blue-strong:#2563d3; --green:#007b70; --yellow:#a45b08;
+      --red:#d94b68; --purple:#7657c5; --button-start:#087e76; --button-end:#08766e; --button-border:#08766e; --danger-bg:#c44a68; --danger-border:#b93b5b;
       --nav-count-text:#47647e; --nav-count-bg:#e7eff8; --telemetry-badge-text:#34495e; --telemetry-badge-bg:#eef4fa; --telemetry-badge-border:#cbd8e6; --telemetry-item-value:#25364b;
       --origin-real-text:#126b52; --origin-real-bg:#e4f6ef; --origin-real-border:#87cbb1;
       --origin-simulation-text:#5b4599; --origin-simulation-bg:#f0ecff; --origin-simulation-border:#b6a9e2;
       --origin-unknown-text:#815b0d; --origin-unknown-bg:#fff5d6; --origin-unknown-border:#e3c46e;
       --message-error-text:#9f1239; --message-error-bg:#fff1f2; --message-error-border:#e11d48;
       --message-success-text:#065f46; --message-success-bg:#ecfdf5; --message-success-border:#059669;
-      --shadow:0 18px 45px rgba(52,83,112,.13); --shadow-soft:0 8px 24px rgba(52,83,112,.1);
+      --shadow:0 3px 10px #132f4708; --shadow-soft:0 2px 5px #132f4706;
     }
     * { box-sizing:border-box; }
     html { scroll-behavior:smooth; }
     body { margin:0; min-height:100vh; font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--text); background:var(--page-bg); transition:background .25s ease,color .2s ease; }
     button,input,select,textarea { font:inherit; }
     button { cursor:pointer; }
-    .top-shell { position:sticky; top:0; z-index:50; border-bottom:1px solid rgba(66,199,255,.22); background:var(--topbar-bg); backdrop-filter:blur(20px); box-shadow:var(--shadow-soft); }
-    .topbar { max-width:1640px; margin:auto; padding:10px 28px 8px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
-    .brand { display:flex; align-items:center; gap:10px; min-width:0; flex:1; }
-    .brand-mark { width:38px; height:38px; flex:0 0 auto; display:grid; place-items:center; border:1px solid rgba(255,255,255,.34); border-radius:12px; color:#07101d; font-size:18px; font-weight:900; background:linear-gradient(135deg,var(--blue),var(--green)); box-shadow:0 0 22px rgba(66,199,255,.24); }
-    .brand h1 { margin:0; font-size:20px; letter-spacing:.01em; color:var(--heading); }
+    .top-shell { position:sticky; top:0; z-index:50; background:#102439; color:#eaf3ff; box-shadow:0 3px 12px #0b223216; }
+    .topbar { max-width:1640px; margin:auto; padding:13px 28px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+    .brand { display:flex; align-items:center; gap:12px; min-width:0; }
+    .brand-mark { width:36px; height:36px; flex:none; display:grid; place-items:center; background:#52deca; color:#102439; border-radius:10px; }
+    .brand h1 { margin:0; font-size:18px; letter-spacing:.01em; color:white; }
+    .topbar .auth-panel { --muted:#bed0df; --heading:white; --surface-raised:#20384e; --control:#192f45; --control-text:white; --line:#40566c; }
     .brand .pill,.brand > div > .muted { display:none; }
     h2 { margin:0 0 14px; font-size:17px; color:var(--heading); } h3 { margin:14px 0 8px; color:var(--heading); font-size:14px; }
     .auth-panel { display:flex; flex-direction:row; align-items:center; justify-content:flex-end; gap:8px; max-width:760px; flex-wrap:wrap; }
@@ -59,26 +60,48 @@
     .auth-panel input { width:190px; }
     .auth-status { display:flex; align-items:center; gap:8px; color:var(--muted); }
     .auth-status strong { color:var(--heading); }
-    .module-nav { max-width:1640px; margin:auto; padding:0 28px 8px; display:flex; gap:7px; overflow-x:auto; scrollbar-width:thin; }
-    .nav-button { width:auto; flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:9px 14px; border:1px solid transparent; border-radius:11px; color:var(--muted); background:transparent; font-weight:750; transition:background .18s ease,border-color .18s ease,color .18s ease,transform .18s ease; }
-    .nav-button:hover { color:var(--heading); border-color:var(--line); background:var(--surface-raised); transform:translateY(-1px); }
-    .nav-button.active { color:var(--heading); border-color:rgba(66,199,255,.65); background:linear-gradient(180deg,rgba(18,53,84,.98),rgba(16,40,62,.98)); box-shadow:inset 0 0 0 1px rgba(66,199,255,.08),0 6px 16px rgba(14,165,233,.12); }
-    .nav-count { min-width:21px; padding:1px 6px; border-radius:999px; color:var(--nav-count-text); background:var(--nav-count-bg); font-size:11px; text-align:center; }
+    .module-nav { max-width:1640px; margin:auto; padding:0 28px; display:flex; gap:6px; overflow-x:auto; scrollbar-width:thin; }
+    .module-nav .nav-button { width:auto; flex:none; display:flex; align-items:center; gap:8px; padding:11px 14px; border:none; border-radius:7px 7px 0 0; color:#b8cadb; background:none; box-shadow:none; transform:none; font-weight:550; }
+    .module-nav .nav-button:hover { background:#1d374f; color:white; }
+    .module-nav .nav-button.active { color:#71efdc; background:#193b4b; box-shadow:inset 0 -3px #52deca; }
+    .nav-count { min-width:20px; padding:1px 6px; border-radius:6px; color:inherit; background:#ffffff12; font-size:11px; text-align:center; }
     main { max-width:1640px; margin:auto; padding:28px 28px 48px; }
     .dashboard-module[hidden],.toolbar[hidden],.auth-status[hidden] { display:none !important; }
     .module-heading { display:flex; justify-content:space-between; gap:16px; align-items:flex-end; margin:2px 0 20px; }
     .module-heading h2 { margin:0; font-size:24px; letter-spacing:-.015em; }
     .module-heading p { margin:3px 0 0; color:var(--muted); }
     .grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:18px; }
-    .card { grid-column:span 12; min-width:0; padding:20px; border:1px solid var(--line-soft); border-radius:18px; background:var(--surface); box-shadow:var(--shadow); transition:border-color .2s ease,box-shadow .2s ease,transform .2s ease; }
-    .card:hover { border-color:var(--line-hover); box-shadow:0 20px 54px rgba(0,0,0,.18); }
+    .card { grid-column:span 12; min-width:0; padding:20px; border:1px solid var(--line-soft); border-radius:13px; background:var(--surface); box-shadow:var(--shadow); transition:border-color .2s ease,box-shadow .2s ease,transform .2s ease; }
+
     .half { grid-column:span 6; } .third { grid-column:span 4; } .two-third { grid-column:span 8; } .quarter { grid-column:span 3; }
     .stat-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:14px; }
-    .stat-card { position:relative; overflow:hidden; padding:16px 17px; border:1px solid var(--line-soft); border-radius:16px; background:linear-gradient(145deg,var(--surface-raised),var(--surface)); box-shadow:var(--shadow-soft); }
-    .stat-card::before { content:""; position:absolute; inset:0 auto auto 0; width:100%; height:2px; background:linear-gradient(90deg,var(--blue),var(--green)); opacity:.82; }
+    .stat-card { position:relative; min-width:0; padding:17px 19px; border:1px solid var(--line-soft); border-radius:13px; background:var(--surface); box-shadow:var(--shadow-soft); font-variant-numeric:tabular-nums; }
+    .stat-icon { position:absolute; top:16px; right:16px; padding:8px; width:36px; height:36px; border-radius:10px; color:var(--tone,var(--green)); background:color-mix(in srgb,currentColor 10%,transparent); }
+    .stat-card:nth-child(2) { --tone:var(--blue); }
+    .stat-card:nth-child(3) { --tone:var(--purple); }
+    .stat-card:nth-child(4) { --tone:var(--yellow); }
+    #gpuList { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:12px; }
+    #gpuList > .warn { grid-column:1/-1; }
+    .gpu-unit { min-width:0; background:var(--surface-inset); border:1px solid var(--line-soft); border-radius:10px; padding:16px; overflow-wrap:anywhere; }
+    .gpu-unit header,.gpu-memory { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; }
+    .gpu-unit header { font-size:15px; font-weight:650; margin-bottom:4px; }
+    .gpu-memory { margin-top:18px; font-size:12px; font-variant-numeric:tabular-nums; }
+    .gpu-meter { margin:7px 0 10px; background:var(--line); border-radius:4px; height:6px; overflow:hidden; }
+    .gpu-meter div { height:100%; background:var(--green); border-radius:inherit; }
+    .activity-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+    .activity-heading h2 { margin:0; }
+    .activity-row { display:grid; grid-template-columns:84px minmax(0,1fr) minmax(90px,18%) 104px; align-items:center; padding:12px 2px; gap:12px; border-top:1px solid var(--line-soft); }
+    .activity-row strong,.activity-row .muted { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .activity-row span:last-child { text-align:right; }
+    @media(max-width:650px) {
+      .activity-row { grid-template-columns:48px minmax(0,1fr) auto; font-size:12px; gap:6px; }
+      .activity-row .muted { display:none; }
+    }
+    .gpu-unit details { margin-top:12px; font-size:12px; }
+    .gpu-unit summary { cursor:pointer; }
     .telemetry-latency-grid { grid-template-columns:repeat(6,minmax(0,1fr)); margin:0 0 14px; }
     .telemetry-latency-grid .stat-value { font-size:21px; }
-    .stat-label { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.08em; }
+    .stat-label { font-weight:600; color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.08em; }
     .stat-value { margin-top:5px; font-size:27px; font-weight:800; color:var(--heading); letter-spacing:-.02em; }
     .stat-detail { margin-top:3px; color:var(--muted); font-size:12px; }
     .muted { color:var(--muted); } .ok { color:var(--green); } .bad { color:var(--red); } .warn { color:var(--yellow); }
@@ -86,8 +109,8 @@
     input,select,textarea,button { width:100%; min-height:40px; padding:9px 11px; border:1px solid var(--line); border-radius:10px; color:var(--control-text); background:var(--control); transition:border-color .18s ease,box-shadow .18s ease,background .18s ease,transform .18s ease; }
     input::placeholder,textarea::placeholder { color:var(--muted); }
     input:focus,select:focus,textarea:focus { outline:2px solid rgba(66,199,255,.22); border-color:var(--blue-strong); box-shadow:0 0 0 4px rgba(66,199,255,.08); }
-    button { border-color:var(--button-border); background:linear-gradient(180deg,var(--button-start),var(--button-end)); font-weight:700; }
-    button:hover { filter:brightness(1.08); transform:translateY(-1px); } button.secondary { border-color:var(--line); background:var(--surface-raised); } button.danger { border-color:var(--danger-border); background:var(--danger-bg); }
+    button { color:white; border-color:var(--button-border); background:linear-gradient(180deg,var(--button-start),var(--button-end)); font-weight:700; }
+    button:hover { filter:brightness(1.08); transform:translateY(-1px); } button.secondary { color:var(--control-text); border-color:var(--line); background:var(--surface-raised); } button.danger { border-color:var(--danger-border); background:var(--danger-bg); }
     button.inline { width:auto; min-height:36px; padding:7px 11px; margin:2px; } button:disabled { cursor:not-allowed; opacity:.45; filter:none; }
     .theme-toggle { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-width:98px; }
     .theme-toggle-icon { font-size:15px; line-height:1; }
@@ -103,7 +126,7 @@
     form.compact-submission > p.muted,form.compact-submission > p.warn { max-height:0; margin-top:0; margin-bottom:0; overflow:hidden; opacity:0; transition:max-height .18s ease,margin .18s ease,opacity .18s ease; }
     form.compact-submission.context-help-visible > p.muted,form.compact-submission.context-help-visible > p.warn { max-height:180px; margin-top:2px; margin-bottom:2px; opacity:1; }
     .toolbar:not(.auth-token-toolbar):not(.auth-login-toolbar) > input:not([type=checkbox]),.toolbar:not(.auth-token-toolbar):not(.auth-login-toolbar) > select { width:auto; min-width:110px; max-width:280px; }
-    .table-wrap { overflow:auto; border:1px solid var(--line-soft); border-radius:13px; background:var(--surface-inset); }
+    .table-wrap,.table-scroll { overflow:auto; border:1px solid var(--line-soft); border-radius:13px; background:var(--surface-inset); }
     table { width:100%; border-collapse:collapse; font-size:13px; } th,td { padding:10px; border-bottom:1px solid var(--line-soft); text-align:left; vertical-align:top; } thead { background:var(--table-head); } table thead th { position:sticky; top:0; z-index:1; color:var(--table-head-text); background:var(--table-head); border-bottom:2px solid var(--table-head-border); font-size:11px; font-weight:800; letter-spacing:.045em; white-space:nowrap; } tbody tr { transition:background .16s ease; } tbody tr:nth-child(even):not(.dataset-group-row) { background:var(--table-row-alt); } tbody tr:hover { background:var(--table-row-hover); } tr:last-child td { border-bottom:0; }
     /* Keep training task management readable without making the status cell
        determine the table's minimum width. Long dependency IDs/errors wrap in
@@ -351,8 +374,6 @@
     .card > h2 { letter-spacing:-.01em; }
     .auth-panel .toolbar:first-child { justify-content:flex-end; }
     .auth-panel .toolbar:last-child { opacity:.9; }
-    html[data-theme="light"] .nav-button.active { color:#08324b; background:linear-gradient(180deg,#d8f4ff,#c8e9f7); }
-    html[data-theme="light"] .nav-button.active .nav-count { color:#0e5270; background:#b4dced; }
     html[data-theme="light"] .episode-panel,
     html[data-theme="light"] .media-card,
     html[data-theme="light"] .chart-shell,
@@ -446,15 +467,30 @@
       .training-output-heading > .muted { flex:1 1 100%; text-align:left; }
       .checkpoint-row-actions { gap:3px; }
     }
+    :focus-visible { outline:3px solid #26b9aa; outline-offset:2px; }
+    @media(max-width:760px) {
+      .top-shell { position:relative; }
+      .topbar { gap:10px; }
+      .auth-panel { flex-direction:row; justify-content:flex-start; }
+      .auth-panel > .toolbar,.auth-panel > .auth-status { max-width:100%; flex-wrap:wrap; }
+      .auth-panel input { flex:1 1 115px; min-width:0; }
+      .module-heading { flex-wrap:wrap; gap:6px; }
+      .stat-card { padding:12px; }
+      .stat-icon { top:10px; right:9px; width:24px; height:24px; padding:4px; }
+      .stat-grid { gap:8px; }
+      .stat-value { font-size:23px; }
+      .card { padding:14px; }
+      #message { top:8px; }
+    }
   </style>
   <script>
     (() => {
-      let theme = 'dark';
+      let theme = 'light';
       try {
         const stored = localStorage.getItem('bimanualVlaTheme');
         theme = stored === 'light' || stored === 'dark'
           ? stored
-          : (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+          : 'light';
       } catch (error) {}
       document.documentElement.dataset.theme = theme;
     })();
@@ -668,7 +704,7 @@ ${item.path}
   <div class="top-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">π</div>
+        <div class="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h4l5 12 5-12h4M3 18h3l2-5m13 5h-3l-2-5"/></svg></div>
         <div><h1>{{ dashboard_title }}</h1></div>
       </div>
       <div class="auth-panel">
@@ -703,13 +739,17 @@ ${item.path}
     <section id="module-overview" class="dashboard-module" data-module="overview">
       <div class="module-heading"><div><h2>系统总览</h2><p>快速查看服务器资源、数据资产和任务运行状态。</p></div><div id="lastRefresh" class="muted">尚未刷新</div></div>
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">GPU 可用</div><div id="summaryGpu" class="stat-value">-</div><div id="summaryGpuDetail" class="stat-detail">等待状态数据</div></div>
-        <div class="stat-card"><div class="stat-label">数据集</div><div id="summaryDatasets" class="stat-value">-</div><div id="summaryFrames" class="stat-detail">-</div></div>
-        <div class="stat-card"><div class="stat-label">训练任务</div><div id="summaryTraining" class="stat-value">-</div><div id="summaryTrainingDetail" class="stat-detail">-</div></div>
-        <div class="stat-card"><div class="stat-label">Policy</div><div id="summaryPolicies" class="stat-value">-</div><div id="summaryPolicyDetail" class="stat-detail">-</div></div>
+        <div class="stat-card"><svg class="stat-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"/></svg><div class="stat-label">可用 GPU</div><div id="summaryGpu" class="stat-value">-</div><div id="summaryGpuDetail" class="stat-detail">等待状态数据</div></div>
+        <div class="stat-card"><svg class="stat-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg><div class="stat-label">数据集</div><div id="summaryDatasets" class="stat-value">-</div><div id="summaryFrames" class="stat-detail">-</div></div>
+        <div class="stat-card"><svg class="stat-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><div class="stat-label">活跃任务</div><div id="summaryTraining" class="stat-value">-</div><div id="summaryTrainingDetail" class="stat-detail">-</div></div>
+        <div class="stat-card"><svg class="stat-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3"/></svg><div class="stat-label">{{ "在线 Policy" if enable_policy else "评估任务" }}</div><div id="summaryPolicies" class="stat-value">-</div><div id="summaryPolicyDetail" class="stat-detail">-</div></div>
       </div>
       <div class="grid">
-        <div class="card half"><h2>4×4090 GPU 资源</h2><div id="gpuList"><span class="muted">等待状态数据。</span></div></div>
+        <div class="card"><h2>4×4090 GPU 资源</h2><div id="gpuList"><span class="muted">等待状态数据。</span></div></div>
+        <div class="card">
+          <div class="activity-heading"><h2>活跃任务</h2><span class="muted" id="activityCount"></span></div>
+          <div id="overviewActivity"><span class="muted">等待任务数据。</span></div>
+        </div>
         {% if dashboard_profile == "simulation" %}<div class="card"><h2>H100 / H200 Slurm 资源</h2><p class="muted">只通过 SSH + Slurm 只读查询，不在 H100/H200 上开启 Dashboard 端口。</p><pre id="clusterResources">等待状态数据。</pre></div>{% endif %}
       </div>
     </section>
@@ -5119,10 +5159,23 @@ async function loadGpuResources() {
 }
 
 function fillGpus(items, error = '') {
-  document.getElementById('gpuList').innerHTML = items.map(g => `
-    <div><span class="pill">GPU ${g.index}</span> ${esc(g.name)} · ${g.memory_used_mib}/${g.memory_total_mib} MiB · ${g.compute_available === false ? '<span class="bad">CUDA unavailable</span>' : g.processes.length ? '<span class="warn">busy</span>' : '<span class="ok">free</span>'}
-    ${g.health_issue ? `<div class="bad">${esc(g.health_issue)}</div>` : ''}
-    ${g.processes.map(p => `<div class="muted">PID ${esc(p.pid)} · 用户 ${esc(p.user || 'unknown')} · ${esc(p.name || '-')} · ${esc(p.memory_mib == null ? '-' : p.memory_mib)} MiB</div>`).join('')}</div>`).join('') || '<div class="muted">尚未获取 GPU 数据</div>';
+  const expanded = new Set(Array.from(document.querySelectorAll('#gpuList details[open]'), el => el.dataset.gpu));
+  document.getElementById('gpuList').innerHTML = items.map(g => {
+    const processes = g.processes || [];
+    const used = Number(g.memory_used_mib), total = Number(g.memory_total_mib);
+    const measured = g.memory_used_mib != null && Number.isFinite(used) && used >= 0 && Number.isFinite(total) && total > 0;
+    const percent = measured ? Math.min(100, used / total * 100) : 0;
+    const state = g.compute_available === false ? '<span class="bad">CUDA 不可用</span>'
+      : processes.length ? '<span class="warn">使用中</span>' : '<span class="ok">空闲</span>';
+    return `<article class="gpu-unit">
+      <header><strong>GPU ${esc(g.index)}</strong>${state}</header>
+      <div class="muted">${esc(g.name)}</div>
+      <div class="gpu-memory"><span>${measured ? used + ' / ' + total + ' MiB' : '显存数据缺失'}</span>${measured ? percent.toFixed(1) + '%' : ''}</div>
+      <div class="gpu-meter"><div style="width:${percent}%"></div></div>
+      ${g.health_issue ? `<div class="bad">${esc(g.health_issue)}</div>` : ''}
+      ${processes.length ? `<details data-gpu="${esc(g.index)}" ${expanded.has(String(g.index)) ? 'open' : ''}><summary>${processes.length} 个进程</summary>${processes.map(p => `<div class="muted">PID ${esc(p.pid)} · ${esc(p.user || 'unknown')} · ${esc(p.name || '-')} · ${esc(p.memory_mib ?? '-')} MiB</div>`).join('')}</details>` : ''}
+    </article>`;
+  }).join('') || '<div class="muted">尚未获取 GPU 数据</div>';
   if (error) document.getElementById('gpuList').insertAdjacentHTML('afterbegin', `<div class="warn">${esc(error)}</div>`);
 }
 
@@ -6287,6 +6340,21 @@ function fillTasks(items) {
   updateClientCommand();
 }
 
+function renderActivity(tasks) {
+  const types = {train:'训练', norm:'归一化', eval:'评估', transfer:'传输'};
+  const states = {starting:'启动中', running:'运行中', stopping:'停止中', waiting_norm:'等待归一化', waiting_gpu:'等待 GPU'};
+  const visible = tasks.slice(0, 5);
+  document.getElementById('activityCount').textContent = tasks.length > visible.length
+    ? `显示 ${visible.length} / ${tasks.length}` : `${tasks.length} 项`;
+  document.getElementById('overviewActivity').innerHTML = visible.map(task => {
+    const m = task.metadata || {};
+    const title = esc(m.exp_name || m.dataset_id || task.name || task.id || '—');
+    return `<div class="activity-row"><span>${types[task.type]}</span>
+      <strong title="${title}">${title}</strong><span class="muted">${esc(m.execution_target || m.runtime || '—')}</span>
+      <span class="${stateClass(task.state)}">${states[task.state]}</span></div>`;
+  }).join('') || '<span class="muted">当前没有活跃任务。</span>';
+}
+
 function updateSummaries(data) {
   const gpus = data.gpus || [];
   const datasets = dashboardDatasets(data.datasets || []);
@@ -6308,9 +6376,13 @@ function updateSummaries(data) {
   document.getElementById('summaryDatasets').textContent = String(datasets.length);
   document.getElementById('summaryFrames').textContent = `${frames.toLocaleString()} frames`;
   document.getElementById('summaryTraining').textContent = String(activeTraining.length);
-  document.getElementById('summaryTrainingDetail').textContent = `${trainTasks.length} train · ${normTasks.length} norm · ${transferTasks.length} transfer`;
-  document.getElementById('summaryPolicies').textContent = String(activePolicies.length);
-  document.getElementById('summaryPolicyDetail').textContent = observation && observation.fresh ? 'telemetry 新鲜' : '暂无新鲜 telemetry';
+  renderActivity(activeTraining);
+  document.getElementById('summaryTrainingDetail').textContent =
+    `${activeTraining.filter(t => t.state === 'running').length} 运行中 · ${activeTraining.filter(t => t.state.startsWith('waiting')).length} 等待中`;
+  document.getElementById('summaryPolicies').textContent = String(ENABLE_POLICY ? activePolicies.length : evalTasks.length);
+  document.getElementById('summaryPolicyDetail').textContent = ENABLE_POLICY
+    ? (observation && observation.fresh ? '遥测已更新' : '暂无最新遥测')
+    : `${evalTasks.filter(t => ACTIVE_STATES.has(t.state)).length} 个活跃评估任务`;
   document.getElementById('navOverviewCount').textContent = String(activeTraining.length + activePolicies.length);
   document.getElementById('navDatasetCount').textContent = String(datasets.length);
   document.getElementById('navTrainingCount').textContent = String(activeTraining.length);

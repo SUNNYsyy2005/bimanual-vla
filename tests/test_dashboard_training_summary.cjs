@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
 const template = fs.readFileSync('server_4090/templates/index.html','utf8');
-const source = template.slice(template.indexOf('function trainingJobParameters('),template.indexOf('function fillTasks(items)'));
+const source = template.slice(template.indexOf('function finetuningSummary('),template.indexOf('function fillTasks(items)'));
 const ctx = {esc: x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;'), modelVariantLabel: x=>x, trainingMetricInline:()=>'<br>step 300'};
 vm.createContext(ctx);vm.runInContext(source,ctx);
 test('training summary shows actual tuning and cluster cards; moves technical fields into details',()=>{
