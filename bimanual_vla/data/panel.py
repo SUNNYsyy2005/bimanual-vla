@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+from datetime import datetime
 from pathlib import Path
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import Callable, Iterable
 
 import numpy as np
 
+from bimanual_vla.data.playback import Playback, nearest
 from bimanual_vla.data.action_conventions import rotation6d_to_matrix
 from bimanual_vla.data.analysis import (
     AnalysisData,
@@ -200,7 +202,7 @@ class DataProcessPanel(ttk.Frame):
     """
 
     def __init__(self, parent: tk.Misc, roots_provider: Callable[[], Iterable[Path]]) -> None:
-        super().__init__(parent, padding=24)
+        super().__init__(parent, padding=16)
         self.font_name = tkfont.nametofont("TkDefaultFont").actual("family")
         self.roots_provider = roots_provider
         self.sources: list[Path] = []
@@ -211,7 +213,7 @@ class DataProcessPanel(ttk.Frame):
         self._load_request_id = 0
         self.start_var = tk.StringVar(value="0.00")
         self.end_var = tk.StringVar(value="0.00")
-        self.source_filter_var = tk.StringVar(value="Run")
+        self.source_filter_var = tk.StringVar(value="All")
         self.start_label_var = tk.StringVar(value="0.00 s")
         self.end_label_var = tk.StringVar(value="0.00 s")
         self._range_update_guard = False
@@ -314,6 +316,8 @@ class DataProcessPanel(ttk.Frame):
         source_scroll = ttk.Scrollbar(source_box, orient="vertical", command=self.source_tree.yview)
         source_scroll.grid(row=0, column=1, sticky="ns")
         self.source_tree.configure(yscrollcommand=source_scroll.set)
+        analysis_style.map("Analysis.Treeview", background=[("selected", "#08796f")],
+                           foreground=[("selected", "white")])
         self.source_tree.bind("<<TreeviewSelect>>", self._source_selected)
         ttk.Label(left, textvariable=self.status_var, foreground="#51687c", wraplength=300).grid(
             row=2, column=0, sticky="w", pady=(8, 0)
@@ -337,7 +341,7 @@ class DataProcessPanel(ttk.Frame):
 
         charts = ttk.Frame(notebook, padding=(0, 0, 0, 4))
         charts.columnconfigure(0, weight=1)
-        charts.rowconfigure(2, weight=1)
+        charts.rowconfigure(3, weight=1)
         notebook.add(charts, text="Charts")
 
         summary = ttk.LabelFrame(overview, text="Summary", padding=10)
@@ -427,8 +431,14 @@ class DataProcessPanel(ttk.Frame):
         jitter_scroll.grid(row=4, column=4, sticky="ns", padx=(4, 4), pady=(0, 4))
         self.jitter_tree.configure(yscrollcommand=jitter_scroll.set)
 
+        self.axis = None
+        self.playback = Playback(charts, self._cursor)
+        self.playback.grid(row=0, column=0, sticky="ew", pady=(10, 0))
+        charts.bind("<Configure>", lambda event: self.playback.strip.configure(
+            height=max(94, min(250, event.height // 4, event.width // 5))))
+        notebook.select(charts)
         controls = ttk.LabelFrame(charts, text="Analysis range", padding=8)
-        controls.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        controls.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         controls.columnconfigure(1, weight=1)
         controls.columnconfigure(4, weight=1)
         ttk.Label(controls, text="Start").grid(row=0, column=0, sticky="w", padx=(0, 8))
@@ -443,29 +453,29 @@ class DataProcessPanel(ttk.Frame):
         ttk.Label(controls, textvariable=self.selection_var, foreground="#51687c").grid(row=1, column=0, columnspan=7, sticky="w", pady=(6, 0))
 
         chart_controls = ttk.Frame(charts)
-        chart_controls.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        chart_controls.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         ttk.Label(chart_controls, text="Group").pack(side="left")
         self.group_selector = ttk.Combobox(
             chart_controls, textvariable=self.group_var, state="readonly",
-            values=tuple(PLOT_GROUPS), width=15,
+            values=tuple(PLOT_GROUPS), width=11,
         )
-        self.group_selector.pack(side="left", padx=(8, 12))
+        self.group_selector.pack(side="left", padx=(5, 8))
         self.group_selector.bind("<<ComboboxSelected>>", lambda _event: self._group_changed())
         ttk.Label(chart_controls, text="View").pack(side="left")
         self.plot_selector = ttk.Combobox(
             chart_controls, textvariable=self.plot_var, state="readonly",
-            values=PLOT_GROUPS["Trajectory"], width=27,
+            values=PLOT_GROUPS["Trajectory"], width=20,
         )
-        self.plot_selector.pack(side="left", padx=(8, 12))
+        self.plot_selector.pack(side="left", padx=(5, 8))
         self.plot_selector.bind("<<ComboboxSelected>>", lambda _event: self._plot_changed())
         ttk.Label(chart_controls, text="Signal").pack(side="left")
-        self.signal_selector = ttk.Combobox(chart_controls, textvariable=self.signal_var, state="readonly", values=("",), width=18)
+        self.signal_selector = ttk.Combobox(chart_controls, textvariable=self.signal_var, state="readonly", values=("",), width=13)
         self.signal_selector.pack(side="left", padx=8)
         self.signal_selector.bind("<<ComboboxSelected>>", lambda _event: self._refresh_chart())
         self.reset_3d_button = ttk.Button(chart_controls, text="Reset 3D view", command=self._reset_3d_view)
 
         self.chart = tk.Canvas(charts, background="#ffffff", highlightthickness=1, highlightbackground="#d9dde5")
-        self.chart.grid(row=2, column=0, sticky="nsew")
+        self.chart.grid(row=3, column=0, sticky="nsew")
         self.chart.bind("<Configure>", lambda _event: self._draw_chart())
         self.chart.bind("<ButtonPress-1>", self._eef_drag_start)
         self.chart.bind("<B1-Motion>", self._eef_drag_move)
@@ -475,9 +485,12 @@ class DataProcessPanel(ttk.Frame):
         self.chart.bind("<Button-4>", self._eef_mouse_wheel)
         self.chart.bind("<Button-5>", self._eef_mouse_wheel)
         self.legend_frame = ttk.Frame(charts)
-        self.legend_frame.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        self.legend_frame.grid(row=4, column=0, sticky="ew", pady=(8, 0))
         for column in range(3):
             self.legend_frame.columnconfigure(column, weight=1)
+
+        for sequence in ("<ButtonPress-1>", "<B1-Motion>"):
+            self.chart.bind(sequence, self._seek_chart, add="+")
 
         events = ttk.LabelFrame(overview_body, text="Events in selected range", padding=6)
         events.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
@@ -506,6 +519,12 @@ class DataProcessPanel(ttk.Frame):
         def scan() -> None:
             try:
                 sources = scan_analysis_sources(roots)
+                def modified(path):
+                    try:
+                        return path.stat().st_mtime
+                    except OSError:
+                        return 0
+                sources.sort(key=modified, reverse=True)
                 error = None
             except Exception as exc:  # keep refresh non-fatal
                 sources, error = [], exc
@@ -540,7 +559,13 @@ class DataProcessPanel(ttk.Frame):
         ]
         for index, path in enumerate(self.displayed_sources):
             kind = "Run" if path.is_dir() else "Episode"
-            label = path.name if path.is_dir() else f"{path.parent.name}/{path.name}"
+            label = path.name if kind == "Run" else f"{path.parent.name}/{path.name}"
+            if kind == "Run":
+                try:
+                    stamp = datetime.strptime(path.name.split("_")[0], "%Y%m%dT%H%M%S.%f%z")
+                    label = stamp.strftime("%Y-%m-%d   %H:%M:%S.%f")[:-3]
+                except ValueError:
+                    pass
             iid = str(index)
             self.source_tree.insert("", "end", iid=iid, values=(kind, label))
             if current is not None and path == current:
@@ -608,12 +633,14 @@ class DataProcessPanel(ttk.Frame):
     def _apply_loaded_source(self, data: AnalysisData) -> None:
         self.data = data
         self.pose_cache.pop(data.path, None)
+        self._range_update_guard = True
         self.start_scale.configure(to=max(0.01, data.duration_s))
         self.end_scale.configure(to=max(0.01, data.duration_s))
         self.start_scale.set(0.0)
         self.end_scale.set(data.duration_s)
-        self.start_var.set("0.00")
-        self.end_var.set(f"{data.duration_s:.2f}")
+        self._range_update_guard = False
+        self.start_var.set("0")
+        self.end_var.set(str(data.duration_s))
         self._sync_plot_options()
         self.status_var.set(f"Loaded {data.label} · {data.sample_count} samples")
         self.apply_range()
@@ -655,6 +682,9 @@ class DataProcessPanel(ttk.Frame):
         self.refresh_sources()
 
     def _clear_view(self) -> None:
+        self.axis = None
+        if hasattr(self, "playback"):
+            self.playback.select(None)
         for variable in self.metric_vars.values():
             variable.set("—")
         self.selection_var.set("No data selected")
@@ -684,8 +714,8 @@ class DataProcessPanel(ttk.Frame):
             else:
                 self.start_scale.set(end)
                 start = end
-        self.start_var.set(f"{start:.2f}")
-        self.end_var.set(f"{end:.2f}")
+        self.start_var.set(str(start))
+        self.end_var.set(str(end))
         self.start_label_var.set(f"{start:.2f} s")
         self.end_label_var.set(f"{end:.2f} s")
         self.apply_range()
@@ -707,16 +737,19 @@ class DataProcessPanel(ttk.Frame):
             messagebox.showerror("Invalid range", "The selected range is invalid.", parent=self)
             return
         start, end = selection_indices(self.data, start_s, end_s)
-        self.start_var.set(f"{self.data.timestamps[start] - self.data.timestamps[0]:.2f}")
-        self.end_var.set(f"{self.data.timestamps[end] - self.data.timestamps[0]:.2f}")
-        self.start_label_var.set(f"{self.start_var.get()} s")
-        self.end_label_var.set(f"{self.end_var.get()} s")
+        end = max(start, end)
+        self.start_var.set(str(self.data.timestamps[start] - self.data.timestamps[0]))
+        self.end_var.set(str(self.data.timestamps[end] - self.data.timestamps[0]))
+        self.start_label_var.set(f"{float(self.start_var.get()):.2f} s")
+        self.end_label_var.set(f"{float(self.end_var.get()):.2f} s")
         self._range_update_guard = True
         try:
             self.start_scale.set(float(self.start_var.get()))
             self.end_scale.set(float(self.end_var.get()))
         finally:
             self._range_update_guard = False
+        if hasattr(self, "playback"):
+            self.playback.select(self.data, start, end)
         metrics = compute_metrics(self.data, start, end)
         self.selection_var.set(
             f"Samples {start + 1}–{end + 1} · {metrics['start_s']:.2f}–{metrics['end_s']:.2f}s"
@@ -967,7 +1000,7 @@ class DataProcessPanel(ttk.Frame):
                 pady=2,
                 fg=color if variable.get() else "#9aa0a6",
                 activeforeground=color,
-                selectcolor="#ffffff",
+                bg="white", activebackground="#eef6f7", selectcolor="#ffffff",
                 relief="flat",
                 highlightthickness=0,
             )
@@ -982,7 +1015,7 @@ class DataProcessPanel(ttk.Frame):
         if marker_items:
             marker_title = ttk.Label(
                 self.legend_frame,
-                text="Event markers (each vertical line is one event):",
+                text="Events",
                 foreground="#51687c",
             )
             marker_title.grid(
@@ -994,7 +1027,7 @@ class DataProcessPanel(ttk.Frame):
                 pady=(6, 1),
             )
             for index, (label, color) in enumerate(marker_items):
-                marker = tk.Frame(self.legend_frame)
+                marker = tk.Frame(self.legend_frame, bg="white")
                 marker.grid(
                     row=series_rows + 1 + index // 3,
                     column=index % 3,
@@ -1331,9 +1364,10 @@ class DataProcessPanel(ttk.Frame):
         if canvas is None:
             return
         canvas.delete("all")
+        self.axis = None
         self.chart_legend_regions = []
         width = max(320, canvas.winfo_width())
-        height = max(220, canvas.winfo_height())
+        height = max(100, canvas.winfo_height())
         if self.plot_var.get() == "3D trajectory" and self.data is not None:
             try:
                 poses = self.pose_cache.get(self.data.path)
@@ -1380,9 +1414,13 @@ class DataProcessPanel(ttk.Frame):
         if not len(finite_x):
             return
         xmin, xmax = float(np.min(finite_x)), float(np.max(finite_x))
+        if getattr(self, "data", None) is not None and hasattr(self, "playback"):
+            xmin = min(xmin, float(self.start_var.get()))
+            xmax = max(xmax, float(self.end_var.get()))
         if math.isclose(xmin, xmax):
             xmax = xmin + 1.0
         xscale = (width - left - right) / (xmax - xmin)
+        self.axis = left, width - right, top, height - bottom, xmin, xscale
         yscale = (height - top - bottom) / (ymax - ymin)
         for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
             y = top + fraction * (height - top - bottom)
@@ -1393,7 +1431,7 @@ class DataProcessPanel(ttk.Frame):
         canvas.create_line(left, height - bottom, width - right, height - bottom, fill="#9aa0a6")
         canvas.create_text(left, height - 14, text=f"{xmin:.2f}s", fill="#51687c", anchor="w", font=(self.font_name, -11))
         canvas.create_text(width - right, height - 14, text=f"{xmax:.2f}s", fill="#51687c", anchor="e", font=(self.font_name, -11))
-        canvas.create_text(10, top, text=self.chart_y_label, fill="#51687c", anchor="nw", font=(self.font_name, -11))
+        canvas.create_text(10, 2, text=self.chart_y_label, fill="#51687c", anchor="nw", font=(self.font_name, -11))
         if not visible_series:
             canvas.create_text(width / 2, (top + height - bottom) / 2,
                                text="All curves are hidden", fill="#51687c",
@@ -1416,7 +1454,7 @@ class DataProcessPanel(ttk.Frame):
                         else:
                             canvas.create_line(
                                 x_pixel, top, x_pixel, height - bottom,
-                                fill=color, dash=(4, 3), width=1,
+                                fill="#f8c6ba" if len(marker_times) > 20 else color, dash=(3, 5), width=1,
                             )
         for series_index, (label, values, color) in enumerate(self.chart_series):
             is_visible = visible.get(label, True)
@@ -1458,3 +1496,22 @@ class DataProcessPanel(ttk.Frame):
             if len(points) > 3:
                 canvas.create_line(*points, fill=color, width=1.5, smooth=False,
                                    dash=dash_pattern or "")
+
+        if hasattr(self, "playback"):
+            self._cursor()
+
+    def _cursor(self):
+        if self.axis and self.chart is not None:
+            self.chart.delete("playhead")
+            if self.playback.seconds is not None:
+                left, right, top, bottom, xmin, scale = self.axis
+                x = left + (self.playback.seconds - xmin) * scale
+                if left <= x <= right:
+                    self.chart.create_line(x, top, x, bottom, fill="#08796f", width=2, tags="playhead")
+
+    def _seek_chart(self, event):
+        if self.axis and self.data is not None:
+            left, right, top, bottom, xmin, scale = self.axis
+            if left <= event.x <= right and top <= event.y <= bottom:
+                stamp = self.data.timestamps[0] + xmin + (event.x - left) / scale
+                self.playback.seek(nearest(self.data.timestamps, stamp))
