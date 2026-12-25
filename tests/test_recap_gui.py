@@ -63,6 +63,7 @@ def test_gui_uses_final_status_after_process_exit_even_when_poll_missed_a_press(
 def test_inference_finish_labels_before_restoring_idle_vr():
     order = []
     ui = SimpleNamespace(
+        inference_pause_button=None,
         inference_process=None, inference_restart_requested=False,
         inference_return_after_stop=False, inference_return_only=False,
         inference_pid_var=Mock(), inference_manual_trigger_path=None,
@@ -78,6 +79,7 @@ def test_inference_finish_labels_before_restoring_idle_vr():
 @pytest.mark.parametrize("code,return_only", [(2, False), (0, True)])
 def test_failed_exit_and_home_only_process_never_open_outcome_dialog(code, return_only):
     ui = SimpleNamespace(
+        inference_pause_button=None,
         inference_process=None, inference_restart_requested=False,
         inference_return_after_stop=False, inference_return_only=return_only,
         inference_pid_var=Mock(), inference_manual_trigger_path=None,
@@ -119,6 +121,7 @@ def test_idle_recap_uses_adb_scan_without_deployment_status():
     from bimanual_vla.collection.quest.devices import ADBDevice
 
     ui = SimpleNamespace(
+        inference_pause_button=None,
         _quest_scan_busy=False, quest_adb_serial_var=Mock(get=lambda: "quest"),
         quest_device_status_var=Mock(), piper=None,
         _inference_running=lambda: False, _replay_running=lambda: False,
@@ -140,6 +143,7 @@ def test_idle_recap_uses_adb_scan_without_deployment_status():
 
 def test_idle_recap_refreshes_expired_adb_status():
     ui = SimpleNamespace(
+        inference_pause_button=None,
         _inference_running=lambda: False, quest_adb_serial_var=Mock(get=lambda: "quest"),
         recap_enabled_var=Mock(get=lambda: True), _quest_scan_busy=False,
         _recap_adb_status=("quest", 0, {"vr_connection": "connected (ADB)"}),

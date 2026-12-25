@@ -47,7 +47,7 @@ class InferenceProcessTest(unittest.TestCase):
             inference_log_widget=Mock(), _append_inference_log=Mock(),
             inference_stop_requested=False, inference_process=None,
             inference_status_var=Mock(), inference_pid_var=Mock(),
-            inference_stop_button=Mock(), messages=queue.Queue(),
+            inference_stop_button=Mock(), inference_pause_button=None, messages=queue.Queue(),
             _set_connection_config_enabled=Mock(), _update_mode_controls=Mock(),
         )
 

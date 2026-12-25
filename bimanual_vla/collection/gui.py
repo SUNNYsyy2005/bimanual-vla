@@ -1118,8 +1118,10 @@ def build_return_home_command(command, pose_path):
 class CollectorGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Super GUI")
-        self.root.geometry("1800x1200")
+        self.root.title("Bimanual VLA · Robot Console")
+        width = min(1680, self.root.winfo_screenwidth() - 48)
+        height = min(1080, self.root.winfo_screenheight() - 96)
+        self.root.geometry(f"{width}x{height}")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.hardware_config = load_hardware_config()
         self.gui_preferences = load_gui_preferences()
@@ -1493,58 +1495,61 @@ class CollectorGUI:
 
     def _build_ui(self):
         colors = {
-            "window": "#eef1f5",
+            "window": "#f1f5f9",
             "surface": "#ffffff",
-            "surface_alt": "#f7f8fa",
-            "border": "#d9dde5",
-            "text": "#202124",
-            "secondary": "#68707d",
-            "accent": "#1a73e8",
-            "accent_teal": "#0f9d8a",
-            "accent_coral": "#e76f51",
-            "accent_violet": "#7c4dff",
-            "camera": "#16181c",
+            "surface_alt": "#eff5f8",
+            "border": "#d9e3eb",
+            "text": "#142d43",
+            "secondary": "#51687c",
+            "accent": "#176478",
+            "accent_teal": "#08796f",
+            "accent_slate": "#394d65",
+            "camera": "#142b40",
         }
         self.root.configure(bg=colors["window"])
+        # Pixel sizes match the fixed camera and form padding on high-DPI X11.
         available_fonts = set(tkfont.families(self.root))
-        ui_font = (
-            "Times New Roman"
-            if "Times New Roman" in available_fonts
-            else "Liberation Serif"
-            if "Liberation Serif" in available_fonts
-            else "DejaVu Serif"
-        )
+        ui_font = next((face for face in ("Inter", "Noto Sans", "Ubuntu", "Liberation Sans")
+                        if face in available_fonts), "DejaVu Sans")
         self.ui_font = ui_font
-        tkfont.nametofont("TkDefaultFont").configure(family=ui_font, size=10)
-        tkfont.nametofont("TkTextFont").configure(family=ui_font, size=10)
-        tkfont.nametofont("TkHeadingFont").configure(family=ui_font, size=12, weight="bold")
+        tkfont.nametofont("TkDefaultFont").configure(family=ui_font, size=-14)
+        tkfont.nametofont("TkTextFont").configure(family=ui_font, size=-14)
+        tkfont.nametofont("TkHeadingFont").configure(family=ui_font, size=-16, weight="bold")
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
         style.configure(".", background=colors["window"], foreground=colors["text"])
+        style.configure("TLabelframe", bordercolor=colors["border"], relief="solid")
+        style.configure("TLabelframe.Label", foreground=colors["text"], font=(ui_font, -15, "bold"))
         style.configure("TFrame", background=colors["window"])
         style.configure("TLabel", background=colors["window"], foreground=colors["text"])
         style.configure(
             "TButton",
-            font=(ui_font, 10),
-            padding=(13, 8),
+            font=(ui_font, -14),
+            padding=(10, 6),
             relief="flat",
             focuscolor=colors["window"],
             focusthickness=0,
         )
+        style.configure("TButton", background="#e8eff5", borderwidth=0)
+        style.map("TButton", background=[("disabled", "#edf2f6"), ("active", "#d5e5ee")],
+                  foreground=[("disabled", "#63778a")])
+        style.configure("Stop.TButton", foreground="white", background="#ba3548", font=(ui_font, -14, "bold"))
+        style.map("Stop.TButton", background=[("disabled", "#e7d8dd"), ("active", "#9d2336")])
+        style.configure("TNotebook.Tab", padding=(13, 7), font=(ui_font, -14, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", "#d6f4ee")], foreground=[("selected", "#075d57")])
         style.configure("TCheckbutton", focuscolor=colors["window"], focusthickness=0)
         style.configure("Accent.TButton", foreground="#ffffff", background=colors["accent"])
         style.map(
             "Accent.TButton",
-            background=[("active", "#1769d2"), ("disabled", "#a8c7ea")],
+            background=[("active", "#105363"), ("disabled", "#a8c7ea")],
             foreground=[("disabled", "#f3f3f3")],
         )
         for style_name, background, active in (
             ("Teal.TButton", colors["accent_teal"], "#0b806f"),
-            ("Coral.TButton", colors["accent_coral"], "#c9573d"),
-            ("Violet.TButton", colors["accent_violet"], "#633bd1"),
+            ("Slate.TButton", colors["accent_slate"], "#263d56"),
         ):
             style.configure(
                 style_name,
@@ -1555,8 +1560,8 @@ class CollectorGUI:
             )
             style.map(
                 style_name,
-                background=[("active", active), ("disabled", "#b8bdc7")],
-                foreground=[("disabled", "#f4f5f7")],
+                background=[("disabled", "#dfe7ee"), ("active", active)],
+                foreground=[("disabled", "#536a7c")],
             )
         style.configure(
             "Card.TLabelframe",
@@ -1569,13 +1574,14 @@ class CollectorGUI:
             "Card.TLabelframe.Label",
             background=colors["window"],
             foreground=colors["text"],
-            font=(ui_font, 11, "bold"),
+            font=(ui_font, -15, "bold"),
         )
         style.configure("Card.TFrame", background=colors["surface"])
         style.configure("Card.TLabel", background=colors["surface"], foreground=colors["text"])
         style.configure("Secondary.Card.TLabel", background=colors["surface"], foreground=colors["secondary"])
-        style.configure("TCombobox", padding=(6, 5))
-        style.configure("TEntry", padding=(6, 5))
+        style.map("TCombobox", fieldbackground=[("readonly", "#f5f9fb")], foreground=[("readonly", colors["text"])])
+        style.configure("TCombobox", padding=(7, 5), bordercolor=colors["border"], lightcolor="#ffffff", darkcolor="#ffffff")
+        style.configure("TEntry", padding=(7, 5), bordercolor=colors["border"], lightcolor="#ffffff", darkcolor="#ffffff")
         style.configure(
             "Episodes.Treeview",
             background=colors["surface"],
@@ -1584,7 +1590,7 @@ class CollectorGUI:
             rowheight=30,
             borderwidth=0,
             relief="flat",
-            font=(ui_font, 9),
+            font=(ui_font, -13),
         )
         style.configure(
             "Episodes.Treeview.Heading",
@@ -1592,7 +1598,7 @@ class CollectorGUI:
             foreground=colors["secondary"],
             relief="flat",
             padding=(8, 7),
-            font=(ui_font, 9, "bold"),
+            font=(ui_font, -13, "bold"),
         )
         style.map(
             "Episodes.Treeview",
@@ -1613,89 +1619,75 @@ class CollectorGUI:
                 text=title,
                 bg=colors["surface"],
                 fg=colors["text"],
-                font=(ui_font, 11, "bold"),
+                font=(ui_font, -15, "bold"),
                 anchor="w",
             ).pack(fill="x", padx=14, pady=(12, 7))
             body = ttk.Frame(card, style="Card.TFrame", padding=(14, 0, 14, 12))
             body.pack(fill="both", expand=True)
             return card, body
 
-        banner = tk.Frame(self.root, bg="#25315b", height=64)
-        banner.pack(fill="x", padx=16, pady=(14, 0))
+        banner = tk.Frame(self.root, bg="#102439", height=64)
+        banner.pack(fill="x")
         banner.pack_propagate(False)
-        tk.Label(
-            banner,
-            text="SUPER GUI",
-            bg="#25315b",
-            fg="#ffffff",
-            font=(ui_font, 20, "bold"),
-            anchor="w",
-        ).pack(side="left", padx=18)
-        mode_switch = tk.Frame(banner, bg="#25315b")
-        mode_switch.pack(side="right", padx=(8, 18))
-        self.collection_mode_button = tk.Button(
-            mode_switch,
-            text="Data collection",
-            command=lambda: self.set_app_mode("collection"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#ffffff",
-            fg="#25315b",
-            activebackground="#e7ecff",
-            activeforeground="#25315b",
-            font=(ui_font, 10, "bold"),
-        )
-        self.collection_mode_button.pack(side="left", padx=(0, 4))
-        self.inference_mode_button = tk.Button(
-            mode_switch,
-            text="Model inference",
-            command=lambda: self.set_app_mode("inference"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#44517e",
-            fg="#ffffff",
-            activebackground="#5a69a0",
-            activeforeground="#ffffff",
-            font=(ui_font, 10, "bold"),
-        )
-        self.inference_mode_button.pack(side="left")
-        self.data_process_button = tk.Button(
-            mode_switch,
-            text="Data process",
-            command=lambda: self.set_app_mode("data_process"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=7,
-            takefocus=0,
-            bg="#44517e",
-            fg="#ffffff",
-            activebackground="#5a69a0",
-            activeforeground="#ffffff",
-            font=(ui_font, 10, "bold"),
-        )
-        self.data_process_button.pack(side="left", padx=(4, 0))
-        for color in (colors["accent"], colors["accent_teal"], colors["accent_coral"], colors["accent_violet"]):
-            tk.Frame(banner, bg=color, width=10).pack(side="right", fill="y")
+        mark = tk.Canvas(banner, width=36, height=36, bg="#52deca", highlightthickness=0)
+        mark.pack(side="left", padx=(18, 10))
+        for points in ((7, 11, 12, 11, 18, 26, 24, 11, 29, 11), (7, 26, 11, 26, 13, 20), (29, 26, 25, 26, 23, 20)):
+            mark.create_line(*points, fill="#102439", width=3, capstyle="round", joinstyle="round")
+        tk.Label(banner, text="Bimanual VLA", bg="#102439", fg="white",
+                 font=(ui_font, -21, "bold")).pack(side="left")
+        mode_switch = tk.Frame(banner, bg="#102439")
+        mode_switch.pack(side="right", padx=18)
+
+        def mode_button(title, mode):
+            button = tk.Button(mode_switch, text=title, command=lambda: self.set_app_mode(mode),
+                               relief="flat", bd=0, padx=15, pady=8, takefocus=0, highlightthickness=0,
+                               bg="#203a51", fg="white", activebackground="#31566e",
+                               activeforeground="white", font=(ui_font, -14, "bold"))
+            button.pack(side="left", padx=2)
+            return button
+
+        self.collection_mode_button = mode_button("Data collection", "collection")
+        self.inference_mode_button = mode_button("Model inference", "inference")
+        self.data_process_button = mode_button("Data processing", "data_process")
 
         main = ttk.Frame(self.root, padding=16)
         main.pack(fill="both", expand=True)
         self.collection_mode_frame = main
-        # The uniform group fixes the 2:3 split to the window width, so long
-        # status text cannot widen one panel at the other's expense.
-        panel_weights = (2, 3)
-        main.columnconfigure(0, weight=panel_weights[0], uniform="panel")
-        main.columnconfigure(1, weight=panel_weights[1], uniform="panel")
+        # Keep the cameras fixed while the operator scrolls a short display.
+        main.columnconfigure(0, weight=2, minsize=510, uniform="console")
+        main.columnconfigure(1, weight=3, uniform="console")
         main.rowconfigure(0, weight=1)
-        left = ttk.Frame(main, padding=(0, 0, 8, 0))
-        right = ttk.Frame(main, padding=(8, 0, 0, 0))
-        left.grid(row=0, column=0, sticky="nsew")
+        panel = tk.Canvas(main, width=1, height=1, bg=colors["window"], highlightthickness=0)
+        panel.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=panel.yview)
+        panel.configure(yscrollcommand=scroll.set)
+        left = ttk.Frame(panel)
+        form = panel.create_window(0, 0, window=left, anchor="nw")
+
+        def fit_form(_event):
+            height = max(panel.winfo_height(), left.winfo_reqheight())
+            overflow = height > panel.winfo_height()
+            if overflow:
+                scroll.place(relx=1, rely=0, relheight=1, anchor="ne")
+            else:
+                scroll.place_forget()
+            width = max(1, panel.winfo_width() - (scroll.winfo_reqwidth() + 5 if overflow else 0))
+            panel.itemconfigure(form, width=width, height=height)
+            panel.configure(scrollregion=(0, 0, width, height))
+
+        def scroll_form(event):
+            if not str(event.widget).startswith(str(panel) + ".") or isinstance(
+                event.widget, (ttk.Treeview, ttk.Combobox)
+            ):
+                return
+            direction = -1 if event.num == 4 or event.delta > 0 else 1
+            panel.yview_scroll(direction, "units")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind(sequence, scroll_form, add="+")
+        panel.bind("<Configure>", fit_form)
+        left.bind("<Configure>", fit_form)
+        right = ttk.Frame(main, padding=(16, 0, 0, 0))
         right.grid(row=0, column=1, sticky="nsew")
         left.columnconfigure(0, weight=1)
         left.rowconfigure(3, weight=1)
@@ -1799,9 +1791,9 @@ class CollectorGUI:
         self.activate_can_button.grid(row=0, column=0, padx=3, pady=3, sticky="ew")
         self.connect_button = ttk.Button(controls, text="Connect devices", command=self.toggle_connection, style="Accent.TButton")
         self.connect_button.grid(row=0, column=1, padx=3, pady=3, sticky="ew")
-        self.start_button = ttk.Button(controls, text="Start episode", command=self.start_episode, state="disabled", style="Coral.TButton")
+        self.start_button = ttk.Button(controls, text="Start episode", command=self.start_episode, state="disabled", style="Teal.TButton")
         self.start_button.grid(row=1, column=0, padx=3, pady=3, sticky="ew")
-        self.stop_button = ttk.Button(controls, text="Stop episode", command=self.stop_episode, state="disabled", style="Violet.TButton")
+        self.stop_button = ttk.Button(controls, text="Stop episode", command=self.stop_episode, state="disabled", style="Slate.TButton")
         self.stop_button.grid(row=1, column=1, padx=3, pady=3, sticky="ew")
         self.device_settings_button = ttk.Button(controls, text="Devices...", command=self.open_device_settings)
         self.device_settings_button.grid(row=0, column=2, padx=3, pady=3, sticky="ew")
@@ -1812,13 +1804,13 @@ class CollectorGUI:
             command=self.swap_camera_roles,
         )
         self.swap_camera_button.grid(row=8, column=0, columnspan=2, padx=3, pady=3, sticky="w")
-        ttk.Label(controls, text="Control source").grid(row=2, column=0, sticky="w", padx=3)
+        ttk.Label(controls, text="Control source", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=3)
         quest_source = ttk.Combobox(controls, textvariable=self.collection_control_source_var,
                                    values=("passive", "quest_vr"), state="readonly", width=14)
         quest_source.grid(row=2, column=1, columnspan=2, sticky="ew", padx=3, pady=3)
         quest_source.bind('<<ComboboxSelected>>', lambda _: self._refresh_quest_devices())
         self.mode_selectors.append(quest_source)
-        self.quest_stop_button = ttk.Button(controls, text="VR STOP", command=self._quest_emergency_stop)
+        self.quest_stop_button = ttk.Button(controls, text="VR STOP", style="Stop.TButton", command=self._quest_emergency_stop)
         self.quest_stop_button.grid(row=1, column=2, sticky="ew", padx=3)
         ttk.Label(options, text="Quest model").grid(row=4, column=0, sticky="w", padx=3)
         self.quest_model_entry = ttk.Entry(options, textvariable=self.quest_model_dir_var)
@@ -1831,7 +1823,7 @@ class CollectorGUI:
         self.quest_refresh_button.grid(row=5, column=2, sticky="ew", padx=3)
         fluid_label(ttk.Label(options, textvariable=self.quest_device_status_var)).grid(
             row=6, column=0, columnspan=3, sticky="ew", padx=3)
-        self.quest_controls = ttk.Frame(controls)
+        self.quest_controls = ttk.Frame(controls, style="Card.TFrame")
         self.quest_controls.grid(row=3, column=0, columnspan=3, sticky="ew", padx=3, pady=3)
         self.quest_controls.columnconfigure(0, weight=1)
         self.quest_controls.columnconfigure(1, weight=1)
@@ -1862,7 +1854,7 @@ class CollectorGUI:
             status_line,
             textvariable=self.status_var,
             style="Card.TLabel",
-            font=(ui_font, 10, "bold"),
+            font=(ui_font, -14, "bold"),
             anchor="w",
             justify="left",
         ))
@@ -1878,16 +1870,16 @@ class CollectorGUI:
             arm_data,
             textvariable=self.arm_state_header_var,
             style="Secondary.Card.TLabel",
-            font=(ui_font, 9),
+            font=(ui_font, -13),
         )
         self.arm_state_dimension_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 4))
         self.arm_state_labels = {}
         for row, side in enumerate(("left", "right"), start=3):
-            side_label = ttk.Label(arm_data, text=side.capitalize(), width=7, style="Card.TLabel", font=(ui_font, 10, "bold"))
+            side_label = ttk.Label(arm_data, text=side.capitalize(), width=7, style="Card.TLabel", font=(ui_font, -14, "bold"))
             side_label.grid(row=row, column=0, sticky="nw", pady=4)
             value_label = fluid_label(ttk.Label(
                 arm_data,
-                textvariable=self.arm_state_vars[side],
+                textvariable=self.arm_state_vars[side], style="Secondary.Card.TLabel",
                 justify="left",
             ))
             value_label.grid(row=row, column=1, sticky="ew", pady=4)
@@ -1901,12 +1893,12 @@ class CollectorGUI:
             files,
             columns=("dataset", "episode"),
             show="headings",
-            height=5,
+            height=3,
             selectmode="extended",
             style="Episodes.Treeview",
         )
         headings = {"dataset": "Dataset", "episode": "Episode"}
-        widths = {"dataset": 300, "episode": 170}
+        widths = {"dataset": 230, "episode": 140}
         for column, heading in headings.items():
             self.listbox.heading(column, text=heading)
             self.listbox.column(column, width=widths[column], minwidth=90, anchor="w", stretch=True)
@@ -1957,19 +1949,20 @@ class CollectorGUI:
         }
         for slot, title in PREVIEW_SLOTS:
             row, column, span = placements[slot]
-            card = tk.Frame(preview, bg=colors["camera"], bd=0, highlightthickness=1, highlightbackground="#303034")
+            card = tk.Frame(preview, bg=colors["camera"], bd=0, highlightthickness=1, highlightbackground="#233e54")
             card.grid(row=row, column=column, columnspan=span, sticky="nsew", padx=5, pady=5)
             title_label = tk.Label(
                 card,
                 text=title,
                 bg=colors["camera"],
                 fg="#f5f7fa",
-                font=(ui_font, 10, "bold"),
+                font=(ui_font, -14, "bold"),
             )
-            title_label.pack(fill="x", padx=7, pady=(6, 4))
+            title_label.configure(anchor="w")
+            title_label.pack(fill="x", padx=12, pady=(7, 6))
             label = tk.Canvas(
                 card,
-                bg="#0b0b0d",
+                bg="#0d1d2d",
                 highlightthickness=0,
                 bd=0,
                 # The grid row decides the size; frames are fitted on Configure.
@@ -1982,8 +1975,8 @@ class CollectorGUI:
                 280,
                 158,
                 text="Waiting for camera...",
-                fill="#8e8e93",
-                font=(ui_font, 10),
+                fill="#94acbe",
+                font=(ui_font, -14),
             )
             label.bind(
                 "<Configure>",
@@ -2001,11 +1994,9 @@ class CollectorGUI:
 
         self._build_inference_mode_ui()
         self._build_data_process_mode_ui()
-        # The smallest window still gives the form panel its natural width at
-        # the current font scaling; above that, both panels scale together.
-        self.root.update_idletasks()
-        form_width = left.winfo_reqwidth() * sum(panel_weights) / panel_weights[0]
-        self.root.minsize(math.ceil(form_width) + 2 * 16, 950)
+        for card in (task_card, controls_card, arm_data_card):
+            card.bind("<Configure>", fit_form)
+        self.root.minsize(960, 600)
 
     def _build_inference_mode_ui(self) -> None:
         """Build the separate policy/inference page.
@@ -2017,7 +2008,7 @@ class CollectorGUI:
         """
         container = ttk.Frame(self.root)
         self.inference_mode_frame = container
-        canvas = tk.Canvas(container, bg="#eef1f5", highlightthickness=0)
+        canvas = tk.Canvas(container, bg="#f1f5f9", highlightthickness=0)
         scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
@@ -2047,22 +2038,22 @@ class CollectorGUI:
                 variable.trace_add("write", refresh)
             refresh()
 
-        intro = tk.Frame(frame, bg="#ffffff", highlightthickness=1, highlightbackground="#d9dde5")
+        intro = tk.Frame(frame, bg="#ffffff", highlightthickness=1, highlightbackground="#d9e3eb")
         intro.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         tk.Label(
             intro,
             text="Model inference",
             bg="#ffffff",
-            fg="#202124",
-            font=(self.ui_font, 16, "bold"),
+            fg="#142d43",
+            font=(self.ui_font, -22, "bold"),
             anchor="w",
         ).pack(fill="x", padx=18, pady=(10, 2))
         tk.Label(
             intro,
             text="Run the RTC robot client with the current CAN and camera mapping.",
             bg="#ffffff",
-            fg="#68707d",
-            font=(self.ui_font, 10),
+            fg="#51687c",
+            font=(self.ui_font, -14),
             anchor="w",
         ).pack(fill="x", padx=18, pady=(0, 8))
 
@@ -2144,7 +2135,7 @@ class CollectorGUI:
         ttk.Entry(timing, textvariable=self.inference_control_hz_var, width=9).grid(
             row=4, column=1, sticky="ew", padx=(12, 0), pady=3
         )
-        ttk.Label(timing, text="Must match the policy action rate.", foreground="#68707d").grid(
+        ttk.Label(timing, text="Must match the policy action rate.", foreground="#51687c").grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(0, 3)
         )
 
@@ -2190,7 +2181,7 @@ class CollectorGUI:
         fluid_label(ttk.Label(
             request_diagnostics,
             text="Local monitoring continues when off. Restart inference to compare latency.",
-            foreground="#68707d",
+            foreground="#51687c",
         )).pack(anchor="w", fill="x", pady=(3, 0))
         right_panel = ttk.Frame(frame)
         right_panel.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(0, 8))
@@ -2247,7 +2238,7 @@ class CollectorGUI:
         fluid_label(ttk.Label(
             vr,
             text="The inference process owns the Quest stream during RECAP.",
-            foreground="#68707d",
+            foreground="#51687c",
         )).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         self.inference_swap_camera_button = ttk.Checkbutton(
             devices,
@@ -2311,7 +2302,7 @@ class CollectorGUI:
                   "piper_eef: firmware IK → MOVE P + EndPoseCtrl.\n"
                   "Smoothing settings are saved separately for each mode.\n"
                   "RTC bypasses normal target smoothing; disable RTC to test it.\n"
-                  "This is host filtering, not a firmware IK switch.", foreground="#68707d",
+                  "This is host filtering, not a firmware IK switch.", foreground="#51687c",
                   justify="left").grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         rtc_checkbox = ttk.Checkbutton(
@@ -2409,7 +2400,7 @@ class CollectorGUI:
             chunk_tab,
             text="Unchecked: hold at the end of each chunk and wait for the "
             "\"Next inference\" button before launching the next request.",
-            foreground="#68707d",
+            foreground="#51687c",
             justify="left",
         )).grid(row=9, column=0, columnspan=3, sticky="ew", pady=(0, 3))
         for variable in (self.inference_async_enabled_var, self.inference_auto_next_var):
@@ -2440,7 +2431,7 @@ class CollectorGUI:
             ruckig_panel, text="Jerk limit", variable=self.inference_joint_jerk_limit_var
         )
         ruckig_jerk_check.grid(row=3, column=0, sticky="w", pady=3)
-        ttk.Label(ruckig_panel, text="rad/s³", foreground="#68707d").grid(
+        ttk.Label(ruckig_panel, text="rad/s³", foreground="#51687c").grid(
             row=3, column=1, sticky="e", padx=7
         )
         ruckig_jerk_entry = ttk.Entry(
@@ -2465,7 +2456,7 @@ class CollectorGUI:
                   "Planner limits speed and acceleration; jerk is optional.\n"
                   "Piper tracks commands. Feedback deviation is monitored.\n"
                   "Trained joint RTC uses the planned trajectory as its prefix.",
-                  foreground="#68707d", justify="left").grid(
+                  foreground="#51687c", justify="left").grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
         legacy_panel = ttk.Frame(joint_tab)
         legacy_panel.grid(row=2, column=0, columnspan=3, sticky="ew")
@@ -2483,7 +2474,7 @@ class CollectorGUI:
         for row, (label, enabled_var, value_var, unit) in enumerate(joint_controls, start=1):
             check = ttk.Checkbutton(legacy_panel, text=label, variable=enabled_var)
             check.grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Label(legacy_panel, text=unit, foreground="#68707d").grid(row=row, column=1, sticky="e", padx=(6, 7))
+            ttk.Label(legacy_panel, text=unit, foreground="#51687c").grid(row=row, column=1, sticky="e", padx=(6, 7))
             entry = ttk.Entry(legacy_panel, textvariable=value_var, width=9)
             entry.grid(row=row, column=2, sticky="e")
             if enabled_var is self.inference_ik_rate_limit_var:
@@ -2509,7 +2500,7 @@ class CollectorGUI:
         )
         for row, (label, enabled_var, value_var, unit) in enumerate(gripper_controls):
             ttk.Checkbutton(gripper_tab, text=label, variable=enabled_var).grid(row=row, column=0, sticky="w", pady=5)
-            ttk.Label(gripper_tab, text=unit, foreground="#68707d").grid(row=row, column=1, sticky="e", padx=(6, 7))
+            ttk.Label(gripper_tab, text=unit, foreground="#51687c").grid(row=row, column=1, sticky="e", padx=(6, 7))
             entry = ttk.Entry(gripper_tab, textvariable=value_var, width=9)
             entry.grid(row=row, column=2, sticky="e")
             enable_when(entry, (enabled_var, True))
@@ -2524,7 +2515,7 @@ class CollectorGUI:
             ttk.Label(gripper_tab, text=label).grid(row=row, column=0, sticky="w", pady=5)
             ttk.Entry(gripper_tab, textvariable=self.inference_eef_goal_vars[name], width=9).grid(row=row, column=2, sticky="e")
         fluid_label(ttk.Label(gripper_tab, text="Normal EEF tracking stays continuous. IK recovery holds grip until arrival; timeout stops motion.",
-                  foreground="#68707d")).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+                  foreground="#51687c")).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
 
         action = ttk.Frame(frame)
         action.grid(row=2, column=0, columnspan=2, sticky="nsew")
@@ -2544,7 +2535,7 @@ class CollectorGUI:
             text="Stop inference",
             command=self.stop_inference,
             state="disabled",
-            style="Violet.TButton",
+            style="Slate.TButton",
         )
         self.inference_stop_button.pack(side="left")
         self.inference_return_button = ttk.Button(
@@ -2587,19 +2578,19 @@ class CollectorGUI:
             ttk.Label(status_grid, textvariable=variable, anchor="w", width=34).grid(
                 row=row, column=0, sticky="w")
         ttk.Label(recap_frame, text="Y/B: move. Trigger: gripper. Release Y/B to hold.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Label(recap_frame, text="Idle A: saved home. Running X: takeover / resume.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Label(recap_frame, text="Running A: stop inference and choose rollout outcome.",
-                  foreground="#68707d").pack(anchor="w")
+                  foreground="#51687c").pack(anchor="w")
         ttk.Button(recap_frame, text="Export labelled episodes...", command=self._export_recap_runs).pack(anchor="w", pady=4)
         ttk.Button(recap_frame, text="Upload RECAP dataset...", command=self._upload_recap_dataset).pack(anchor="w")
         ttk.Label(
             action,
             textvariable=self.inference_status_var,
-            font=(self.ui_font, 11, "bold"),
+            font=(self.ui_font, -15, "bold"),
         ).grid(row=1, column=0, sticky="w", pady=(12, 2))
-        ttk.Label(action, textvariable=self.inference_pid_var, foreground="#68707d").grid(
+        ttk.Label(action, textvariable=self.inference_pid_var, foreground="#51687c").grid(
             row=1, column=0, sticky="e", pady=(12, 2)
         )
         self.inference_log_widget = tk.Text(
@@ -2607,7 +2598,7 @@ class CollectorGUI:
             height=8,
             wrap="none",
             state="disabled",
-            bg="#16181c",
+            bg="#142b40",
             fg="#e8eaed",
             insertbackground="#ffffff",
             relief="flat",
@@ -2750,6 +2741,11 @@ class CollectorGUI:
             }
         for camera_key, slot in self.preview_key_to_slot.items():
             self.preview_title_labels[slot].configure(text=self._camera_role_title(camera_key))
+        if bimanual:
+            self.preview_cards["right_wrist"].grid()
+        else:
+            self.preview_cards["right_wrist"].grid_remove()
+        self.preview_cards["primary_wrist"].grid_configure(columnspan=1 if bimanual else 2)
         active_slots = set(self.preview_key_to_slot.values())
         for slot in self.preview_labels:
             self._set_preview_message(
@@ -2851,16 +2847,16 @@ class CollectorGUI:
         data_process_active = self.app_mode == "data_process"
         if hasattr(self, "collection_mode_button"):
             self.collection_mode_button.configure(
-                bg="#ffffff" if collection_active else "#44517e",
-                fg="#25315b" if collection_active else "#ffffff",
+                bg="#52deca" if collection_active else "#203a51",
+                fg="#102439" if collection_active else "#ffffff",
             )
             self.inference_mode_button.configure(
-                bg="#ffffff" if inference_active else "#44517e",
-                fg="#25315b" if inference_active else "#ffffff",
+                bg="#52deca" if inference_active else "#203a51",
+                fg="#102439" if inference_active else "#ffffff",
             )
             self.data_process_button.configure(
-                bg="#ffffff" if data_process_active else "#44517e",
-                fg="#25315b" if data_process_active else "#ffffff",
+                bg="#52deca" if data_process_active else "#203a51",
+                fg="#102439" if data_process_active else "#ffffff",
             )
         if self.inference_start_button is not None:
             self.inference_start_button.configure(state="disabled" if running or locked else "normal")
@@ -3193,7 +3189,7 @@ class CollectorGUI:
             ttk.Label(
                 body,
                 text="A running bridge must restart before a changed instruction takes effect.",
-                foreground="#68707d",
+                foreground="#51687c",
             ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         buttons = ttk.Frame(body)
         buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
@@ -5691,7 +5687,7 @@ class CollectorGUI:
         log_frame.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 12))
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
-        log = tk.Text(log_frame, wrap="word", font=(self.ui_font, 10), state="disabled")
+        log = tk.Text(log_frame, wrap="word", font=(self.ui_font, -14), state="disabled")
         log.grid(row=0, column=0, sticky="nsew")
         log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=log.yview)
         log_scroll.grid(row=0, column=1, sticky="ns")
