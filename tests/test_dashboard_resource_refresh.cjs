@@ -128,17 +128,21 @@ test('GPU errors retain clearly marked previous data instead of reporting a miss
 });
 
 test('overview limits activity to five rows and escapes task names', () => {
-  const elements = {activityCount: {}, overviewActivity: {}};
+  const elements = {activityTitle: {}, activityCount: {}, overviewActivity: {}};
   const context = {document: {getElementById: id => elements[id]}};
   vm.runInNewContext(
     extract('function esc(value)', '\nfunction shortPath(') +
-    extract('function renderActivity(tasks)', '\nfunction updateSummaries('), context);
+    extract('function renderActivity(', '\nfunction updateSummaries('), context);
   const task = {type: 'train', state: 'waiting_gpu', metadata: {exp_name: '<trial>', execution_target: 'H100'}};
   context.renderActivity(Array(6).fill(task));
   assert.equal(elements.activityCount.textContent, '显示 5 / 6');
   assert.equal(elements.overviewActivity.innerHTML.match(/activity-row/g).length, 5);
   assert.match(elements.overviewActivity.innerHTML, /&lt;trial&gt;/);
   assert.doesNotMatch(elements.overviewActivity.innerHTML, /<trial>/);
+  context.renderActivity([], [{...task, state:'completed'}]);
+  assert.equal(elements.activityTitle.textContent, '最近任务');
+  assert.match(elements.overviewActivity.innerHTML, /已完成/);
   context.renderActivity([]);
+  assert.equal(elements.activityTitle.textContent, '活跃任务');
   assert.match(elements.overviewActivity.innerHTML, /当前没有活跃任务/);
 });
