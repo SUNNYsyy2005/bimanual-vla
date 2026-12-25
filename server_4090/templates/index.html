@@ -51,7 +51,7 @@
     .brand { display:flex; align-items:center; gap:12px; min-width:0; }
     .brand-mark { width:36px; height:36px; flex:none; display:grid; place-items:center; background:#52deca; color:#102439; border-radius:10px; }
     .brand h1 { margin:0; font-size:18px; letter-spacing:.01em; color:white; }
-    .topbar .auth-panel { --muted:#bed0df; --heading:white; --surface-raised:#20384e; --control:#192f45; --control-text:white; --line:#40566c; }
+    html[data-theme="dark"] .topbar .auth-panel { --muted:#bed0df; --heading:white; --surface-raised:#20384e; --control:#192f45; --control-text:white; --line:#40566c; }
     .brand .pill,.brand > div > .muted { display:none; }
     h2 { margin:0 0 14px; font-size:17px; color:var(--heading); } h3 { margin:14px 0 8px; color:var(--heading); font-size:14px; }
     .auth-panel { display:flex; flex-direction:row; align-items:center; justify-content:flex-end; gap:8px; max-width:760px; flex-wrap:wrap; }
@@ -197,8 +197,8 @@
     @media (max-width:1100px) { .rlinf-grid { grid-template-columns:minmax(0,1fr); } }
     #trainMetricsChart.dragging,#trainMetricRangeChart.dragging { cursor:grabbing; }
     .metric-range-control { margin-top:10px; padding:9px 10px 7px; border:1px solid #29445f; border-radius:10px; background:#081625; }
-    .metric-range-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 12px; margin-bottom:5px; color:#c8d9eb; font-size:12px; }
-    .metric-range-header strong { color:#f2f8ff; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .metric-range-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 12px; margin-bottom:5px; color:var(--text); font-size:12px; }
+    .metric-range-header strong { color:var(--heading); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
     #trainMetricRangeChart { display:block; width:100%; height:78px; cursor:grab; touch-action:none; }
     .chart-toolbar { display:grid; grid-template-columns:minmax(260px,1fr) auto; gap:10px; align-items:end; margin-bottom:10px; }
     .metric-legend { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
@@ -213,9 +213,9 @@
     .telemetry-alert { margin-top:7px; padding:6px 8px; border-left:3px solid var(--yellow); border-radius:5px; background:#241d13; color:#ffd98a; font-size:12px; line-height:1.4; }
     .telemetry-note { margin-top:7px; padding:6px 8px; border-left:3px solid var(--blue); border-radius:5px; background:#102233; color:#b9dcff; font-size:12px; line-height:1.4; }
     .telemetry-details { margin-top:7px; }
-    .telemetry-details summary { cursor:pointer; color:#9fdcff; font-size:11px; }
-    .telemetry-detail-list { display:grid; gap:4px; margin-top:6px; color:#adc0d6; font-size:11px; line-height:1.4; }
-    .telemetry-detail-list code { color:#d9ebff; }
+    .telemetry-details summary { cursor:pointer; color:var(--code); font-size:11px; }
+    .telemetry-detail-list { display:grid; gap:4px; margin-top:6px; color:var(--text); font-size:11px; line-height:1.4; }
+    .telemetry-detail-list code { color:var(--code); }
     .telemetry-vector-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:12px 0; }
     .telemetry-vector-card { min-width:0; padding:10px; border:1px solid #304b68; border-radius:11px; background:#07121f; }
     .telemetry-vector-card h3 { margin-top:0; }
@@ -223,16 +223,16 @@
     .telemetry-camera-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:16px; }
     .telemetry-camera-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; margin-top:10px; }
     .telemetry-camera-card { min-width:0; margin:0; padding:10px; border:1px solid #304b68; border-radius:11px; background:#07121f; }
-    .telemetry-camera-card figcaption { display:flex; justify-content:space-between; gap:8px; margin-bottom:8px; color:#e9f4ff; font-weight:700; }
+    .telemetry-camera-card figcaption { display:flex; justify-content:space-between; gap:8px; margin-bottom:8px; color:var(--heading); font-weight:700; }
     .telemetry-camera-card img { display:block; width:100%; min-height:180px; max-height:390px; object-fit:contain; border:1px solid #2e465f; border-radius:9px; background:#03070c; }
     .telemetry-camera-card .camera-status { margin-top:7px; color:var(--muted); font-size:11px; }
     .metric-toggle.off { opacity:.45; }
     .progress-track { height:8px; overflow:hidden; border-radius:999px; background:#07101c; }
     .progress-bar { height:100%; width:0; background:linear-gradient(90deg,var(--blue),var(--green)); }
     .transfer-progress-cell { min-width:280px; }
-    .transfer-progress-meta { display:flex; justify-content:space-between; gap:8px; color:#cfe2f7; font-size:12px; }
+    .transfer-progress-meta { display:flex; justify-content:space-between; gap:8px; color:var(--text); font-size:12px; }
     .transfer-progress-meta + .progress-track { margin-top:6px; }
-    .transfer-detail { color:#9fb3cc; font-size:11px; line-height:1.45; }
+    .transfer-detail { color:var(--muted); font-size:11px; line-height:1.45; }
     .list-pagination { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:10px; }
     .list-pagination label { display:flex; align-items:center; gap:6px; margin:0; color:var(--muted); font-size:12px; font-weight:600; }
     .list-pagination select { width:auto; min-width:78px; min-height:34px; padding:6px 8px; }
@@ -267,7 +267,7 @@
     .eval-video-card video { display:block; width:100%; max-height:520px; margin-top:10px; border:1px solid #2e465f; border-radius:9px; background:#000; }
     .event-status { margin-top:8px; padding:8px 9px; border:1px solid #294866; border-radius:9px; background:#08192b; color:#d9ebff; font-size:12px; line-height:1.45; }
     .event-status.no-track { color:var(--muted); border-style:dashed; }
-    .event-status strong { color:#f7fbff; }
+    .event-status strong { color:var(--heading); }
     .event-editor { display:flex; flex-wrap:wrap; gap:7px; align-items:center; margin-top:7px; }
     .event-editor select,.event-editor input { width:auto; min-width:82px; padding:5px 7px; }
     .event-editor button { width:auto; padding:5px 8px; }
@@ -302,7 +302,7 @@
     .anomaly-jitter { color:#d7a6ff; }
     .anomaly-reversal { color:#ff9f68; }
     .anomaly-abrupt { color:#ff5f6d; }
-    .analysis-anomaly-legend { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 2px; color:#b8cbe0; font-size:11px; }
+    .analysis-anomaly-legend { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 2px; color:var(--text); font-size:11px; }
     .training-workspace,.evaluation-workspace { grid-column:span 12; display:grid; grid-template-columns:minmax(0,1.16fr) minmax(360px,.84fr); gap:18px; align-items:start; }
     .training-workspace > .card,.evaluation-workspace > .card { grid-column:auto; }
     .settings-path-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
@@ -374,6 +374,13 @@
     .card > h2 { letter-spacing:-.01em; }
     .auth-panel .toolbar:first-child { justify-content:flex-end; }
     .auth-panel .toolbar:last-child { opacity:.9; }
+    html[data-theme="light"] .top-shell { background:var(--card); color:var(--text); border-bottom:1px solid var(--line); }
+    html[data-theme="light"] .brand h1 { color:var(--heading); }
+    html[data-theme="light"] .brand-mark { background:#08766e; color:white; }
+    html[data-theme="light"] .nav-button { color:#465b72; }
+    html[data-theme="light"] .nav-button:hover { background:#edf4f8; color:var(--heading); }
+    html[data-theme="light"] .nav-button.active { background:#e4f6f3; color:#08655f; box-shadow:inset 0 -3px #088479; }
+    html[data-theme="light"] .nav-count { background:#1024390c; }
     html[data-theme="light"] .episode-panel,
     html[data-theme="light"] .media-card,
     html[data-theme="light"] .chart-shell,
@@ -397,7 +404,16 @@
     html[data-theme="light"] .event-status { background:#edf7ff; color:#31536b; }
     html[data-theme="light"] .event-pill { background:#eaf7ff; color:#12638a; }
     html[data-theme="light"] .progress-track { background:#dbe6ef; }
-    html[data-theme="light"] .metric-toggle { background:#eef5fb; }
+    html[data-theme="light"] .metric-toggle { background:var(--card); color:var(--text); }
+    html[data-theme="light"] .metric-toggle.off { opacity:1; color:#53677c; background:#edf1f5; border-style:dashed; }
+    html[data-theme="light"] :is(.episode-camera-module,.episode-analysis,.telemetry-item,.event-pill,.event-status,.eval-video-card video) { border-color:var(--line); }
+    html[data-theme="light"] .eval-video-card video { background:#e8eef5; }
+    html[data-theme="light"] .idle-frame { color:#895300; }
+    html[data-theme="light"] .anomaly-limit { color:#aa1687; }
+    html[data-theme="light"] .anomaly-frame { color:#b91c4b; }
+    html[data-theme="light"] .anomaly-jitter { color:#7137b7; }
+    html[data-theme="light"] .anomaly-reversal { color:#ae450e; }
+    html[data-theme="light"] .anomaly-abrupt { color:#bf2237; }
     html[data-theme="light"] .episode-editor-tabs { border-bottom-color:var(--line); }
     html[data-theme="light"] .episode-editor-tabs button { color:#587086; border-color:var(--line); background:#eef5fb; }
     html[data-theme="light"] .episode-editor-tabs button.active { color:#0d4e6d; background:#d8f4ff; }
@@ -1319,7 +1335,32 @@ if (ENABLE_POLICY) MODULE_LIST.push('policy', 'telemetry');
 if (ENABLE_EVAL_VIDEOS) MODULE_LIST.push('eval-videos');
 MODULE_LIST.push('settings');
 const MODULES = new Set([...MODULE_LIST,'transfers']);
-const METRIC_COLORS = ['#42c7ff', '#3ee6a8', '#ffd166', '#ff6f91', '#a78bfa', '#fb923c', '#67e8f9'];
+// Canvas pixels and cached trajectory layers do not inherit CSS theme changes.
+const chartPalettes = {
+  dark: {
+    background: '#07121f', inset: '#06111d', timeline: '#0b1a2d',
+    track: '#1c3651', grid: '#18324b', line: '#223a55',
+    text: '#cfe2f7', heading: '#f7fbff', muted: '#91a4bd',
+    blue: '#42c7ff', green: '#3ee6a8', gold: '#ffd166',
+    pink: '#ff6f91', violet: '#a78bfa', orange: '#ff9f68',
+    cyan: '#67e8f9', limit: '#ff4fd8', abrupt: '#ff5f6d',
+    handle: '#082338', mask: 'rgba(2,8,15,.68)', selection: 'rgba(66,199,255,.10)',
+  },
+  light: {
+    background: '#ffffff', inset: '#f7f9fc', timeline: '#f7f9fc',
+    track: '#dce6ef', grid: '#d4e0eb', line: '#d6e0ea',
+    text: '#283f55', heading: '#142d43', muted: '#52677d',
+    blue: '#0969bf', green: '#008065', gold: '#946000',
+    pink: '#c52158', violet: '#7137b7', orange: '#b54a0c',
+    cyan: '#007588', limit: '#aa1687', abrupt: '#bf2237',
+    handle: '#ffffff', mask: 'rgba(216,226,237,.66)', selection: 'rgba(9,105,191,.08)',
+  },
+};
+let chartPalette = chartPalettes[document.documentElement.dataset.theme];
+let METRIC_COLORS = metricColors(chartPalette);
+function metricColors(palette) {
+  return [palette.blue, palette.green, palette.gold, palette.pink, palette.violet, palette.orange, palette.cyan];
+}
 let latestStatus = null;
 let latestSettings = null;
 let settingsDirty = false;
@@ -3454,16 +3495,16 @@ function drawEpisodeIdleTimeline(data, frame = 0) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = '#0b1a2d'; ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = chartPalette.timeline; ctx.fillRect(0, 0, width, height);
   const count = Math.max(1, Number(data?.frame_count || 1));
   const x = value => 8 + (Math.max(0, Math.min(count - 1, value)) / Math.max(1, count - 1)) * (width - 16);
-  ctx.fillStyle = '#1c3651'; ctx.fillRect(8, 25, width - 16, 22);
-  ctx.fillStyle = '#d7a62b';
+  ctx.fillStyle = chartPalette.track; ctx.fillRect(8, 25, width - 16, 22);
+  ctx.fillStyle = chartPalette.gold;
   for (const run of (data?.idle_runs || [])) {
     const left = x(run.start_frame), right = Math.max(left + 1, x(run.end_frame));
     ctx.fillRect(left, 25, right - left, 22);
   }
-  ctx.fillStyle = '#ff4fd8';
+  ctx.fillStyle = chartPalette.limit;
   for (const run of (data?.joint_limit_runs || [])) {
     const left = x(run.start_frame), right = Math.max(left + 2, x(run.end_frame));
     ctx.fillRect(left, 19, right - left, 5);
@@ -3473,15 +3514,15 @@ function drawEpisodeIdleTimeline(data, frame = 0) {
   const markerWidth = Math.max(2, (width - 16) / Math.max(1, count - 1));
   sampled.forEach((sampleFrame, index) => {
     const px = x(sampleFrame);
-    if (timeline.jitter?.[index]) { ctx.fillStyle = '#d7a6ff'; ctx.fillRect(px, 50, markerWidth, 5); }
-    if (timeline.velocity_reversal?.[index]) { ctx.fillStyle = '#ff9f68'; ctx.fillRect(px, 56, markerWidth, 5); }
-    if (timeline.abrupt_change?.[index]) { ctx.fillStyle = '#ff5f6d'; ctx.fillRect(px, 62, markerWidth, 5); }
+    if (timeline.jitter?.[index]) { ctx.fillStyle = chartPalette.violet; ctx.fillRect(px, 50, markerWidth, 5); }
+    if (timeline.velocity_reversal?.[index]) { ctx.fillStyle = chartPalette.orange; ctx.fillRect(px, 56, markerWidth, 5); }
+    if (timeline.abrupt_change?.[index]) { ctx.fillStyle = chartPalette.abrupt; ctx.fillRect(px, 62, markerWidth, 5); }
   });
   const cursor = x(frame);
-  ctx.strokeStyle = '#42c7ff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(cursor, 12); ctx.lineTo(cursor, 62); ctx.stroke();
-  ctx.fillStyle = '#cfe2f7'; ctx.font = '12px ui-monospace, monospace';
+  ctx.strokeStyle = chartPalette.blue; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(cursor, 12); ctx.lineTo(cursor, 62); ctx.stroke();
+  ctx.fillStyle = chartPalette.text; ctx.font = '12px ui-monospace, monospace';
   ctx.fillText(`frame ${Math.max(0, Math.min(count - 1, Number(frame) || 0))}`, 8, 16);
-  ctx.fillStyle = '#8fa9c3'; ctx.font = '11px ui-sans-serif, sans-serif';
+  ctx.fillStyle = chartPalette.muted; ctx.font = '11px ui-sans-serif, sans-serif';
   ctx.fillText('limit / idle / jitter / reversal / abrupt', 8, 73);
   canvas.onclick = event => {
     const rect = canvas.getBoundingClientRect();
@@ -3499,7 +3540,7 @@ function drawEpisodeTrajectoryLegacy(data) {
   const ratio = window.devicePixelRatio || 1;
   canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
   const ctx = canvas.getContext('2d'); ctx.setTransform(ratio, 0, 0, ratio, 0, 0); ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = '#07121f'; ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = chartPalette.background; ctx.fillRect(0, 0, width, height);
   const points = [];
   for (const [side, value] of Object.entries(data?.eef || {})) {
     for (let axis = 0; axis < 3; axis++) {
@@ -3508,7 +3549,7 @@ function drawEpisodeTrajectoryLegacy(data) {
     }
   }
   if (!points.length) {
-    ctx.fillStyle = '#8fa9c3'; ctx.font = '13px ui-sans-serif, sans-serif'; ctx.fillText('当前数据格式没有可用的末端位姿', 16, height / 2);
+    ctx.fillStyle = chartPalette.muted; ctx.font = '13px ui-sans-serif, sans-serif'; ctx.fillText('当前数据格式没有可用的末端位姿', 16, height / 2);
     if (legend) legend.innerHTML = '';
     return;
   }
@@ -3517,13 +3558,13 @@ function drawEpisodeTrajectoryLegacy(data) {
   const left = 48, right = 14, top = 18, bottom = 28;
   const x = index => left + index * (width - left - right) / Math.max(1, (data.sampled_frames || []).length - 1);
   const y = value => top + (max - value) * (height - top - bottom) / (max - min);
-  ctx.strokeStyle = '#24415d'; ctx.lineWidth = 1;
+  ctx.strokeStyle = chartPalette.line; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) { const yy = top + i * (height - top - bottom) / 4; ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(width - right, yy); ctx.stroke(); }
-  ctx.fillStyle = '#8fa9c3'; ctx.font = '10px ui-monospace, monospace'; ctx.fillText(`${max.toFixed(3)}m`, 4, top + 4); ctx.fillText(`${min.toFixed(3)}m`, 4, height - bottom);
-  const colors = {left: ['#42c7ff', '#3ee6a8', '#a78bfa'], right: ['#ff9f68', '#ffd166', '#ff6f91']};
+  ctx.fillStyle = chartPalette.muted; ctx.font = '10px ui-monospace, monospace'; ctx.fillText(`${max.toFixed(3)}m`, 4, top + 4); ctx.fillText(`${min.toFixed(3)}m`, 4, height - bottom);
+  const colors = {left: [chartPalette.blue, chartPalette.green, chartPalette.violet], right: [chartPalette.orange, chartPalette.gold, chartPalette.pink]};
   for (const item of points) {
     const series = data.eef[item.side]?.position || [];
-    ctx.strokeStyle = (colors[item.side] || ['#d9ebff', '#b9dcff', '#86b7df'])[item.axis]; ctx.lineWidth = 1.7; ctx.beginPath();
+    ctx.strokeStyle = (colors[item.side] || [chartPalette.text, chartPalette.muted, chartPalette.blue])[item.axis]; ctx.lineWidth = 1.7; ctx.beginPath();
     let moved = false;
     series.forEach((row, index) => { const value = Number(row?.[item.axis]); if (!Number.isFinite(value)) { moved = false; return; } const px = x(index), py = y(value); if (!moved) { ctx.moveTo(px, py); moved = true; } else ctx.lineTo(px, py); });
     ctx.stroke();
@@ -3644,7 +3685,7 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
   const ratio = window.devicePixelRatio || 1;
   const ctx = prepareEpisodeTrajectoryCanvas(canvas, width, height, ratio);
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = '#07121f';
+  ctx.fillStyle = chartPalette.background;
   ctx.fillRect(0, 0, width, height);
 
   const frameCount = Math.max(1, Number(data?.frame_count || 1));
@@ -3677,7 +3718,7 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
     tracks.push({side, samples, history, current: history.length ? history[history.length - 1].point : null});
   }
   if (!allPoints.length) {
-    ctx.fillStyle = '#8fa9c3';
+    ctx.fillStyle = chartPalette.muted;
     ctx.font = '13px ui-sans-serif, sans-serif';
     ctx.fillText('当前数据格式没有可用的末端位姿', 16, height / 2);
     if (legend) legend.innerHTML = '';
@@ -3725,8 +3766,8 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
   ctx.lineWidth = 1;
   for (let step = -3; step <= 3; step++) {
     const offset = gridSize * step / 3;
-    drawSegment([center[0] - gridSize, center[1] + offset, gridZ], [center[0] + gridSize, center[1] + offset, gridZ], '#18324b', 1, 0.9);
-    drawSegment([center[0] + offset, center[1] - gridSize, gridZ], [center[0] + offset, center[1] + gridSize, gridZ], '#18324b', 1, 0.9);
+    drawSegment([center[0] - gridSize, center[1] + offset, gridZ], [center[0] + gridSize, center[1] + offset, gridZ], chartPalette.grid, 1, 0.9);
+    drawSegment([center[0] + offset, center[1] - gridSize, gridZ], [center[0] + offset, center[1] + gridSize, gridZ], chartPalette.grid, 1, 0.9);
   }
   const axisLength = extent * 0.32;
   const axisRotations = trajectoryAxisRotations(data);
@@ -3735,9 +3776,9 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
   for (const [side, frameOrigin] of frameOrigins) {
     const points = trajectoryAxisPoints(frameOrigin, side === 'world' ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : axisRotations[side] || [[1, 0, 0], [0, 1, 0], [0, 0, 1]], axisLength, side === 'world' ? [1, 1, 1] : axisSigns[side]);
     const axes = [
-      {label: side === 'world' ? 'World X' : side + ' local X', point: points[0], color: '#ff6f91'},
-      {label: side === 'world' ? 'World Y' : side + ' local Y', point: points[1], color: '#3ee6a8'},
-      {label: side === 'world' ? 'World Z' : side + ' local Z', point: points[2], color: '#42c7ff'},
+      {label: side === 'world' ? 'World X' : side + ' local X', point: points[0], color: chartPalette.pink},
+      {label: side === 'world' ? 'World Y' : side + ' local Y', point: points[1], color: chartPalette.green},
+      {label: side === 'world' ? 'World Z' : side + ' local Z', point: points[2], color: chartPalette.blue},
     ];
     for (const axis of axes) {
       drawSegment(frameOrigin, axis.point, axis.color, 1.5, 0.9);
@@ -3748,25 +3789,25 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
     }
   }
 
-  const baseColors = {left: '#42c7ff', right: '#ff9f68'};
-  if (origins.left && origins.right) drawSegment(origins.left, origins.right, '#d9a441', 2, 0.9);
+  const baseColors = {left: chartPalette.blue, right: chartPalette.orange};
+  if (origins.left && origins.right) drawSegment(origins.left, origins.right, chartPalette.gold, 2, 0.9);
   for (const [side, base] of Object.entries(origins)) {
     const projected = project(base);
-    ctx.fillStyle = baseColors[side] || '#d9ebff';
-    ctx.strokeStyle = '#f7fbff';
+    ctx.fillStyle = baseColors[side] || chartPalette.text;
+    ctx.strokeStyle = chartPalette.heading;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.rect(projected.x - 4, projected.y - 4, 8, 8);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#f7fbff';
+    ctx.fillStyle = chartPalette.heading;
     ctx.font = '11px ui-sans-serif, sans-serif';
     ctx.fillText(side + ' base', projected.x + 8, projected.y + 4);
   }
 
-  const colors = {left: '#42c7ff', right: '#ff9f68'};
+  const colors = {left: chartPalette.blue, right: chartPalette.orange};
   for (const track of tracks) {
-    const color = colors[track.side] || '#d9ebff';
+    const color = colors[track.side] || chartPalette.text;
     const base = origins[track.side];
     const firstPoint = track.history[0]?.point || track.samples[0]?.point;
     if (base && firstPoint) drawSegment(base, firstPoint, color, 1, 0.55);
@@ -3787,26 +3828,26 @@ function drawEpisodeTrajectoryFull(data, frame = 0, frameData = null) {
     if (track.current) {
       const projected = project(track.current);
       ctx.fillStyle = color;
-      ctx.strokeStyle = '#f7fbff';
+      ctx.strokeStyle = chartPalette.heading;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(projected.x, projected.y, 6, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#f7fbff';
+      ctx.fillStyle = chartPalette.heading;
       ctx.font = '11px ui-sans-serif, sans-serif';
       ctx.fillText(track.side + ' latest', projected.x + 9, projected.y - 8);
     }
   }
-  ctx.fillStyle = '#cfe2f7';
+  ctx.fillStyle = chartPalette.text;
   ctx.font = '12px ui-monospace, monospace';
   ctx.fillText('frame ' + currentFrame + ' / ' + Math.max(0, frameCount - 1), 10, 18);
-  ctx.fillStyle = '#8fa9c3';
+  ctx.fillStyle = chartPalette.muted;
   ctx.font = '11px ui-sans-serif, sans-serif';
   ctx.fillText('history: 0 → current · unit: m · view: ' + episodeTrajectoryView.zoom.toFixed(2) + 'x', 10, height - 10);
   if (legend) {
-    legend.innerHTML = tracks.map(track => '<span class="pill" style="border-color:' + (colors[track.side] || '#d9ebff') + '">' + esc(track.side) + ' history + latest</span>').join('')
-      + (origins.left && origins.right ? '<span class="pill" style="border-color:#d9a441">left/right base origins</span>' : '<span class="pill warn">base offset unavailable</span>')
+    legend.innerHTML = tracks.map(track => '<span class="pill" style="border-color:' + (colors[track.side] || chartPalette.text) + '">' + esc(track.side) + ' history + latest</span>').join('')
+      + (origins.left && origins.right ? '<span class="pill" style="border-color:' + chartPalette.gold + '">left/right base origins</span>' : '<span class="pill warn">base offset unavailable</span>')
       + '<span class="pill">frame ' + esc(currentFrame) + ' / ' + esc(Math.max(0, frameCount - 1)) + '</span>';
   }
 }
@@ -3892,7 +3933,7 @@ function createEpisodeTrajectoryRenderCache(data, width, height, ratio) {
     };
   };
 
-  context.fillStyle = '#07121f';
+  context.fillStyle = chartPalette.background;
   context.fillRect(0, 0, width, height);
   const drawStaticSegment = (from, to, color, lineWidth = 1, alpha = 1) => (
     drawTrajectorySegment(context, cache.project, from, to, color, lineWidth, alpha)
@@ -3901,8 +3942,8 @@ function createEpisodeTrajectoryRenderCache(data, width, height, ratio) {
   const gridSize = extent * 0.62;
   for (let step = -3; step <= 3; step++) {
     const offset = gridSize * step / 3;
-    drawStaticSegment([center[0] - gridSize, center[1] + offset, gridZ], [center[0] + gridSize, center[1] + offset, gridZ], '#18324b', 1, 0.9);
-    drawStaticSegment([center[0] + offset, center[1] - gridSize, gridZ], [center[0] + offset, center[1] + gridSize, gridZ], '#18324b', 1, 0.9);
+    drawStaticSegment([center[0] - gridSize, center[1] + offset, gridZ], [center[0] + gridSize, center[1] + offset, gridZ], chartPalette.grid, 1, 0.9);
+    drawStaticSegment([center[0] + offset, center[1] - gridSize, gridZ], [center[0] + offset, center[1] + gridSize, gridZ], chartPalette.grid, 1, 0.9);
   }
   const axisLength = extent * 0.32;
   const axisRotations = trajectoryAxisRotations(data);
@@ -3911,9 +3952,9 @@ function createEpisodeTrajectoryRenderCache(data, width, height, ratio) {
   for (const [side, frameOrigin] of frameOrigins) {
     const points = trajectoryAxisPoints(frameOrigin, side === 'world' ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : axisRotations[side] || [[1, 0, 0], [0, 1, 0], [0, 0, 1]], axisLength, side === 'world' ? [1, 1, 1] : axisSigns[side]);
     const axes = [
-      {label: side === 'world' ? 'World X' : side + ' local X', point: points[0], color: '#ff6f91'},
-      {label: side === 'world' ? 'World Y' : side + ' local Y', point: points[1], color: '#3ee6a8'},
-      {label: side === 'world' ? 'World Z' : side + ' local Z', point: points[2], color: '#42c7ff'},
+      {label: side === 'world' ? 'World X' : side + ' local X', point: points[0], color: chartPalette.pink},
+      {label: side === 'world' ? 'World Y' : side + ' local Y', point: points[1], color: chartPalette.green},
+      {label: side === 'world' ? 'World Z' : side + ' local Z', point: points[2], color: chartPalette.blue},
     ];
     for (const axis of axes) {
       drawStaticSegment(frameOrigin, axis.point, axis.color, 1.5, 0.9);
@@ -3923,32 +3964,32 @@ function createEpisodeTrajectoryRenderCache(data, width, height, ratio) {
       context.fillText(`${side === 'world' ? '' : side + ' '}${axis.label}`, labelPoint.x + 4, labelPoint.y - 4);
     }
   }
-  const baseColors = {left: '#42c7ff', right: '#ff9f68'};
-  if (origins.left && origins.right) drawStaticSegment(origins.left, origins.right, '#d9a441', 2, 0.9);
+  const baseColors = {left: chartPalette.blue, right: chartPalette.orange};
+  if (origins.left && origins.right) drawStaticSegment(origins.left, origins.right, chartPalette.gold, 2, 0.9);
   for (const [side, base] of Object.entries(origins)) {
     const projected = cache.project(base);
-    context.fillStyle = baseColors[side] || '#d9ebff';
-    context.strokeStyle = '#f7fbff';
+    context.fillStyle = baseColors[side] || chartPalette.text;
+    context.strokeStyle = chartPalette.heading;
     context.lineWidth = 1.5;
     context.beginPath();
     context.rect(projected.x - 4, projected.y - 4, 8, 8);
     context.fill();
     context.stroke();
-    context.fillStyle = '#f7fbff';
+    context.fillStyle = chartPalette.heading;
     context.font = '11px ui-sans-serif, sans-serif';
     context.fillText(side + ' base', projected.x + 8, projected.y + 4);
   }
-  const trajectoryColors = {left: '#42c7ff', right: '#ff9f68'};
+  const trajectoryColors = {left: chartPalette.blue, right: chartPalette.orange};
   for (const track of tracks) {
     const base = origins[track.side];
     const firstPoint = track.samples[0]?.point;
-    if (base && firstPoint) drawStaticSegment(base, firstPoint, trajectoryColors[track.side] || '#d9ebff', 1, 0.55);
+    if (base && firstPoint) drawStaticSegment(base, firstPoint, trajectoryColors[track.side] || chartPalette.text, 1, 0.55);
   }
   return cache;
 }
 
 function appendEpisodeTrajectoryHistory(cache, currentFrame, exactPoints) {
-  const colors = {left: '#42c7ff', right: '#ff9f68'};
+  const colors = {left: chartPalette.blue, right: chartPalette.orange};
   for (const track of cache.tracks) {
     const exact = exactPoints[track.side] || null;
     while (track.nextSampleIndex < track.samples.length
@@ -3962,7 +4003,7 @@ function appendEpisodeTrajectoryHistory(cache, currentFrame, exactPoints) {
             cache.project,
             track.lastPoint,
             point,
-            colors[track.side] || '#d9ebff',
+            colors[track.side] || chartPalette.text,
             3,
             0.9,
           );
@@ -3982,7 +4023,7 @@ function appendEpisodeTrajectoryHistory(cache, currentFrame, exactPoints) {
             cache.project,
             track.lastPoint,
             exact,
-            colors[track.side] || '#d9ebff',
+            colors[track.side] || chartPalette.text,
             3,
             0.9,
           );
@@ -4030,7 +4071,8 @@ function drawEpisodeTrajectoryIncremental(data, frame = 0, frameData = null) {
     cache = createEpisodeTrajectoryRenderCache(data, width, height, ratio);
   }
   if (!cache) {
-    if (legend) legend.innerHTML = '';
+    // Clear pixels from the previous episode even when there are no samples.
+    drawEpisodeTrajectoryFull(data, frame, frameData);
     return;
   }
   if (!appendEpisodeTrajectoryHistory(cache, currentFrame, exactPoints)) {
@@ -4045,32 +4087,32 @@ function drawEpisodeTrajectoryIncremental(data, frame = 0, frameData = null) {
   const context = prepareEpisodeTrajectoryCanvas(canvas, width, height, ratio);
   context.clearRect(0, 0, width, height);
   context.drawImage(cache.historyCanvas, 0, 0, width, height);
-  const colors = {left: '#42c7ff', right: '#ff9f68'};
+  const colors = {left: chartPalette.blue, right: chartPalette.orange};
   for (const track of cache.tracks) {
     const point = exactPoints[track.side] || (track.lastFrame <= currentFrame ? track.lastPoint : null);
     if (!point) continue;
     const projected = cache.project(point);
-    const color = colors[track.side] || '#d9ebff';
+    const color = colors[track.side] || chartPalette.text;
     context.fillStyle = color;
-    context.strokeStyle = '#f7fbff';
+    context.strokeStyle = chartPalette.heading;
     context.lineWidth = 2;
     context.beginPath();
     context.arc(projected.x, projected.y, 6, 0, Math.PI * 2);
     context.fill();
     context.stroke();
-    context.fillStyle = '#f7fbff';
+    context.fillStyle = chartPalette.heading;
     context.font = '11px ui-sans-serif, sans-serif';
     context.fillText(track.side + ' latest', projected.x + 9, projected.y - 8);
   }
-  context.fillStyle = '#cfe2f7';
+  context.fillStyle = chartPalette.text;
   context.font = '12px ui-monospace, monospace';
   context.fillText('frame ' + currentFrame + ' / ' + Math.max(0, frameCount - 1), 10, 18);
-  context.fillStyle = '#8fa9c3';
+  context.fillStyle = chartPalette.muted;
   context.font = '11px ui-sans-serif, sans-serif';
   context.fillText('history: 0 → current · unit: m · view: ' + episodeTrajectoryView.zoom.toFixed(2) + 'x', 10, height - 10);
   if (legend) {
-    legend.innerHTML = cache.tracks.map(track => '<span class="pill" style="border-color:' + (colors[track.side] || '#d9ebff') + '">' + esc(track.side) + ' history + latest</span>').join('')
-      + (cache.origins.left && cache.origins.right ? '<span class="pill" style="border-color:#d9a441">left/right base origins</span>' : '<span class="pill warn">base offset unavailable</span>')
+    legend.innerHTML = cache.tracks.map(track => '<span class="pill" style="border-color:' + (colors[track.side] || chartPalette.text) + '">' + esc(track.side) + ' history + latest</span>').join('')
+      + (cache.origins.left && cache.origins.right ? '<span class="pill" style="border-color:' + chartPalette.gold + '">left/right base origins</span>' : '<span class="pill warn">base offset unavailable</span>')
       + '<span class="pill">frame ' + esc(currentFrame) + ' / ' + esc(Math.max(0, frameCount - 1)) + '</span>';
   }
 }
@@ -5399,7 +5441,7 @@ function drawTrainingMetricRange() {
   const label = document.getElementById('trainMetricRangeLabel');
   if (!canvas || !label) return;
   const {ctx, width, height} = configureMetricCanvas(canvas, 800, 78);
-  ctx.fillStyle = '#06111d';
+  ctx.fillStyle = chartPalette.inset;
   ctx.fillRect(0, 0, width, height);
   const data = trainingMetricsData;
   const points = (data && data.points) || [];
@@ -5408,7 +5450,7 @@ function drawTrainingMetricRange() {
   if (!bounds || !range) {
     trainingMetricRangeGeometry = null;
     label.textContent = '全部 step';
-    ctx.fillStyle = '#71859c';
+    ctx.fillStyle = chartPalette.muted;
     ctx.font = '12px system-ui';
     ctx.textAlign = 'center';
     ctx.fillText('暂无范围数据', width / 2, height / 2 + 4);
@@ -5459,19 +5501,19 @@ function drawTrainingMetricRange() {
 
   const selectionLeft = fullSpan ? x(range.start) : margin.left;
   const selectionRight = fullSpan ? x(range.end) : margin.left + plotWidth;
-  ctx.fillStyle = 'rgba(2,8,15,.68)';
+  ctx.fillStyle = chartPalette.mask;
   ctx.fillRect(margin.left, margin.top, Math.max(0, selectionLeft - margin.left), plotHeight);
   ctx.fillRect(selectionRight, margin.top, Math.max(0, margin.left + plotWidth - selectionRight), plotHeight);
-  ctx.fillStyle = 'rgba(66,199,255,.10)';
+  ctx.fillStyle = chartPalette.selection;
   ctx.fillRect(selectionLeft, margin.top, Math.max(1, selectionRight - selectionLeft), plotHeight);
-  ctx.strokeStyle = '#42c7ff';
+  ctx.strokeStyle = chartPalette.blue;
   ctx.lineWidth = 1.5;
   ctx.strokeRect(selectionLeft, margin.top, Math.max(1, selectionRight - selectionLeft), plotHeight);
   const handleWidth = 9;
   for (const handleX of [selectionLeft, selectionRight]) {
-    ctx.fillStyle = '#42c7ff';
+    ctx.fillStyle = chartPalette.blue;
     ctx.fillRect(handleX - handleWidth / 2, margin.top, handleWidth, plotHeight);
-    ctx.strokeStyle = '#082338';
+    ctx.strokeStyle = chartPalette.handle;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(handleX - 1.5, margin.top + plotHeight / 2 - 7);
@@ -5480,7 +5522,7 @@ function drawTrainingMetricRange() {
     ctx.lineTo(handleX + 1.5, margin.top + plotHeight / 2 + 7);
     ctx.stroke();
   }
-  ctx.fillStyle = '#8297ad';
+  ctx.fillStyle = chartPalette.muted;
   ctx.font = '10px ui-monospace, monospace';
   ctx.textBaseline = 'bottom';
   ctx.textAlign = 'left';
@@ -5501,7 +5543,7 @@ function drawTrainingMetrics() {
   const canvas = document.getElementById('trainMetricsChart');
   if (!canvas) return;
   const {ctx, width, height} = configureMetricCanvas(canvas, 800, 340);
-  ctx.fillStyle = '#07121f';
+  ctx.fillStyle = chartPalette.background;
   ctx.fillRect(0, 0, width, height);
   trainingMetricPlotGeometry = null;
 
@@ -5511,7 +5553,7 @@ function drawTrainingMetrics() {
   const range = currentTrainingMetricRange(points);
   drawTrainingMetricRange();
   if (!points.length || !selected.length || !range) {
-    ctx.fillStyle = '#91a4bd';
+    ctx.fillStyle = chartPalette.muted;
     ctx.font = '14px system-ui';
     ctx.textAlign = 'center';
     ctx.fillText(points.length ? '从下方图例选择要显示的指标' : '暂无可绘制的训练指标', width / 2, height / 2);
@@ -5528,7 +5570,7 @@ function drawTrainingMetrics() {
     visible.forEach(point => values.push(point.value));
   }
   if (!values.length) {
-    ctx.fillStyle = '#91a4bd';
+    ctx.fillStyle = chartPalette.muted;
     ctx.font = '14px system-ui';
     ctx.textAlign = 'center';
     ctx.fillText('当前 X 轴范围内没有所选指标', width / 2, height / 2);
@@ -5555,8 +5597,8 @@ function drawTrainingMetrics() {
     left: margin.left, right: margin.left + plotWidth, top: margin.top, bottom: margin.top + plotHeight,
     plotWidth, minStep: range.start, maxStep: range.end,
   };
-  ctx.strokeStyle = '#223a55';
-  ctx.fillStyle = '#91a4bd';
+  ctx.strokeStyle = chartPalette.line;
+  ctx.fillStyle = chartPalette.muted;
   ctx.lineWidth = 1;
   ctx.font = '11px ui-monospace, monospace';
   ctx.textAlign = 'right';
@@ -5574,7 +5616,7 @@ function drawTrainingMetrics() {
     const step = range.start + (range.end - range.start) * i / 5;
     ctx.fillText(String(Math.round(step)), xx, height - margin.bottom + 10);
   }
-  ctx.fillStyle = '#b8c9dc';
+  ctx.fillStyle = chartPalette.text;
   ctx.fillText('step · 左右拖动平移', margin.left + plotWidth / 2, height - 16);
 
   ctx.save();
@@ -7037,10 +7079,19 @@ function applyTheme(theme, persist = false) {
     if (icon) icon.textContent = resolved === 'light' ? '☾' : '☀';
     if (label) label.textContent = nextTheme;
   }
-  if (typeof drawTrainingMetrics === 'function') requestAnimationFrame(drawTrainingMetrics);
-  if (episodeAnalysisData && typeof drawEpisodeTrajectory === 'function') {
-    requestAnimationFrame(() => drawEpisodeTrajectory(episodeAnalysisData, episodeFrameCache.current?.frame_index || 0, episodeFrameCache.current));
-  }
+  chartPalette = chartPalettes[resolved];
+  METRIC_COLORS = metricColors(chartPalette);
+  episodeTrajectoryRenderCache = null;
+  requestAnimationFrame(() => {
+    if (trainingMetricsData) renderTrainingMetrics();
+    else drawTrainingMetrics();
+    drawRlinfChart();
+    if (episodeAnalysisData) {
+      const frame = episodeFrameCache.current?.frame_index || 0;
+      drawEpisodeIdleTimeline(episodeAnalysisData, frame);
+      drawEpisodeTrajectory(episodeAnalysisData, frame, episodeFrameCache.current);
+    }
+  });
 }
 
 function toggleTheme() {
