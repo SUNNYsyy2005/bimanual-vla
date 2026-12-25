@@ -172,6 +172,7 @@ class Playback(ttk.Frame):
         self.position = tk.DoubleVar()
         self.scale = ttk.Scale(bar, variable=self.position, command=lambda v: self.seek(round(float(v))))
         self.scale.pack(side="left", fill="x", expand=True, padx=12)
+        self.controls = bar.winfo_children()
         self.clock = ttk.Label(bar, text="No recording", anchor="e")
         self.clock.pack(side="right")
         self.bind("<Destroy>", lambda _: self.reset())
@@ -222,12 +223,15 @@ class Playback(ttk.Frame):
 
     def select(self, data, start=0, end=0):
         self.pause()
-        if self.data is not data:
+        for control in self.controls:
+            control.configure(state="normal" if data is not None and end > start else "disabled")
+        if data is None or self.data is not data:
             self.reset()
             self.images = {}
-            self.layout()
+            self.position.set(0)
             self.clock.configure(text="No recording")
-            if data is None:
+            if data is None or not data.sample_count:
+                self.layout()
                 return
             self.data = data
             self.layout()

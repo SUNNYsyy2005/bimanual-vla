@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 import threading
 import time
+import zipfile
+import zlib
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox, ttk
@@ -194,6 +196,32 @@ def _ask_english_yes_no(parent: tk.Misc, title: str, message: str) -> bool:
     return bool(result["confirmed"])
 
 
+def _run_status(path: Path) -> str:
+    """Check just the time array header, never decompress video or trajectory data."""
+    try:
+        with zipfile.ZipFile(path / "trajectory.npz") as archive, archive.open("timestamp.npy") as stream:
+            fmt = np.lib.format
+            version = fmt.read_magic(stream)
+            header = fmt.read_array_header_1_0 if version == (1, 0) else fmt.read_array_header_2_0
+            shape, _, _ = header(stream)
+            if not shape or math.prod(shape) == 0:
+                return "Empty"
+            return "1 point" if math.prod(shape) == 1 else "Run"
+    except (OSError, KeyError, EOFError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        return "Check"
+
+
+def _trajectory_problem(data: AnalysisData) -> str | None:
+    if not data.sample_count:
+        return "No trajectory samples were recorded."
+    if not np.isfinite(data.timestamps).all() or np.any(np.diff(data.timestamps) < 0):
+        return "Invalid or out-of-order timestamps."
+    if (data.measured.ndim != 2 or not data.measured.shape[1]
+            or data.measured.shape != data.desired.shape):
+        return "State and action dimensions do not match."
+    return None
+
+
 class DataProcessPanel(ttk.Frame):
     """Interactive, non-destructive analysis view.
 
@@ -211,6 +239,9 @@ class DataProcessPanel(ttk.Frame):
         self.pose_cache: dict[Path, dict[str, np.ndarray]] = {}
         self._scan_request_id = 0
         self._load_request_id = 0
+        self._loading_path = None
+        self._run_statuses = {}
+        self.empty_message = "Select a source to display a chart"
         self.start_var = tk.StringVar(value="0.00")
         self.end_var = tk.StringVar(value="0.00")
         self.source_filter_var = tk.StringVar(value="All")
@@ -308,6 +339,7 @@ class DataProcessPanel(ttk.Frame):
             source_box, columns=("kind", "source"), show="headings", height=18,
             style="Analysis.Treeview",
         )
+        self.source_tree.tag_configure("unavailable", foreground="#826634")
         self.source_tree.heading("kind", text="Type")
         self.source_tree.heading("source", text="Source")
         self.source_tree.column("kind", width=72, minwidth=70, stretch=False)
@@ -508,6 +540,7 @@ class DataProcessPanel(ttk.Frame):
         events_scroll = ttk.Scrollbar(events, orient="vertical", command=self.events_tree.yview)
         events_scroll.grid(row=0, column=1, sticky="ns")
         self.events_tree.configure(yscrollcommand=events_scroll.set)
+        self._clear_view()
 
     def refresh_sources(self) -> None:
         current = self._selected_path()
@@ -525,6 +558,7 @@ class DataProcessPanel(ttk.Frame):
                     except OSError:
                         return 0
                 sources.sort(key=modified, reverse=True)
+                statuses = {path: _run_status(path) for path in sources if path.is_dir()}
                 error = None
             except Exception as exc:  # keep refresh non-fatal
                 sources, error = [], exc
@@ -532,10 +566,12 @@ class DataProcessPanel(ttk.Frame):
             def finish() -> None:
                 if request_id != self._scan_request_id:
                     return
-                self.sources = sources
                 if error is not None:
                     self.status_var.set(f"Unable to scan data: {error}")
-                self._render_source_tree(current)
+                    return
+                self.sources = sources
+                self._run_statuses = statuses
+                self._render_source_tree(self._selected_path() or current)
 
             try:
                 self.after(0, finish)
@@ -567,20 +603,22 @@ class DataProcessPanel(ttk.Frame):
                 except ValueError:
                     pass
             iid = str(index)
-            self.source_tree.insert("", "end", iid=iid, values=(kind, label))
+            status = self._run_statuses.get(path, kind)
+            tags = ("unavailable",) if status in ("Empty", "Check") else ()
+            self.source_tree.insert("", "end", iid=iid, values=(status, label), tags=tags)
             if current is not None and path == current:
                 selected_iid = iid
-        if selected_iid is not None:
+        if self.displayed_sources:
+            if selected_iid is None:
+                selected_iid = next((str(i) for i, path in enumerate(self.displayed_sources)
+                                     if self._run_statuses.get(path) not in ("Empty", "Check")), "0")
             self.source_tree.selection_set(selected_iid)
             self.source_tree.focus(selected_iid)
-            selected_path = self.displayed_sources[int(selected_iid)]
-            if self.data is None or self.data.path != selected_path.resolve():
-                self._load_source(selected_path)
-        elif self.displayed_sources:
-            self.source_tree.selection_set("0")
-            self.source_tree.focus("0")
-            self._load_source(self.displayed_sources[0])
+            self.source_tree.see(selected_iid)
+            self._load_source(self.displayed_sources[int(selected_iid)])
         else:
+            self._load_request_id += 1
+            self._loading_path = None
             self.data = None
             self.status_var.set("No deployment runs or ep_XXXX.npz files found")
             self._clear_view()
@@ -596,15 +634,18 @@ class DataProcessPanel(ttk.Frame):
 
     def _source_selected(self, _event=None) -> None:
         path = self._selected_path()
-        if path is not None:
+        if path is not None and (self.data is None or self.data.path != path):
             self._load_source(path)
 
     def _load_source(self, path: Path) -> None:
+        if path == self._loading_path:
+            return
+        self._loading_path = path
         self._load_request_id += 1
         request_id = self._load_request_id
         self.data = None
         self.status_var.set(f"Loading {path.name}…")
-        self._clear_view()
+        self._clear_view("Loading recording…")
 
         def load() -> None:
             try:
@@ -616,12 +657,14 @@ class DataProcessPanel(ttk.Frame):
             def finish() -> None:
                 if request_id != self._load_request_id or path not in self.displayed_sources:
                     return
+                self._loading_path = None
                 if error is not None:
-                    self.data = None
-                    self.status_var.set(f"Cannot load {path.name}: {error}")
-                    self._clear_view()
+                    self._unavailable(path, f"Cannot read recording: {error}")
                     return
-                self._apply_loaded_source(data)
+                try:
+                    self._apply_loaded_source(data)
+                except (ValueError, TypeError, IndexError, KeyError, ArithmeticError) as exc:
+                    self._unavailable(path, f"Incomplete trajectory: {exc}")
 
             try:
                 self.after(0, finish)
@@ -630,19 +673,35 @@ class DataProcessPanel(ttk.Frame):
 
         threading.Thread(target=load, name="analysis-data-load", daemon=True).start()
 
+    def _unavailable(self, path, message):
+        self.data = None
+        self.status_var.set(f"{path.name} · {message}")
+        self._clear_view(message)
+        self.selection_var.set("No samples available")
+
     def _apply_loaded_source(self, data: AnalysisData) -> None:
+        problem = _trajectory_problem(data)
+        if problem:
+            self._unavailable(data.path, problem)
+            return
         self.data = data
+        self.empty_message = ("One sample only · No curve to draw" if data.sample_count == 1
+                              else "No values for this view in the selected range")
         self.pose_cache.pop(data.path, None)
         self._range_update_guard = True
-        self.start_scale.configure(to=max(0.01, data.duration_s))
-        self.end_scale.configure(to=max(0.01, data.duration_s))
-        self.start_scale.set(0.0)
-        self.end_scale.set(data.duration_s)
-        self._range_update_guard = False
+        try:
+            for scale in (self.start_scale, self.end_scale):
+                scale.configure(to=max(0.01, data.duration_s),
+                                state="normal" if data.sample_count > 1 else "disabled")
+            self.start_scale.set(0.0)
+            self.end_scale.set(data.duration_s)
+        finally:
+            self._range_update_guard = False
         self.start_var.set("0")
         self.end_var.set(str(data.duration_s))
         self._sync_plot_options()
-        self.status_var.set(f"Loaded {data.label} · {data.sample_count} samples")
+        count = "1 sample" if data.sample_count == 1 else f"{data.sample_count} samples"
+        self.status_var.set(f"Loaded {data.label} · {count}")
         self.apply_range()
 
     def _delete_selected_source(self) -> None:
@@ -674,6 +733,7 @@ class DataProcessPanel(ttk.Frame):
             messagebox.showerror("Move failed", str(exc), parent=self)
             return
         self._load_request_id += 1
+        self._loading_path = None
         self._scan_request_id += 1
         self.data = None
         self.pose_cache.pop(path, None)
@@ -681,8 +741,16 @@ class DataProcessPanel(ttk.Frame):
         self.status_var.set(f"Moved to {destination}")
         self.refresh_sources()
 
-    def _clear_view(self) -> None:
+    def _clear_view(self, message="Select a source to display a chart") -> None:
+        self.empty_message = message
         self.axis = None
+        for scale in (self.start_scale, self.end_scale):
+            scale.set(0)
+            scale.configure(state="disabled")
+        self.start_label_var.set("—")
+        self.end_label_var.set("—")
+        for variable in self.inference_vars.values():
+            variable.set("—")
         if hasattr(self, "playback"):
             self.playback.select(None)
         for variable in self.metric_vars.values():
@@ -696,7 +764,7 @@ class DataProcessPanel(ttk.Frame):
         self.chart_legend_regions = []
         self._render_chart_legend()
         if self.chart is not None:
-            self.chart.delete("all")
+            self._draw_chart()
         for item in self.events_tree.get_children():
             self.events_tree.delete(item)
         for item in self.jitter_tree.get_children():
@@ -728,7 +796,7 @@ class DataProcessPanel(ttk.Frame):
         self._range_changed()
 
     def apply_range(self) -> None:
-        if self.data is None:
+        if self.data is None or not self.data.sample_count:
             return
         try:
             start_s = float(self.start_var.get())
@@ -1387,7 +1455,8 @@ class DataProcessPanel(ttk.Frame):
             return
         left, top, right, bottom = 58, 24, 18, 40
         if not self.chart_series or not len(self.chart_x):
-            canvas.create_text(width // 2, height // 2, text="Select a source to display a chart", fill="#51687c", font=(self.font_name, -15))
+            canvas.create_text(width // 2, height // 2, text=getattr(self, "empty_message", "Select a source to display a chart"),
+                               width=width - 60, justify="center", fill="#51687c", font=(self.font_name, -15))
             return
         visible = getattr(self, "chart_series_visible", {})
         visible_series = [
@@ -1493,7 +1562,10 @@ class DataProcessPanel(ttk.Frame):
                     points = []
                     continue
                 points.extend((left + (float(x_value) - xmin) * xscale, top + (ymax - float(y_value)) * yscale))
-            if len(points) > 3:
+            if len(points) == 2:
+                x, y = points
+                canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=color, outline="")
+            elif len(points) > 3:
                 canvas.create_line(*points, fill=color, width=1.5, smooth=False,
                                    dash=dash_pattern or "")
 
