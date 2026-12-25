@@ -109,9 +109,9 @@ separate validation requirements.
 
 ## System Overview
 
-![Piper demonstrations feed remote OpenPI and local ACT policies. Both paths share a robot client. The Fast-RUA research branch previews tool calls offline.](assets/architecture_v2.png)
+![Piper demonstrations feed remote OpenPI and local ACT policies. Both paths share a robot client. The Fast-RUA research branch previews tool calls offline.](https://raw.githubusercontent.com/SUNNYsyy2005/bimanual-vla/438cbaa802b4022c01b88dd1a0312e905f8338a1/assets/architecture_v2.png)
 
-[View the editable SVG](assets/architecture_v2.svg)
+[Open PNG on a mirror](https://cdn.jsdelivr.net/gh/SUNNYsyy2005/bimanual-vla@438cbaa/assets/architecture_v2.png) · [Editable SVG](assets/architecture_v2.svg)
 
 The Dashboard manages data and jobs across the robot workstation, policy server
 and optional Slurm cluster. During execution, the robot client owns the hardware
