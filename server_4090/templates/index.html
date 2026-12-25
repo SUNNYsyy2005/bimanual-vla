@@ -4826,7 +4826,7 @@ function modelIdentity(value){
 }
 function modelIdentityLabel(value){
   const c=modelIdentity(value);
-  return [c.robot_type||'型号待核实',({single:'单臂',bimanual:'双臂'})[c.arm_mode]||'单双臂待核实',({joint:'关节角输出',eef_pose:'末端位姿输出'})[c.action_space]||'输出类型待核实'].join(' · ');
+  return [c.robot_type||'型号待核实',({single:'单臂',bimanual:'双臂'})[c.arm_mode]||'单双臂待核实',({joint:'关节角输出',eef_pose:'末端位姿输出'})[c.action_space]||'输出类型待核实',value?.model_evidence?.label].filter(Boolean).join(' · ');
 }
 function modelIdentityReason(model,dataset){
   const actual=modelIdentity(model),target=modelIdentity(dataset);

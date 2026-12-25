@@ -10,7 +10,52 @@ def is_foundation_path(value):
 
 
 def backend_name(value):
-    return 'openpi' if value in {'openpi', 'sft'} else 'rlinf' if value in {'rlinf', 'grpo', 'ppo'} else value
+    return 'openpi' if value in {'openpi', 'sft'} else 'rlinf' if value in {'rlinf', 'openpi_rlinf', 'grpo', 'ppo'} else value
+
+
+def annotate_catalog_evidence(models, config):
+    """Attach exact-path audit findings without inferring identity or scanning storage."""
+    from .rlinf_identity import node_id
+    workspace = config.get('workspace_root')
+    if not workspace:
+        return models
+    try:
+        path = Path(workspace) / 'model-catalog-evidence.json'
+        if path.stat().st_size > 1024 * 1024:
+            return models
+        document = json.loads(path.read_text())
+        if document.get('schema') != 'model_catalog_evidence.v1':
+            return models
+        records = document.get('records', [])
+        if not isinstance(records, list) or len(records) > 1000:
+            return models
+    except (OSError, ValueError, AttributeError):
+        return models
+    annotations = {
+        (r.get('id'), node_id(r.get('node')), r.get('path')): r
+        for r in records if isinstance(r, dict)
+        and all(isinstance(r.get(key), str) for key in ('id', 'node', 'path'))
+    }
+    result = []
+    for model in models:
+        finding = annotations.get((model.get('id'), node_id(model.get('node')), model.get('path')))
+        if not finding:
+            result.append(model)
+            continue
+        # Audit facts stay separate from action_contract/model_identity and load gates.
+        evidence = {key: finding[key] for key in (
+            'identity_status', 'payload_status', 'label', 'reason', 'checked_at',
+            'report', 'report_sha256', 'sources',
+        ) if key in finding}
+        row = dict(model, model_evidence=evidence)
+        if evidence.get('payload_status') == 'missing_at_recorded_path':
+            row.update(indexed_status=model.get('status'), indexed_complete=model.get('complete'),
+                       status='missing', availability='missing', available=False, complete=False,
+                       payload_state='missing_at_recorded_path', restore_capabilities=[],
+                       restore_capabilities_verified=False,
+                       availability_reason=evidence.get('reason', '核对时权重路径缺失'))
+        result.append(row)
+    return result
 
 
 def indexed_models(registry, backend=None, query=''):
@@ -39,6 +84,7 @@ def indexed_models(registry, backend=None, query=''):
     from .rlinf_identity import annotate_model
     result=[annotate_model(registry.config,m) if m.get("backend")=="rlinf" else m for m in result]
     result=enrich(result, registry.config)
+    result=annotate_catalog_evidence(result, registry.config)
     return sorted(result, key=lambda m: (str(m.get('experiment') or ''), str(m.get('path') or '')))
 
 

@@ -139,7 +139,7 @@ if root.is_dir():
     if 'run.json' in files:
       try:
         manifest=json.loads((pathlib.Path(current)/'run.json').read_text())
-        if manifest.get('backend')!='rlinf' or manifest.get('kind')=='eval':
+        if manifest.get('backend') not in ('rlinf', 'openpi_rlinf') or manifest.get('kind')=='eval':
           dirs[:]=[]
           continue
         meta['run.json']=manifest
@@ -245,31 +245,6 @@ print(json.dumps({'curves':curves,'events':events,'tracked':tracked,'statuses':s
 '''
 
 
-def _local_metadata(root: Path, max_depth: int) -> dict[str, Any]:
-    result = {}
-    for current, dirs, files in os.walk(root, followlinks=True):
-        if "run.json" in files: dirs[:] = [d for d in dirs if d in ('metrics','logs','tensorboard')]
-        rel = Path(current).relative_to(root)
-        if len(rel.parts) >= max_depth:
-            dirs[:] = []
-        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in {'checkpoints','params','train','eval','rollouts','video','videos','frames','images','latents','features','replay_buffer'}]
-        meta = {}
-        for name in ('protocol.json', 'completion.json', 'config.json', 'monitor_phase.json'):
-            if name not in files:
-                continue
-            path = Path(current) / name
-            try:
-                if path.stat().st_size <= 8*1024*1024:
-                    value = json.loads(path.read_text(encoding='utf-8'))
-                    if isinstance(value, dict):
-                        meta[name] = value
-            except (OSError, ValueError):
-                pass
-        if meta:
-            result[rel.as_posix()] = meta
-    return result
-
-
 def _curve_points(value: Any) -> list[dict[str, Any]]:
     if isinstance(value, dict):
         value = value.get("points", value.get("records", value.get("curve", [])))
@@ -300,68 +275,6 @@ def _curve_points(value: Any) -> list[dict[str, Any]]:
         if row:
             rows.append(row)
     return rows
-
-
-def _local_curves(root: Path, max_depth: int) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    if not root.is_dir():
-        return result
-    for current, dirs, files in os.walk(root, followlinks=True):
-        if "run.json" in files: dirs[:] = [d for d in dirs if d in ('metrics','logs','tensorboard')]
-        rel = Path(current).relative_to(root)
-        if len(rel.parts) >= max_depth:
-            dirs[:] = []
-        dirs[:] = [name for name in dirs if not name.startswith(".") and name not in {"checkpoints","params","train","eval","rollouts","video","videos","frames","images","latents","features","replay_buffer"}]
-        for name in CURVE_NAMES:
-            if name not in files:
-                continue
-            path = Path(current) / name
-            try:
-                if path.stat().st_size > 8 * 1024 * 1024:
-                    continue
-                key=path.relative_to(root)
-                if path.parent.name=="metrics" and (path.parent.parent/"run.json").is_file(): key=key.parent.parent/key.name
-                result[key.as_posix()] = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-        if "process.json" in files:
-            path = Path(current) / "process.json"
-            try:
-                if path.stat().st_size <= 8 * 1024 * 1024:
-                    process = json.loads(path.read_text(encoding="utf-8"))
-                    relative = path.parent.relative_to(root)
-                    for field, name in (("training_curve", "training_curve.json"),
-                                        ("evaluation_curve", "evaluation_curve.json")):
-                        if isinstance(process.get(field), list):
-                            key = (relative / name).as_posix()
-                            result.setdefault(key, {"points": process[field]})
-            except (OSError, ValueError):
-                continue
-    return result
-
-
-def _local_tracked_mtimes(root: Path, max_depth: int) -> dict[str, float]:
-    """Return mtimes for files that indicate an RLInf run is still changing."""
-    result: dict[str, float] = {}
-    if not root.is_dir():
-        return result
-    tracked_names = {"training_curve.json", "evaluation_curve.json", "process.json",
-                     "resource_samples.jsonl", "metrics.log", "protocol.json", "completion.json", "monitor_phase.json"}
-    for current, dirs, files in os.walk(root, followlinks=True):
-        if "run.json" in files: dirs[:] = [d for d in dirs if d in ('metrics','logs','tensorboard')]
-        rel = Path(current).relative_to(root)
-        if len(rel.parts) >= max_depth:
-            dirs[:] = []
-        dirs[:] = [name for name in dirs if not name.startswith(".") and name not in {"checkpoints","params","train","eval","rollouts","video","videos","frames","images","latents","features","replay_buffer"}]
-        for name in files:
-            if name not in tracked_names and not name.endswith((".log", ".out", ".err")):
-                continue
-            path = Path(current) / name
-            try:
-                result[path.relative_to(root).as_posix()] = path.stat().st_mtime
-            except OSError:
-                continue
-    return result
 
 
 def _run_updated_at(relative: str, tracked: dict[str, Any]) -> float | None:
@@ -428,25 +341,21 @@ def scan_runs(config: dict[str, Any], tasks: list[dict[str, Any]] | None = None)
         statuses, metadata, job_states, resolved_paths = {}, {}, {}, {}
         scan, partial = {}, False
         try:
-            if source.get("ssh_host") or source.get("python"):
-                scan = _scan_root(source, root, depth, parse_events=False)
-                if scan.get('exists') is False:
-                    raise FileNotFoundError(f'configured curve root does not exist: {root}')
-                curves = scan.get("curves", {})
-                event_runs = scan.get("events", {})
-                tracked_mtimes = scan.get("tracked", {})
-                statuses = scan.get("statuses", {})
-                metadata = scan.get("metadata", {})
-                job_states = scan.get("job_states", {})
-                resolved_paths = scan.get("resolved", {})
-            else:
-                curves = _local_curves(Path(root), depth)
-                event_runs = {}
-                tracked_mtimes = _local_tracked_mtimes(Path(root), depth)
-                metadata = _local_metadata(Path(root), depth)
+            # Use the same bounded manifest-aware reader on all hosts. The old
+            # in-process fallback ignored run.json and lost canonical identity.
+            scan = _scan_root(source, root, depth, parse_events=False)
+            if scan.get('exists') is False:
+                raise FileNotFoundError(f'configured curve root does not exist: {root}')
+            curves = scan.get("curves", {})
+            event_runs = scan.get("events", {})
+            tracked_mtimes = scan.get("tracked", {})
+            statuses = scan.get("statuses", {})
+            metadata = scan.get("metadata", {})
+            job_states = scan.get("job_states", {})
+            resolved_paths = scan.get("resolved", {})
             if not source.get("ssh_host") and not source.get('storage_location') and not Path(root).is_dir():
                 raise FileNotFoundError(f"configured curve root does not exist: {root}")
-            source_error = scan.get('scan_warning') if source.get('ssh_host') or source.get('python') else None
+            source_error = scan.get('scan_warning')
             partial = bool(source_error)
         except Exception as exc:
             curves, event_runs, tracked_mtimes, source_error = {}, {}, {}, str(exc)
@@ -576,6 +485,11 @@ def scan_runs(config: dict[str, Any], tasks: list[dict[str, Any]] | None = None)
                 continue
             from server_4090.rlinf_identity import contract_from_config
             inferred_contract = contract_from_config(config, cfg)
+            aliases=[run_path]
+            if manifest.get('native_output'):
+                aliases.append(str(Path(run_path)/manifest['native_output']))
+            aliases.extend(value for key in ('legacy_path','full_run_archive')
+                           if isinstance(value:=manifest.get('origin',{}).get(key),str) and value.startswith('/'))
             runs.append({
                 "_physical_path": resolved_paths.get(relative,run_path),
                 "id": run_id,
@@ -586,13 +500,17 @@ def scan_runs(config: dict[str, Any], tasks: list[dict[str, Any]] | None = None)
                 "name": name,
                 "method": algorithm,
                 "algorithm": algorithm,
+                "backend": manifest.get('backend') or 'rlinf',
                 "algorithm_revision": cfg.get('algorithm_revision'),
                 "algorithm_switch_after_round": next((p.get('round', 0)-1 for p in curves_for_run['training'] if 'ppo_update.optimizer_steps' in p), None),
                 "action_contract": manifest.get('action_contract') or (task.get('metadata', {}).get('action_contract') if task else None) or cfg.get('action_contract') or inferred_contract,
                 "task_name": manifest.get("task") or cfg.get('task_name'),
                 "run_id": manifest.get("run_id"),
                 "_canonical": bool(manifest),
-                "_aliases": [run_path]+[str(Path(run_path)/manifest["native_output"])] if manifest.get("native_output") else [run_path]+([manifest["origin"]["legacy_path"]] if manifest.get("origin",{}).get("legacy_path") else []),
+                "_artifact_identity": {k: manifest.get(k) for k in ('source','task','experiment','run_id')},
+                "_artifact_origin": {k: manifest.get('origin',{}).get(k) for k in ('task_id','job_id')},
+                "_payload_scope": manifest.get('scope'),
+                "_aliases": aliases,
                 "job_id": protocol.get('job_id') or statuses.get(relative, {}).get('job_id'),
                 "phase": phase.get('name'),
                 "current_round": phase.get('round'),
@@ -609,7 +527,7 @@ def scan_runs(config: dict[str, Any], tasks: list[dict[str, Any]] | None = None)
                 "_status_checked_at": time.time(),
                 "task_id": task.get("id") if task else None,
                 "launch_profile": task.get("metadata", {}).get("launch_profile") if task else None,
-                "execution_target": manifest.get("execution_node") or manifest.get("execution_target") or (task.get("metadata", {}).get("execution_target") if task else source.get("target")),
+                "execution_target": manifest.get("execution_target") or manifest.get("execution_node") or (task.get("metadata", {}).get("execution_target") if task else source.get("target")),
                 "updated_at": stat_updated,
                 "synced_at": synced_at,
                 "finished_at": finished_at,
