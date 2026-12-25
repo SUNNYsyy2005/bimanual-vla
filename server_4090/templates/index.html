@@ -613,7 +613,27 @@
     #module-training .card[data-pane="create"] details[open] > summary { margin-bottom:15px; }
     #module-datasets [data-pane="list"] > .toolbar { margin:0 0 14px; }
     #datasetSearch { flex:1 1 170px; max-width:340px; }
-    #datasets .dataset-actions { min-width:126px; }
+    .dataset-table { table-layout:fixed; line-height:1.55; }
+    .dataset-table th:first-child { width:34%; }
+    .dataset-table th:nth-child(2) { width:24%; }
+    .dataset-table th:last-child { width:156px; }
+    #datasets td, #datasets code { min-width:0; white-space:normal; overflow-wrap:anywhere; }
+    #datasets code { display:block; font-size:13px; font-weight:600; }
+    #datasets summary { cursor:pointer; margin:5px 0; color:var(--code); }
+    #datasets select, #datasets button, #datasets .pill { min-width:0; max-width:100%; margin-inline:0; }
+    #datasets .dataset-sync-select { display:block; width:100%; margin-bottom:5px; }
+    #datasets .location-list { margin:0; }
+    #datasets .location-pill { white-space:normal; }
+    #datasets .dataset-actions { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; }
+    #datasets .dataset-actions details[open] { flex-basis:100%; }
+    @media (max-width:1000px) {
+      .dataset-table, #datasets, #datasets tr { display:block; }
+      .dataset-table thead { display:none; }
+      #datasets .dataset-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:12px 0; border-bottom:1px solid var(--line-soft); }
+      #datasets .dataset-row td { padding:5px 8px; border:0; }
+      #datasets .dataset-row td:first-child, #datasets .dataset-row td:last-child { grid-column:1 / -1; }
+      #datasets .dataset-group-row td { display:block; }
+    }
     #datasets .dataset-actions summary { cursor:pointer; margin:6px 0; color:var(--muted); }
     #datasets .dataset-actions select { display:block; margin:6px 0; }
     #datasets .dataset-actions button.inline { margin:2px 4px 2px 0; font-size:12px; min-height:30px; padding:5px 9px; }
@@ -921,7 +941,7 @@ ${item.path}
       <div class="grid">
         <div class="card half" data-pane="upload"><h2>上传数据集</h2><p>{{ "仿真数据上传执行：" if dashboard_profile == "simulation" else "真机采集机执行：" }}</p><pre id="uploadCommand">bin/bimanual-vla data-upload LEROBOT_OR_GUI_NPZ_DIR --name my_dataset --dataset-origin {{ upload_default_origin }} --server http://192.168.101.9:{{ server_port }} --token TOKEN --workers 4 --merge</pre><p class="muted">{{ "仿真 Dashboard 默认只接收并显示 --dataset-origin simulation 的数据；正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" if dashboard_profile == "simulation" else "仿真数据上传时仍使用 --dataset-origin simulation，其暂存目录与真机数据隔离，并且不会出现在实机 Dashboard 列表或训练/Policy 数据集选择器中。正式 LeRobot 数据仍安装到兼容 OpenPI 的统一根目录，并写入来源 marker。" }}</p></div>
         <div class="card half" data-pane="upload"><h2>格式与媒体说明</h2><div class="section-note">Dashboard 可识别单臂 7D / 10D、双臂 14D / 20D 和其他自定义维度，并显示所有 <code>dtype: video</code> / <code>dtype: image</code> 相机。{{ "这里只呈现仿真数据集；可从本页面统一提交 4×4090 本地训练/评测或 H100/H200 Slurm 训练/评测。" if dashboard_profile == "simulation" else "这里只呈现真机和未分类数据集；将来源标记为仿真后，该数据集会从 Dashboard 隐藏，但数据集 ID 和底层训练加载路径不会改变。" }}</div></div>
-        <div class="card" data-pane="list"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><input type="search" id="datasetSearch" placeholder="搜索数据集名称" aria-label="搜索数据集名称"><label style="margin:0" for="datasetOriginFilter">来源</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="table-wrap"><table class="dataset-table"><thead><tr><th>ID / 来源</th><th>位置 / 同步</th><th>规模</th><th>Schema / 相机</th><th>动作语义</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div>
+        <div class="card" data-pane="list"><h2>{{ "已接收仿真数据集" if dashboard_profile == "simulation" else "已接收真机数据集" }}</h2><div class="toolbar"><input type="search" id="datasetSearch" placeholder="搜索数据集名称" aria-label="搜索数据集名称"><label style="margin:0" for="datasetOriginFilter">来源</label><select id="datasetOriginFilter" class="dataset-origin-select"><option value="all">全部</option>{% for origin in visible_dataset_origins %}<option value="{{ origin }}">{{ "真机" if origin == "real" else "仿真" if origin == "simulation" else "未分类" }}</option>{% endfor %}</select><select id="datasetLocationSource"><option value="">4090 + 远端固定索引</option></select><button class="inline secondary" type="button" onclick="loadDatasetLocations(true)">加载所选来源</button><span id="datasetOriginSummary" class="muted">等待状态数据。</span></div><div class="table-wrap"><table class="dataset-table"><thead><tr><th>数据集</th><th>规模 / 训练准备</th><th>存储位置</th><th>操作</th></tr></thead><tbody id="datasets"></tbody></table></div><div id="datasetsPagination"></div></div>
         <div class="card" id="datasetTimingPanel" data-pane="list" hidden>
           <h2>时间对齐 · <span id="timingDatasetName"></span></h2>
           <p class="muted">检查相机、状态和动作的接收时间戳，按最近真实样本生成新数据集。原数据保留；低帧率图像不会复制成高帧率。缺少真实时间戳的数据不能自动修复。</p>
@@ -3039,7 +3059,7 @@ function renderDatasetLocations(d) {
   const options = datasetLocationOptions().filter(loc => loc.id !== source).map(loc => `<option value="${esc(loc.id)}">${esc(loc.label)}${loc.kind === 'slurm_only' ? ' · Slurm' : ''}</option>`).join('');
   const deleteId = `deleteLocation_${d.id.replace(/[^A-Za-z0-9_-]/g, '_')}`;
   const deleteOptions = locations.filter(loc => ['local','local_archive','ssh','slurm_only'].includes(loc.kind)).map(loc => `<option value="${esc(loc.target)}">${esc(loc.label || datasetLocationLabel(loc.target))}</option>`).join('');
-  return `<div class="location-list">${pills}</div><div style="margin-top:7px"><select id="${esc(selectId)}" class="dataset-sync-select">${options}</select><button class="inline secondary" type="button" onclick="syncDatasetTo('${esc(d.id)}','${esc(selectId)}','${esc(source)}')">同步</button></div>${deleteOptions ? `<div style="margin-top:7px"><select id="${esc(deleteId)}" class="dataset-sync-select" aria-label="选择删除的数据集位置">${deleteOptions}</select><button class="inline danger" type="button" onclick="deleteDatasetCopy('${esc(d.id)}','${esc(deleteId)}')">删除此位置副本</button></div>` : ''}`;
+  return `<div class="location-list">${pills}</div><details><summary>同步与副本</summary><div style="margin-top:7px"><select id="${esc(selectId)}" class="dataset-sync-select">${options}</select><button class="inline secondary" type="button" onclick="syncDatasetTo('${esc(d.id)}','${esc(selectId)}','${esc(source)}')">同步</button></div>${deleteOptions ? `<div style="margin-top:7px"><select id="${esc(deleteId)}" class="dataset-sync-select" aria-label="选择删除的数据集位置">${deleteOptions}</select><button class="inline danger" type="button" onclick="deleteDatasetCopy('${esc(d.id)}','${esc(deleteId)}')">删除此位置副本</button></div>` : ''}</details>`;
 }
 
 async function deleteDatasetCopy(datasetId, selectId) {
@@ -3189,22 +3209,43 @@ function fillDatasets(items) {
   for (const origin of ['real', 'simulation', 'unknown'].filter(origin => VISIBLE_DATASET_ORIGINS.has(origin))) {
     const grouped = pageItems.filter(item => (item.dataset_origin || 'unknown') === origin);
     if (!grouped.length) continue;
-    rows.push(`<tr class="dataset-group-row"><td colspan="6">${datasetOriginBadge(origin)} ${grouped.length} 个数据集</td></tr>`);
+    rows.push(`<tr class="dataset-group-row"><td colspan="4">${datasetOriginBadge(origin)} ${grouped.length} 个数据集</td></tr>`);
     for (const d of grouped) {
       rows.push(`
-        <tr>
-          <td>${datasetOriginBadge(d.dataset_origin)} <code>${esc(d.id)}</code><br><span class="muted">${esc(d.robot_type)} · source=${esc(d.dataset_origin_source || '-')}</span>${d.remote_only ? '<br><span class="warn">远端清单项，本地未安装</span>' : ''}</td>
+        <tr class="dataset-row" data-dataset="${esc(d.id)}">
+          <td><code>${esc(d.id)}</code>
+            <span class="muted">${esc(d.robot_type || '—')} · ${esc(datasetSchemaLabel(d))} · ${(d.media || []).length} 路相机</span>
+            ${d.remote_only ? '<br><span class="warn">远端清单项，本地未安装</span>' : ''}
+            ${!d.training_supported || d.contract_error || d.training_error ? '<br><span class="warn">请检查训练兼容性</span>' : ''}
+            <details><summary>格式与动作详情</summary>
+              ${datasetOriginBadge(d.dataset_origin)} source=${esc(d.dataset_origin_source || '-')}<br>
+              ${datasetSchemaCell(d)}<br>${datasetActionCell(d)}
+            </details>
+          </td>
+          <td>${esc(d.episodes)} 条轨迹 · ${esc(d.frames)} 帧<br>${esc(d.fps)}fps<br>${d.train_episodes == null ? '<span class="muted">尚未划分</span>' : `<span class="pill">${esc(d.train_episodes)} train</span> <span class="pill">${esc(d.test_episodes)} test</span>`}<br>${(d.norm_model_variants || []).length ? `<span class="ok">norm ready: ${esc((d.norm_model_variants || []).map(modelVariantLabel).join(', '))}</span>` : '<span class="warn">需计算 norm</span>'}</td>
           <td>${renderDatasetLocations(d)}</td>
-          <td>${esc(d.episodes)} episodes<br>${esc(d.frames)} frames @ ${esc(d.fps)}fps<br>${d.train_episodes == null ? '<span class="muted">尚未生成 train/test 划分</span>' : `<span class="pill">${esc(d.train_episodes)} train</span> <span class="pill">${esc(d.test_episodes)} test</span>`}<br>${(d.norm_model_variants || []).length ? `<span class="ok">norm ready: ${esc((d.norm_model_variants || []).map(modelVariantLabel).join(', '))}</span>` : '<span class="warn">norm 需计算或划分已变化</span>'}</td>
-          <td>${datasetSchemaCell(d)}</td>
-          <td>${datasetActionCell(d)}</td>
-          <td class="dataset-actions">${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<button class="inline" onclick="openDatasetEditor('${esc(d.id)}')">预览与编辑</button><details data-manage="${esc(d.id)}"><summary>管理</summary><select aria-label="数据集来源" class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button></details>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>` : ''}</td>
+          <td><div class="dataset-actions">${(d.remote_only || d.read_only) ? `<span class="muted">${d.remote_only ? '远端数据集：先同步到 4×4090 后可编辑。' : '外部读取目录数据集：只读；如需编辑请先同步到存储目录。'}</span>` : `<button class="inline" onclick="openDatasetEditor('${esc(d.id)}')">预览与编辑</button><details data-manage="${esc(d.id)}"><summary>管理</summary><select aria-label="数据集来源" class="dataset-origin-select" onchange="setDatasetOrigin('${esc(d.id)}', this.value)">${datasetOriginOptions(d.dataset_origin)}</select><button class="inline secondary" onclick="renameDataset('${esc(d.id)}')">重命名</button><button class="inline danger" onclick="deleteDataset('${esc(d.id)}')">删除数据集</button></details>`}${!d.remote_only ? `<button class="inline secondary" onclick="openDatasetTiming('${esc(d.id)}')">时间对齐</button>` : ''}</div></td>
         </tr>`);
     }
   }
-  const expanded = new Set([...document.querySelectorAll('#datasets details[data-manage][open]')].map(el=>el.dataset.manage));
-  document.getElementById('datasets').innerHTML = rows.join('') || '<tr><td colspan="6" class="muted">当前筛选下暂无数据集</td></tr>';
-  document.querySelectorAll('#datasets details[data-manage]').forEach(el=>el.open=expanded.has(el.dataset.manage));
+  const body = document.getElementById('datasets');
+  const markup = rows.join('') || '<tr><td colspan="4" class="muted">当前筛选下暂无数据集</td></tr>';
+  // Keep focus and open menus intact when polling returns the same page.
+  if (body.datasetMarkup !== markup) {
+    const previous = new Map([...body.querySelectorAll('.dataset-row')].map(row => [row.dataset.dataset, row]));
+    body.innerHTML = markup;
+    body.datasetMarkup = markup;
+    for (const row of body.querySelectorAll('.dataset-row')) {
+      const old = previous.get(row.dataset.dataset);
+      if (!old) continue;
+      const panels = old.querySelectorAll('details');
+      row.querySelectorAll('details').forEach((panel, i) => panel.open = !!panels[i]?.open);
+      for (const select of row.querySelectorAll('.dataset-sync-select')) {
+        const value = old.querySelector('#'+select.id)?.value;
+        if ([...select.options].some(option => option.value === value)) select.value = value;
+      }
+    }
+  }
   const pagination = document.getElementById('datasetsPagination');
   if (pagination) pagination.innerHTML = renderListPagination('datasets', visible.length);
 
@@ -3393,6 +3434,7 @@ async function setDatasetOrigin(datasetId, datasetOrigin) {
     await refreshAll();
   } catch (error) {
     show(error.message);
+    document.getElementById("datasets").datasetMarkup = null;
     await refreshAll();
   }
 }
