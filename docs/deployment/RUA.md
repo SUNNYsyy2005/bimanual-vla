@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Remote VLA | 填写原有策略服务的主机、端口和指令 | 保留原有控制和 RECAP |
 | Local ACT | 在 Devices 选双臂，配置顶视和双腕相机。选择本地 `pretrained_model` 目录及 cuda 或 cpu | 使用本地关节策略，关闭模型端 RTC 和 RECAP |
-| Remote RUA | 连接独立 Dashboard，发送单次图像和指令 | 默认预览，可选右臂单步确认执行 |
+| Remote RUA | 连接独立 Dashboard，实时取帧或使用静态图像 | 默认预览，可选右臂单步确认执行 |
 
 ACT 优先使用 `BIMANUAL_VLA_ACT_PYTHON` 指定的解释器。采集环境名为 `quest_collection` 且同级有 `dual_arm/bin/python` 时，默认用它启动 ACT 子进程。其他情况使用当前解释器。推理环境需要 LeRobot、PyTorch 和真机依赖。
 
@@ -16,15 +16,37 @@ ACT 优先使用 `BIMANUAL_VLA_ACT_PYTHON` 指定的解释器。采集环境名�
 
 1. 在可信内网确认地址为 `http://192.168.250.2:8092`。HTTP 明文传输，仅在信任的网络使用。填写独立 Dashboard 的用户名和密码，或清空 Username，在密码框填 API token。点击 **Connect / check status**。凭据仅在进程内使用，修改地址或用户名会清除认证。
 2. 等待 **Ready**。若显示 Stopped，在 8092 网页的 Policy 页面启动 Fast-RUA，再检查状态。客户端不会启动或停止服务。
-3. 用 **Open images…** 选 1–3 张 JPEG 或 PNG，或先在采集页配置相机，再点 **Camera snapshot**。快照只读取明确配置的相机，读取后立即释放。检查左侧图像及顺序。
+3. 用 **Open images…** 选 1–3 张 JPEG 或 PNG，或先在采集页配置相机，再点 **Snapshot**。快照只读取明确配置的相机，读取后立即释放。检查左侧图像及顺序。
 4. 输入指令，例如“请描述画面中物体的相对位置”。需要工具建议时勾选 **Request tool proposals**。点击 **Send preview** 才会上传当前图像和指令，每次请求独立。
 5. 左下显示回复及原始工具调用。模型可能返回错误的工具名或参数，默认预览不会解析成真机动作，也不会执行生成的代码。**Clear** 清除当前图像和回复。
+
+### 实时相机与自动取帧
+
+- 点击 **Start live** 打开已绑定的顶视和右腕相机。目标帧率为 30 FPS，实际上限还取决于采集页帧率和设备。预览保留最新一组画面，不持续向 Dashboard 上传视频。
+- 输入指令后直接发送。每次请求等待各相机在发送后产生的新帧，超过 0.5 秒或相机间时间差超过 100 毫秒的帧组会被拒绝。左侧标有 Live 的画面持续更新，Sent 显示用于本次推理的第一路静态图。
+- 右臂模式同时校验取帧前后的机械臂反馈。实时模式下可勾选 **Auto propose next**。只有本次动作成功且最终反馈通过检查后，才会复用指令自动取新帧、再请求一次建议。每一步仍需单独确认。若指令只需执行一次，请关闭该选项。
+- 点击 **Stop live** 释放相机并撤销待确认的建议。打开文件或退出 RUA 页面也会关闭实时采集。需要单次采集时点 **Snapshot**。
+
+### 可选本地 SAM3
+
+**SAM3 target** 留空时不使用分割。填写英文物体名（例如 `red cup`）后发送，客户端在本机对第一张图像（优先顶视）进行一次分割，显示该帧的静态掩膜，并把原图和像素目标框发给 8092。目标框没有深度或机器人坐标信息。分割失败会中止本次请求，不会沿用旧掩膜。
+
+客户端复用本机 `127.0.0.1:18300` 上的 Fast-RUA SAM3 服务。服务没有运行时，客户端会尝试用同级 Conda 环境 `rua_sam3` 和已获授权的本地权重启动。可通过环境变量指定路径。
+
+```bash
+export SAM3_CHECKPOINT_PATH=/path/to/sam3.pt
+export FAST_RUA_HARNESS="$HOME/.cache/bimanual-vla/Fast-RUA-e1833be/harness"
+export SAM3_PYTHON="$HOME/miniconda3/envs/rua_sam3/bin/python"
+bin/bimanual-vla collect-gui
+```
+
+默认权重路径为 `$FAST_RUA_HARNESS/checkpoints/sam3.pt`。首次启动需要加载模型，实时模式会在加载完毕后取新帧。点击 **Clear** 或离开 RUA 页面会关闭由此客户端启动的服务，保留外部服务。权重缺失时清空目标即可继续使用普通 RUA。
 
 ### 右臂单步执行
 
 仅用于 Linux 上已配置独立右臂 CAN 序列号的 Piper。请先关闭其他控制程序，确认右臂处于正常 CAN MOVE_J 模式，驱动和夹爪已使能。客户端不会自动使能、清故障或回零。请确认现场有可用的物理急停，并检查整条路径和夹爪区域。当前没有碰撞检测。
 
-1. 连接 Dashboard 后勾选 **Right arm · single step**，点击 **Camera snapshot**。此模式读取已配置的顶视、右腕相机及右臂反馈。选择文件会退出执行模式。
+1. 连接 Dashboard 后勾选 **Right arm · single step**，点击 **Start live** 或 **Snapshot**。此模式读取已配置的顶视、右腕相机及右臂反馈。选择文件会退出执行模式。
 2. 输入明确的单步指令，点 **Request right arm proposal**。模型仅可提出一次右臂基座坐标系 XYZ 相对平移（0.5–5 mm，保持姿态），或夹爪开度变化（0.1–5 mm，绝对开度比例按 91.9 mm 满量程换算）。所有数值、方向和工具名均需核对。
 3. 核对本地计算的目标。点击 **Review right step…** 后再次检查设备、运动方向和工作空间。只有现场点击 **Yes** 才会发起执行。取消、改指令、切换模式或更换快照均需重新申请。快照有效期 30 秒，剩余时间不足以执行时也会拒绝。
 4. **STOP** 只取消后续目标发送，已发出的目标可能继续运动。危险时使用现场物理急停。反馈超时、状态异常、跟踪偏差过大或 CAN 绑定变化会中断发送。停止后检查现场，再重新取帧。

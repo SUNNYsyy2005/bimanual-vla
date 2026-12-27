@@ -142,7 +142,7 @@ TOOLS = [
 ]
 
 
-def preview(url, token, model, instruction, images, tools=False, *, right_opening=None):
+def preview(url, token, model, instruction, images, tools=False, *, right_opening=None, visual_hint=""):
     if not instruction.strip() or not 1 <= len(images) <= 3:
         raise ValueError("Add an instruction and one to three images.")
     content = []
@@ -152,6 +152,8 @@ def preview(url, token, model, instruction, images, tools=False, *, right_openin
         encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
         content.extend([{"type": "text", "text": label},
                         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + encoded}}])
+    if visual_hint:
+        content.append({"type": "text", "text": visual_hint})
     content.append({"type": "text", "text": instruction.strip()})
     payload = {"messages": [{"role": "user", "content": content}], "temperature": 0,
                "max_tokens": 512, "stream": False, "model": model}

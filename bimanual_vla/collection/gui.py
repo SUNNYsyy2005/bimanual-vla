@@ -3009,7 +3009,7 @@ class CollectorGUI:
         if hasattr(self, "device_page") and self.app_mode == "collection":
             self._close_device_editor()
         if mode != "inference" and hasattr(self, "rua_panel"):
-            self.rua_panel.disarm()
+            self.rua_panel.leave()
         self.app_mode = mode
         if hasattr(self, "camera_wall"):
             self.camera_wall.grid_forget()
@@ -6319,6 +6319,11 @@ class CollectorGUI:
                 if self.session is not None and self.session.state is SessionState.RECORDING:
                     self.session.stop_episode()
                 self.recording = False
+        if hasattr(self, "rua_panel"):
+            if self.rua_panel.busy:
+                messagebox.showinfo("RUA busy", "Wait for the current request before closing.")
+                return
+            self.rua_panel.leave()
         self._cleanup_devices()
         self.root.destroy()
 

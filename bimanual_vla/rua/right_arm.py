@@ -110,13 +110,16 @@ def verify(obs):
     check_pose(feedback(obs.binding[1]), obs.q)
 
 
-def capture(selectors, fps):
+def capture(selectors, fps, *, live=None):
     identity = binding()
     name = identity[1]
     tx = tx_count(name)
     before = feedback(name)
     obs = Observation(identity, time.monotonic(), tuple(before), tx)
-    images = snapshot({k: selectors[k] for k in ("cam_high", "cam_right_wrist")}, fps)
+    if live is not None:
+        images = live.fresh()
+    else:
+        images = snapshot({k: selectors[k] for k in ("cam_high", "cam_right_wrist")}, fps)
     verify(obs)
     return images, obs
 

@@ -129,6 +129,7 @@ def test_unified_gui(tmp_path, monkeypatch):
         wait()
         assert not panel.secret.get()
         panel._show({"Image 1": Image.new("RGB", (8, 8))})
+        panel.instruction.insert("end", "Describe the image")
         panel.send.invoke()
         wait()
         assert panel.output.get("1.0", "end-1c") == "preview response"
