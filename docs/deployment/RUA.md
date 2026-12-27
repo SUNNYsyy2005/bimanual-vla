@@ -1,8 +1,30 @@
-# Piper 双臂 Fast-RUA 离线预览
+# Piper 双臂 Fast-RUA 预览
+
+## 统一客户端
+
+在 `feat/rua` 工作树根目录运行 `bin/bimanual-vla collect-gui`，打开 **Model inference → Model**。切换前先停止推理、回放或 VR，断开已连接的设备并应用或重置设备草稿。切换后 **Allow execution** 自动取消勾选。
+
+| 模式 | 使用方法 | 真机控制 |
+| --- | --- | --- |
+| Remote VLA | 填写原有策略服务的主机、端口和指令 | 保留原有控制和 RECAP |
+| Local ACT | 在 Devices 选双臂，配置顶视和双腕相机。选择本地 `pretrained_model` 目录及 cuda 或 cpu | 使用本地关节策略，关闭模型端 RTC 和 RECAP |
+| Remote RUA | 连接独立 Dashboard，发送单次图像和指令 | 只显示回复和工具建议 |
+
+ACT 优先使用 `BIMANUAL_VLA_ACT_PYTHON` 指定的解释器。采集环境名为 `quest_collection` 且同级有 `dual_arm/bin/python` 时，默认用它启动 ACT 子进程。其他情况使用当前解释器。推理环境需要 LeRobot、PyTorch 和真机依赖。
+
+### Remote RUA
+
+1. 在可信内网确认地址为 `http://192.168.250.2:8092`。HTTP 明文传输，仅在信任的网络使用。填写独立 Dashboard 的用户名和密码，或清空 Username，在密码框填 API token。点击 **Connect / check status**。凭据仅在进程内使用，修改地址或用户名会清除认证。
+2. 等待 **Ready**。若显示 Stopped，在 8092 网页的 Policy 页面启动 Fast-RUA，再检查状态。客户端不会启动或停止服务。
+3. 用 **Open images…** 选 1–3 张 JPEG 或 PNG，或先在采集页配置相机，再点 **Camera snapshot**。快照只读取明确配置的相机，读取后立即释放。检查左侧图像及顺序。
+4. 输入指令，例如“请描述画面中物体的相对位置”。需要工具建议时勾选 **Request tool proposals**。点击 **Send preview** 才会上传当前图像和指令，每次请求独立。
+5. 左下显示回复及原始工具调用。模型可能返回错误的工具名或参数，客户端不会解析成真机动作，也不会执行生成的代码。**Clear** 清除当前图像和回复。
+
+## 离线工具预览
 
 本模块直接使用 [Fast-RUA](https://github.com/roboterax/Fast-RUA/tree/e1833be87b76a24d3c88aa76b9a32e22a8a583f8/harness/src/rua_harness) 的 Robot 代理、姿态转换与返回类型。上游采用 Apache-2.0，独立安装。入口只接受本地数据和预定义工具，不执行模型生成的 Python，不连接 CAN、摄像头或推理服务。
 
-## 运行
+### 运行
 
 在本仓库根目录使用已安装 NumPy、SciPy 和 pytest 的 Conda 环境。本机已缓存下列版本。首次换机时，下面的命令会单独下载上游代码。
 

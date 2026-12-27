@@ -1,1 +1,1 @@
-"""Optional offline Fast-RUA integration."""
+"""Offline Piper preview and read-only remote Fast-RUA inference."""

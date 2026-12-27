@@ -92,6 +92,7 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DATA_STORAGE_ROOT = pathlib.Path("/mnt/nvme0n1p1/bimanual-vla")
 if not DATA_STORAGE_ROOT.is_dir():
     DATA_STORAGE_ROOT = PROJECT_ROOT
+DATA_STORAGE_ROOT = pathlib.Path(os.environ.get("BIMANUAL_VLA_DATA_ROOT", DATA_STORAGE_ROOT))
 _can_helper_config = pathlib.Path(
     os.environ.get(
         "BIMANUAL_VLA_CAN_ACTIVATE_SCRIPT",
@@ -1279,6 +1280,9 @@ class CollectorGUI:
         self.remember_can_password_var = tk.BooleanVar(
             value=bool(self.gui_preferences.get("remember_can_password", True))
         )
+        self.local_act_var = tk.BooleanVar(value=False)
+        self.act_path_var = tk.StringVar(value=self.gui_preferences.get("act_checkpoint", ""))
+        self.act_device_var = tk.StringVar(value=self.gui_preferences.get("act_device", "cuda"))
         self.inference_host_var = tk.StringVar(
             value=str(
                 self.gui_preferences.get("inference_host")
@@ -1517,10 +1521,26 @@ class CollectorGUI:
         self._install_space_shortcut()
         self.root.after(100, self._poll_messages)
         self.root.after(0, self._refresh_quest_devices)
+        if os.environ.get("BIMANUAL_VLA_DESKTOP"):
+            self._scan_desktop()
         # USB-CAN names are assigned by enumeration and can change after a
         # hot-plug. Keep the configured serial mapping alive while the GUI is
         # idle, so reconnecting the adapters does not require restarting GUI.
         self.root.after(1000, self._poll_can_recovery)
+
+    def _scan_desktop(self):
+        from .desktop import hardware_summary
+        results = []
+        worker = threading.Thread(target=lambda: results.append(hardware_summary()), daemon=True)
+        worker.start()
+
+        def poll():
+            if worker.is_alive():
+                self.root.after(150, poll)
+            elif results:
+                self.desktop_status.configure(text=results[0])
+
+        self.root.after(150, poll)
 
     def _build_ui(self):
         colors = {
@@ -1701,6 +1721,10 @@ class CollectorGUI:
         self.inference_mode_button = mode_button("Model inference", "inference")
         self.data_process_button = mode_button("Data analysis", "data_process")
 
+        if os.environ.get("BIMANUAL_VLA_DESKTOP"):
+            self.desktop_status = tk.Label(self.root, text="Checking devices…", anchor="w",
+                                           bg="#ffffff", fg="#51687c", padx=18, pady=3)
+            self.desktop_status.pack(fill="x")
         ttk.Separator(self.root).pack(fill="x")
         main = ttk.Frame(self.root, padding=(10, 10))
         main.pack(fill="both", expand=True)
@@ -2064,6 +2088,14 @@ class CollectorGUI:
         frame.grid_propagate(False)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
+        model_row = ttk.Frame(frame)
+        model_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        ttk.Label(model_row, text="Model").pack(side="left", padx=(0, 14))
+        self.model_kind = "Remote VLA"
+        self.model_selector = ttk.Combobox(model_row, state="readonly",
+                                           values=("Remote VLA", "Local ACT", "Remote RUA"))
+        self.model_selector.set(self.model_kind)
+        self.model_selector.pack(side="left", fill="x", expand=True)
         notebook = ttk.Notebook(frame)
         notebook.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
 
@@ -2113,6 +2145,7 @@ class CollectorGUI:
         motion_page = page("Motion")
         right_panel = page("Devices", shared=True)
         recap_page = page("RECAP")
+        recap_tab = notebook.tabs()[-1]
         logs = ttk.Frame(notebook)
         notebook.add(logs, text="Logs")
 
@@ -2131,13 +2164,45 @@ class CollectorGUI:
         config.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
         config.columnconfigure(1, weight=1)
         ttk.Label(config, text="Policy host").grid(row=0, column=0, sticky="w", pady=5)
-        ttk.Entry(config, textvariable=self.inference_host_var, width=18).grid(
+        host_entry = ttk.Entry(config, textvariable=self.inference_host_var, width=18)
+        host_entry.grid(
             row=0, column=1, sticky="ew", padx=(12, 0), pady=5
         )
         ttk.Label(config, text="Policy port").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Entry(config, textvariable=self.inference_port_var, width=18).grid(
+        port_entry = ttk.Entry(config, textvariable=self.inference_port_var, width=18)
+        port_entry.grid(
             row=1, column=1, sticky="ew", padx=(12, 0), pady=5
         )
+        enable_when(host_entry, (self.local_act_var, False))
+        enable_when(port_entry, (self.local_act_var, False))
+        act = ttk.Frame(config)
+        act.grid(row=2, column=0, columnspan=2, sticky="ew", pady=4)
+        act.columnconfigure(1, weight=1)
+        ttk.Label(act, text="Bimanual ACT · Checkpoint").grid(row=0, column=0, sticky="w")
+        act_device = ttk.Combobox(act, textvariable=self.act_device_var, width=6,
+                                  values=("cuda", "cpu"), state="readonly")
+        act_device.grid(row=0, column=2, sticky="e")
+        enable_when(act_device, (self.local_act_var, True), enabled_state="readonly")
+        path_entry = ttk.Entry(act, textvariable=self.act_path_var, width=14)
+        path_entry.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 6), pady=4)
+        enable_when(path_entry, (self.local_act_var, True))
+
+        def choose_act():
+            path = filedialog.askdirectory(parent=self.root, title="Select ACT pretrained_model")
+            if path:
+                self.act_path_var.set(path)
+
+        browse = ttk.Button(act, text="Browse…", command=choose_act)
+        browse.grid(row=1, column=2)
+        enable_when(browse, (self.local_act_var, True))
+
+        def reset_execution(*_):
+            self.inference_allow_execution_var.set(False)
+            if self.local_act_var.get():
+                self.inference_rtc_enabled_var.set(False)
+
+        for variable in (self.local_act_var, self.act_path_var, self.act_device_var):
+            variable.trace_add("write", reset_execution)
         timing = ttk.LabelFrame(timing_page, text="Inference timing", padding=(10, 6))
         timing.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         timing.columnconfigure(1, weight=1)
@@ -2369,10 +2434,13 @@ class CollectorGUI:
         # never a real "previous chunk" to blend against. Grey the checkbox
         # out and force it off whenever async is unchecked; restore the
         # user's prior choice when they switch back to async.
-        enable_when(rtc_checkbox, (self.inference_async_enabled_var, True))
+        enable_when(rtc_checkbox, (self.inference_async_enabled_var, True), (self.local_act_var, False))
         self._rtc_enabled_preference_before_sync = bool(self.inference_rtc_enabled_var.get())
 
         def force_rtc_off_in_sync_mode(*_args: object) -> None:
+            if self.local_act_var.get():
+                self.inference_rtc_enabled_var.set(False)
+                return
             if self.inference_async_enabled_var.get():
                 self.inference_rtc_enabled_var.set(
                     self._rtc_enabled_preference_before_sync
@@ -2655,6 +2723,56 @@ class CollectorGUI:
             pady=8,
         )
         self.inference_log_widget.pack(fill="both", expand=True, pady=(8, 0))
+        from bimanual_vla.rua.panel import RuaPanel
+
+        def cameras():
+            return {"cam_high": self.high_var.get().strip(),
+                    "cam_left_wrist": self.left_wrist_var.get().strip(),
+                    "cam_right_wrist": self.right_wrist_var.get().strip()}, self.camera_fps
+
+        self.rua_panel = RuaPanel(container, frame, cameras, self._update_mode_controls)
+        remote_fields = [*config.grid_slaves(row=0), *config.grid_slaves(row=1),
+                         instruction_line, request_diagnostics, vr]
+        act.grid_remove()
+
+        def set_visible(widget, visible):
+            if visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
+        def select_model(_event):
+            choice = self.model_selector.get()
+            if choice == self.model_kind:
+                return
+            if self._model_locked() or getattr(self, "_device_dirty", False):
+                self.model_selector.set(self.model_kind)
+                messagebox.showwarning("Model locked", "Stop active sessions and apply or reset device changes first.")
+                return
+            local = choice == "Local ACT"
+            rua = choice == "Remote RUA"
+            if local:
+                self._vla_rtc = (self.inference_rtc_enabled_var.get() if self.inference_async_enabled_var.get()
+                                 else self._rtc_enabled_preference_before_sync)
+            was_local = self.local_act_var.get()
+            self.model_kind = choice
+            self.local_act_var.set(local)  # also clears execution permission
+            if was_local:
+                self._rtc_enabled_preference_before_sync = self._vla_rtc
+                self.inference_rtc_enabled_var.set(self.inference_async_enabled_var.get() and self._vla_rtc)
+            self._idle_quest_wanted = False
+            self.recap_enabled_var.set(False)
+            notebook.select(0)
+            notebook.tab(recap_tab, state="hidden" if local else "normal")
+            for widget in remote_fields:
+                set_visible(widget, not local)
+            set_visible(act, local)
+            for widget in (notebook, action, self.inference_wall):
+                set_visible(widget, not rua)
+            self.rua_panel.visible(rua)
+            self._update_mode_controls()
+
+        self.model_selector.bind("<<ComboboxSelected>>", select_model)
         container.pack_forget()
 
     def _data_process_roots(self) -> tuple[pathlib.Path, ...]:
@@ -2846,7 +2964,19 @@ class CollectorGUI:
         dialog = getattr(self, "replay_dialog", None)
         return dialog is not None and dialog.running
 
+    def _model_locked(self):
+        return (self.rua_panel.busy or self._inference_running() or self._replay_running()
+                or self.recording or self.piper is not None or self._idle_quest_busy()
+                or self._can_activation_running())
+
+    def _rua_active(self):
+        return (getattr(self, "model_kind", None) == "Remote RUA"
+                and self.app_mode == "inference")
+
     def set_app_mode(self, mode: str) -> None:
+        if getattr(getattr(self, "rua_panel", None), "busy", False):
+            messagebox.showwarning("Preview active", "Wait for the RUA request to finish first.")
+            return
         if self._replay_running():
             messagebox.showwarning("Mode locked", "Stop hardware replay before switching modes.")
             return
@@ -2911,6 +3041,8 @@ class CollectorGUI:
         # Standby idle VR leaves the panel usable; connecting, Y/B held or a
         # release fault means VR owns the arms and panel hardware actions lock.
         locked = CollectorGUI._idle_quest_locks_panel(self)
+        if hasattr(self, "rua_panel"):
+            self.model_selector.configure(state="disabled" if self._model_locked() else "readonly")
         if hasattr(self, "inference_eef_mode_selector"):
             self.inference_eef_mode_selector.configure(state="disabled" if running else "readonly")
         collection_active = self.app_mode == "collection"
@@ -3142,6 +3274,8 @@ class CollectorGUI:
             "upload_server": self.dataset_server_var.get().strip(),
             "remember_can_password": bool(self.remember_can_password_var.get()),
             "remember_upload_token": bool(self.remember_upload_token_var.get()),
+            "act_checkpoint": self.act_path_var.get().strip(),
+            "act_device": self.act_device_var.get(),
             "inference_host": self.inference_host_var.get().strip(),
             "inference_port": self.inference_port_var.get().strip(),
             "inference_hz": self.inference_hz_var.get().strip(),
@@ -3156,7 +3290,8 @@ class CollectorGUI:
             "inference_preresize_policy_images": bool(
                 self.inference_preresize_policy_images_var.get()
             ),
-            "inference_rtc_enabled": bool(self.inference_rtc_enabled_var.get()),
+            "inference_rtc_enabled": getattr(self, "_vla_rtc", False) if self.local_act_var.get()
+                                     else bool(self.inference_rtc_enabled_var.get()),
             "inference_rtc_delay_steps": self.inference_rtc_delay_var.get().strip(),
             "inference_rtc_horizon": self.inference_rtc_horizon_var.get().strip(),
             "inference_rtc_weight": self.inference_rtc_weight_var.get().strip(),
@@ -3840,6 +3975,8 @@ class CollectorGUI:
         return result["password"]
 
     def activate_can(self) -> None:
+        if CollectorGUI._rua_active(self):
+            return
         if getattr(self, "_device_dirty", False):
             self.open_device_settings()
             messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
@@ -3928,7 +4065,8 @@ class CollectorGUI:
         """
         try:
             if (
-                self.piper is None
+                not CollectorGUI._rua_active(self)
+                and self.piper is None
                 and not self._inference_running()
                 and not self._replay_running()
                 and not CollectorGUI._idle_quest_busy(self)
@@ -4000,6 +4138,13 @@ class CollectorGUI:
         widget.configure(state="disabled")
 
     def _validate_inference_settings(self) -> tuple[list[str], str]:
+        if CollectorGUI._rua_active(self):
+            raise ValueError("Remote RUA is preview only.")
+        local_act = self.local_act_var.get()
+        if local_act and self.recap_enabled_var.get():
+            raise ValueError("Disable VR RECAP for local ACT.")
+        if local_act and self.inference_rtc_enabled_var.get():
+            raise ValueError("Disable model-side RTC for local ACT.")
         def numeric_setting(variable: tk.StringVar, enabled: bool, default: int | float,
                             parse: type[int] | type[float]) -> int | float:
             return parse(variable.get()) if enabled else default
@@ -4009,7 +4154,7 @@ class CollectorGUI:
         legacy = shaping and self.inference_servo_backend_var.get() == "legacy"
         endpoint_filter = self.inference_gripper_endpoint_var.get()
         try:
-            port = int(self.inference_port_var.get())
+            port = 8099 if local_act else int(self.inference_port_var.get())
             hz = float(self.inference_hz_var.get())
             control_hz = float(self.inference_control_hz_var.get())
             servo_hz = numeric_setting(self.inference_servo_hz_var, ruckig, 100.0, float)
@@ -4073,7 +4218,7 @@ class CollectorGUI:
         command = build_inference_bridge_command(
             python_executable=sys.executable,
             module_name=RTC_CLIENT_MODULE,
-            host=self.inference_host_var.get(),
+            host="127.0.0.1" if local_act else self.inference_host_var.get(),
             port=port,
             hz=hz,
             control_hz=control_hz,
@@ -4089,10 +4234,10 @@ class CollectorGUI:
             camera_fps=self.camera_fps,
             cam_left_wrist_device=self.left_wrist_var.get(),
             cam_right_wrist_device=self.right_wrist_var.get(),
-            instruction=self.instruction_var.get(),
+            instruction="Local ACT" if local_act else self.instruction_var.get(),
             allow_execution=bool(self.inference_allow_execution_var.get()),
             mit_mode_enabled=bool(self.inference_mit_mode_var.get()),
-            send_policy_telemetry=bool(self.inference_send_policy_telemetry_var.get()),
+            send_policy_telemetry=not local_act and bool(self.inference_send_policy_telemetry_var.get()),
             preresize_policy_images=bool(self.inference_preresize_policy_images_var.get()),
             camera_preview=bool(self.inference_camera_preview_var.get()),
             rtc_enabled=bool(self.inference_rtc_enabled_var.get()),
@@ -4156,6 +4301,10 @@ class CollectorGUI:
         # Automatic shutdown return uses the measured session-start pose.
         # The fixed home file is used only by an explicit Return action.
         endpoint = f"{self.inference_host_var.get().strip()}:{port}"
+        if local_act:
+            from .desktop import act_command
+            command, endpoint = act_command(command, self.act_path_var.get(),
+                                            self.act_device_var.get(), self.arm_mode)
         if getattr(self, "recap_enabled_var", None) is not None and self.recap_enabled_var.get():
             if self.inference_eef_control_mode_var.get() != "local_ik_joint" or not ruckig:
                 raise ValueError("VR RECAP requires local_ik_joint and Ruckig for policy control; manual control bypasses Ruckig")
@@ -4176,6 +4325,8 @@ class CollectorGUI:
         return command, f"{endpoint} @ {hz:g} Hz"
 
     def start_inference(self) -> None:
+        if CollectorGUI._rua_active(self):
+            return
         if getattr(self, "_device_dirty", False):
             self.open_device_settings()
             messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
@@ -4241,6 +4392,8 @@ class CollectorGUI:
         self._launch_inference_process(command, endpoint, device_check=device_check)
 
     def _launch_inference_process(self, command, endpoint, *, device_check=None):
+        if CollectorGUI._rua_active(self):
+            return
         if not CollectorGUI._release_idle_quest_for(self, "Cannot start inference"):
             self.inference_return_only = False
             return
@@ -4255,6 +4408,11 @@ class CollectorGUI:
                 self._set_preview_message(slot, "Connecting camera" if "--camera-preview" in command
                                           else "Preview disabled")
         env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        env.pop("BIMANUAL_VLA_LOCAL_ACT_CHECKPOINT", None)
+        if "--local-act-checkpoint" in command and command[0] != sys.executable:
+            prefix = pathlib.Path(command[0]).parent.parent
+            for key, folder in (("PATH", "bin"), ("LD_LIBRARY_PATH", "lib")):
+                env[key] = os.pathsep.join(filter(None, (str(prefix / folder), env.get(key))))
         child = None
         try:
             if "--camera-preview" in command and hasattr(self, "camera_wall"):
@@ -4312,6 +4470,8 @@ class CollectorGUI:
         self._update_mode_controls()
 
     def return_inference_to_initial(self) -> None:
+        if CollectorGUI._rua_active(self):
+            return
         if self._replay_running():
             messagebox.showwarning("Cannot return", "Stop hardware replay first.")
             return
@@ -4756,6 +4916,8 @@ class CollectorGUI:
 
     def _connect_quest(self):
         """Toggle idle teleoperation; inference owns VR while it is running."""
+        if CollectorGUI._rua_active(self):
+            return
         if self._inference_running():
             self.quest_device_status_var.set("Inference owns the VR connection")
             return
@@ -4974,6 +5136,8 @@ class CollectorGUI:
             self.recap_status_var.set(f"Idle VR stopped: {exc}")
 
     def toggle_connection(self):
+        if CollectorGUI._rua_active(self):
+            return
         if getattr(self, "_device_dirty", False):
             self.open_device_settings()
             messagebox.showwarning("Unsaved devices", "Apply or reset device changes first.")
@@ -5996,6 +6160,8 @@ class CollectorGUI:
             ik_rate_limit=ik_rate_limit, ik_max_joint_step_rad=ik_step, **values)
 
     def replay_selected(self):
+        if CollectorGUI._rua_active(self):
+            return
         from bimanual_vla.collection.replay_gui import ReplayDialog
         selection = self.listbox.selection()
         if not selection:
@@ -6014,6 +6180,8 @@ class CollectorGUI:
             return result
 
         def blocking_reason():
+            if CollectorGUI._rua_active(self):
+                return "Leave Remote RUA before starting hardware replay."
             if self.recording:
                 return "Stop and save the current episode before hardware replay."
             if self._inference_running() or self._can_activation_running():
