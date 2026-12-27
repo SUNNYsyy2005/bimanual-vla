@@ -3008,6 +3008,8 @@ class CollectorGUI:
             self._idle_quest_wanted = False
         if hasattr(self, "device_page") and self.app_mode == "collection":
             self._close_device_editor()
+        if mode != "inference" and hasattr(self, "rua_panel"):
+            self.rua_panel.disarm()
         self.app_mode = mode
         if hasattr(self, "camera_wall"):
             self.camera_wall.grid_forget()
@@ -4139,7 +4141,7 @@ class CollectorGUI:
 
     def _validate_inference_settings(self) -> tuple[list[str], str]:
         if CollectorGUI._rua_active(self):
-            raise ValueError("Remote RUA is preview only.")
+            raise ValueError("The VLA bridge is preview only in RUA mode. Use the dedicated right arm controls.")
         local_act = self.local_act_var.get()
         if local_act and self.recap_enabled_var.get():
             raise ValueError("Disable VR RECAP for local ACT.")
@@ -6269,6 +6271,9 @@ class CollectorGUI:
         CollectorGUI._resume_idle_quest(self)
 
     def close(self):
+        if hasattr(self, "rua_panel") and self.rua_panel.stop_event is not None:
+            self.rua_panel.cancel()
+            return
         self._idle_quest_wanted = False
         if CollectorGUI._idle_quest_busy(self):
             if not self._stop_idle_quest():

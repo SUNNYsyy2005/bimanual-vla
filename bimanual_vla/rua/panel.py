@@ -1,8 +1,8 @@
-"""Tk view for one-shot observations. No access to robot controls."""
+"""One-shot RUA previews and explicitly confirmed right-arm steps."""
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageTk
@@ -15,6 +15,8 @@ class RuaPanel:
         self.cameras = cameras
         self.on_busy = on_busy
         self.busy = False
+        self.observation = self.pending = self.stop_event = None
+        self.right_mode = tk.BooleanVar()
         self.token = self.model = ""
         self.images = {}
         self.display = ttk.Frame(container, padding=(8, 5))
@@ -24,16 +26,25 @@ class RuaPanel:
         self.canvas = tk.Canvas(self.display, bg="#142b40", highlightthickness=0, width=1, height=1)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.canvas.bind("<Configure>", self._draw)
-        ttk.Label(self.display, text="Model response   /   Preview only", foreground="#06675e").grid(
+        ttk.Label(self.display, text="Model response", foreground="#06675e").grid(
             row=1, column=0, sticky="w", pady=(16, 8))
         self.output = ScrolledText(self.display, height=4, width=1, wrap="word", relief="flat",
                                    bg="#eff5f8", fg="#142b40", padx=14, pady=12, state="disabled")
         self.output.grid(row=2, column=0, sticky="nsew")
 
+        actions = self.actions = ttk.Frame(self.display)
+        actions.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        actions.columnconfigure(0, weight=1)
+        self.review = ttk.Button(actions, text="Review right step…", command=self._review, state="disabled")
+        self.review.grid(row=0, column=0, sticky="ew")
+        self.stop = tk.Button(actions, text="STOP", bg="#ac2637", fg="white", padx=16,
+                              state="disabled", command=self.cancel)
+        self.stop.grid(row=0, column=1, padx=(8, 0))
+        actions.grid_remove()
         self.side = ttk.Frame(sidebar)
         self.side.columnconfigure(0, weight=1)
         self.side.rowconfigure(3, weight=1)
-        auth = ttk.LabelFrame(self.side, text="Fast-RUA Dashboard", padding=10)
+        auth = ttk.LabelFrame(self.side, text="Fast-RUA Dashboard", padding=(8, 2))
         auth.grid(row=0, column=0, sticky="ew")
         auth.columnconfigure(1, weight=1)
         self.url = tk.StringVar(value=client.DEFAULT_URL)
@@ -44,17 +55,17 @@ class RuaPanel:
                                             ("Password / token", self.secret))):
             ttk.Label(auth, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
             entry = ttk.Entry(auth, textvariable=var, show="*" if row == 2 else "")
-            entry.grid(row=row, column=1, sticky="ew", pady=3)
+            entry.grid(row=row, column=1, sticky="ew", pady=1)
             self.controls.append(entry)
         self.url.trace_add("write", self._forget)
         self.user.trace_add("write", self._forget)
         ttk.Label(auth, text="For an API token, leave Username blank.", foreground="#51687c").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=4)
+            row=3, column=0, columnspan=2, sticky="w", pady=1)
         login = ttk.Button(auth, text="Connect / check status", command=self._connect)
-        login.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        login.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         self.status = tk.StringVar(value="Disconnected")
         ttk.Label(self.side, textvariable=self.status, foreground="#06675e", wraplength=465).grid(
-            row=1, column=0, sticky="w", pady=10)
+            row=1, column=0, sticky="w", pady=4)
         source = ttk.LabelFrame(self.side, text="Observation", padding=8)
         source.grid(row=2, column=0, sticky="ew")
         source.columnconfigure((0, 1), weight=1)
@@ -64,29 +75,64 @@ class RuaPanel:
         for col, button in enumerate((files, camera, clear)):
             button.grid(row=0, column=col, sticky="ew", padx=2)
         prompt = ttk.LabelFrame(self.side, text="Instruction", padding=8)
-        prompt.grid(row=3, column=0, sticky="nsew", pady=12)
+        prompt.grid(row=3, column=0, sticky="nsew", pady=5)
         self.instruction = ScrolledText(prompt, height=2, width=1, wrap="word", relief="flat",
                                         bg="#eff5f8", fg="#142b40", padx=10, pady=8)
         self.instruction.pack(fill="both", expand=True)
         self.tools = tk.BooleanVar()
-        tools = ttk.Checkbutton(self.side, text="Request tool proposals (preview only)", variable=self.tools)
-        tools.grid(row=4, column=0, sticky="w")
-        ttk.Label(self.side, text="Only Send uploads images. Robot commands are disabled.",
-                  foreground="#51687c", wraplength=475).grid(row=5, column=0, sticky="w", pady=8)
+        options = ttk.Frame(self.side)
+        options.grid(row=4, column=0, sticky="ew")
+        tools = self.tool_button = ttk.Checkbutton(options, text="Tool proposals", variable=self.tools)
+        tools.pack(side="left")
+        right = ttk.Checkbutton(options, text="Right arm · single step", variable=self.right_mode,
+                                command=self._mode)
+        right.pack(side="right")
+        self.hint = ttk.Label(self.side, text="Preview only. Send uploads images.",
+                              foreground="#51687c", wraplength=475)
+        self.hint.grid(row=5, column=0, sticky="w", pady=6)
+        self.instruction.bind("<<Modified>>", self._edited)
+        self.instruction.edit_modified(False)
         self.send = ttk.Button(self.side, text="Send preview", style="Accent.TButton", command=self._send,
                                state="disabled")
         self.send.grid(row=6, column=0, sticky="ew")
-        self.controls.extend((login, files, camera, clear, self.instruction, tools))
+        self.controls.extend((login, files, camera, clear, self.instruction, tools, right))
+
+    def _mode(self):
+        self._show({})
+        if self.right_mode.get():
+            self.actions.grid()
+            self.tools.set(True)
+            self.hint.configure(text="Fresh snapshot only · 5 mm max · confirm each step", foreground="#9d301f")
+            self.send.configure(text="Request right arm proposal")
+        else:
+            self.actions.grid_remove()
+            self.tools.set(False)
+            self.hint.configure(text="Preview only. Send uploads images.", foreground="#51687c")
+            self.send.configure(text="Send preview")
+
+    def disarm(self):
+        if self.right_mode.get():
+            self.right_mode.set(False)
+            self._mode()
+
+    def _edited(self, event):
+        if self.instruction.edit_modified():
+            self.instruction.edit_modified(False)
+            self.pending = None
+            self._refresh()
 
     def visible(self, show):
         if show:
             self.display.grid(row=0, column=0, sticky="nsew")
             self.side.grid(row=1, column=0, rowspan=2, sticky="nsew")
         else:
+            self.disarm()
             self.display.grid_remove()
             self.side.grid_remove()
 
     def _forget(self, *_):
+        self.pending = self.observation = None
+        self.review.configure(state="disabled")
         self.secret.set("")
         self.token = self.model = ""
         self.status.set("Disconnected")
@@ -116,7 +162,9 @@ class RuaPanel:
         self.output.insert("1.0", value)
         self.output.configure(state="disabled")
 
-    def _show(self, images):
+    def _show(self, images, observation=None):
+        self.observation = observation
+        self.pending = None
         self.images = images
         self._draw()
         self._write("")
@@ -124,7 +172,11 @@ class RuaPanel:
 
     def _refresh(self):
         enabled = self.images and self.model and not self.busy
+        if self.right_mode.get():
+            enabled = enabled and self.observation is not None
         self.send.configure(state="normal" if enabled else "disabled")
+        self.review.configure(state="normal" if self.pending and not self.busy else "disabled")
+        self.tool_button.configure(state="disabled" if self.busy or self.right_mode.get() else "normal")
 
     def _run(self, message, work, done):
         if self.busy:
@@ -150,6 +202,8 @@ class RuaPanel:
                 self.side.after(60, poll)
                 return
             self.busy = False
+            self.stop_event = None
+            self.stop.configure(state="disabled")
             for widget in self.controls:
                 widget.configure(state="normal")
             if error:
@@ -182,11 +236,17 @@ class RuaPanel:
                                             filetypes=[("Images", "*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG")])
         if paths:
             self._show({})
+            self.disarm()
             self._run("Reading images…", lambda: client.load_images(paths), self._show)
 
     def _snapshot(self):
         self._show({})
         selectors, fps = self.cameras()
+        if self.right_mode.get():
+            from . import right_arm
+            self._run("Checking right arm and cameras…", lambda: right_arm.capture(selectors, fps),
+                      lambda pair: self._show(*pair))
+            return
         self._run("Reading cameras…", lambda: client.snapshot(selectors, fps), self._show)
 
     def _send(self):
@@ -194,4 +254,55 @@ class RuaPanel:
             return
         args = (self.url.get(), self.token, self.model, self.instruction.get("1.0", "end-1c"),
                 self.images, self.tools.get())
-        self._run("Waiting for Fast-RUA…", lambda: client.preview(*args), self._write)
+        if not self.right_mode.get():
+            self._run("Waiting for Fast-RUA…", lambda: client.preview(*args), self._write)
+            return
+        if self.observation is None:
+            return
+        from . import right_arm
+        obs, self.observation = self.observation, None
+        self.pending = None
+
+        def propose():
+            right_arm.verify(obs)
+            text, calls = client.preview(*args, right_opening=obs.q[6] / right_arm.GRIPPER_MAX_M)
+            try:
+                right_arm.verify(obs)
+                step = right_arm.plan(obs, calls)
+            except Exception as exc:
+                return f"Blocked · {exc}\n\n{text}", None
+            return f"{step.summary}\n\n{text}", step
+
+        def display(result):
+            text, self.pending = result
+            self._write(text)
+
+        self._run("Waiting for right arm proposal…", propose, display)
+
+    def cancel(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+            self._write("Stopping target updates… Check the arm.")
+
+    def _review(self):
+        if self.busy or not self.pending or not self.right_mode.get():
+            return
+        from . import right_arm
+        step, self.pending = self.pending, None
+        self._refresh()
+        try:
+            right_arm.fresh(step.observation)
+        except ValueError as exc:
+            self._write(str(exc))
+            return
+        serial, name, _ = step.observation.binding
+        if not messagebox.askyesno(
+            "Move right arm once?", f"{name} · {serial}\n\n{step.summary}\n\n"
+            "Check the path and pinch zone are clear. Keep the physical emergency stop ready.\n"
+            "No collision detection. STOP only cancels further targets.\n\nExecute once?",
+            default="no", parent=self.side):
+            self._write("Cancelled. Capture again to request another step.")
+            return
+        event = self.stop_event = threading.Event()
+        self.stop.configure(state="normal")
+        self._run("Executing one right arm step…", lambda: right_arm.execute(step, event), self._write)

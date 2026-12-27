@@ -1,1 +1,1 @@
-"""Offline Piper preview and read-only remote Fast-RUA inference."""
+"""Fast-RUA previews and supervised right-arm steps."""

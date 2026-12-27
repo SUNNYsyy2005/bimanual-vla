@@ -1,7 +1,8 @@
-"""One-shot Fast-RUA observations. The response is display data only."""
+"""One-shot Fast-RUA requests. Model responses never trigger hardware here."""
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import io
 import json
 import math
@@ -30,6 +31,16 @@ def dashboard_url(value):
     return url
 
 
+def strict_json(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON key.")
+        return obj
+
+    return json.loads(data, object_pairs_hook=unique)
+
+
 def request(url, route, token="", body=None):
     headers = {"Accept": "application/json"}
     if token:
@@ -44,7 +55,7 @@ def request(url, route, token="", body=None):
     opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(req, timeout=125 if route.endswith("completions") else 10) as response:
-            result = json.loads(response.read(2**20))
+            result = strict_json(response.read(2**20))
     except HTTPError as exc:
         exc.close()
         reason = {
@@ -131,7 +142,7 @@ TOOLS = [
 ]
 
 
-def preview(url, token, model, instruction, images, tools=False):
+def preview(url, token, model, instruction, images, tools=False, *, right_opening=None):
     if not instruction.strip() or not 1 <= len(images) <= 3:
         raise ValueError("Add an instruction and one to three images.")
     content = []
@@ -144,11 +155,26 @@ def preview(url, token, model, instruction, images, tools=False):
     content.append({"type": "text", "text": instruction.strip()})
     payload = {"messages": [{"role": "user", "content": content}], "temperature": 0,
                "max_tokens": 512, "stream": False, "model": model}
-    if tools:
+    if right_opening is not None:
+        definitions = deepcopy(TOOLS)
+        for tool in definitions:
+            tool["function"]["parameters"]["properties"]["arm"]["enum"] = ["right"]
+        definitions[0]["function"]["description"] = "Relative XYZ metres in right arm base, norm 0.0005 to 0.005."
+        definitions[1]["function"]["description"] = "Absolute opening fraction 0 to 1, change at most 0.054."
+        payload["messages"].insert(0, {"role": "system", "content": (
+            "Propose at most one right arm tool for operator review. Use numeric JSON, never numeric strings. "
+            "If ambiguous or outside limits explain instead. No code. Current opening fraction "
+            f"{right_opening:.6f}, full opening 91.9 mm.")})
+        payload.update(tools=definitions, tool_choice="auto")
+    elif tools:
         payload.update(tools=TOOLS, tool_choice="auto")
     response = request(url, "rua/v1/chat/completions", token, payload)
     try:
-        message = response["choices"][0]["message"]
+        choices = response["choices"]
+        if right_opening is not None and (len(choices) != 1 or choices[0].get("finish_reason")
+                                          not in (None, "stop", "tool_calls")):
+            raise ValueError("Expected one complete right arm response.")
+        message = choices[0]["message"]
         if not isinstance(message, dict):
             raise TypeError
     except (KeyError, IndexError, TypeError):
@@ -157,4 +183,5 @@ def preview(url, token, model, instruction, images, tools=False):
     if message.get("tool_calls"):
         parts.append("Proposed tools (not executed)\n" + json.dumps(
             message["tool_calls"], ensure_ascii=False, indent=2))
-    return "\n\n".join(parts).strip() or "Empty response. Try a more specific instruction."
+    text = "\n\n".join(parts).strip() or "Empty response. Try a more specific instruction."
+    return text if right_opening is None else (text, message.get("tool_calls"))
