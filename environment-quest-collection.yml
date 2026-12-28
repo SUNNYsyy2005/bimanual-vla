@@ -11,6 +11,7 @@ dependencies:
   - pillow
   - pip
   - pip:
+      - httpx==0.28.1
       - opencv-python==4.10.0.84
       # Resolve saved RealSense identities to V4L2 nodes (USB IDs can differ).
       - pyrealsense2==2.59.1.11053
@@ -20,6 +21,7 @@ dependencies:
       # Existing hardware replay only; Quest collection does not call Ruckig.
       - ruckig==0.12.2
       - PyYAML
+      - keyring>=25,<26
       - websockets==15.0.1
       - msgpack
       - openpi-client==0.1.2

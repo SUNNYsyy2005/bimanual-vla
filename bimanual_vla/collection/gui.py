@@ -2730,7 +2730,10 @@ class CollectorGUI:
                     "cam_left_wrist": self.left_wrist_var.get().strip(),
                     "cam_right_wrist": self.right_wrist_var.get().strip()}, self.camera_fps
 
-        self.rua_panel = RuaPanel(container, frame, cameras, self._update_mode_controls)
+        self.rua_panel = RuaPanel(
+            container, frame, cameras, self._update_mode_controls, self.open_camera_calibration,
+            prompt_path=pathlib.Path.home() / ".config/bimanual-vla/rua/prompts.json",
+        )
         remote_fields = [*config.grid_slaves(row=0), *config.grid_slaves(row=1),
                          instruction_line, request_diagnostics, vr]
         act.grid_remove()
@@ -3464,6 +3467,29 @@ class CollectorGUI:
         self.device_settings_button.configure(state="disabled" if locked else "normal")
         self._device_feedback()
 
+    def open_camera_calibration(self):
+        from bimanual_vla.rua.calibration_ui import CalibrationWindow
+
+        existing = getattr(self, "_camera_calibration", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        if self._device_dirty:
+            messagebox.showwarning("Camera calibration", "Apply or reset the Devices draft first.", parent=self.root)
+            return
+        if self._model_locked() or self.session is not None or self._idle_quest_locks_panel():
+            messagebox.showwarning("Camera calibration", "Stop collection, replay, VR and inference first.", parent=self.root)
+            return
+        panel = self.rua_panel
+        if panel.live and not messagebox.askyesno("Camera calibration",
+                "Stop live cameras and discard the current proposal to calibrate?", parent=self.root):
+            return
+        panel.leave()
+        panel._show({})
+        self._camera_calibration = CalibrationWindow(self.root, {
+            "overhead": self.high_var.get().strip(), "right_wrist": self.right_wrist_var.get().strip(),
+            "right": self.right_can_var.get().strip()})
+
     def open_device_settings(self) -> None:
         if self._replay_running():
             messagebox.showwarning("Replay active", "Stop hardware replay before changing devices.")
@@ -3544,6 +3570,10 @@ class CollectorGUI:
                     self.device_editors.append(button)
                 widget.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
                 self.device_editors.append(widget)
+            if "Overhead" in fields:
+                calibrate = ttk.Button(group, text="Camera calibration…", command=self.open_camera_calibration)
+                calibrate.grid(row=len(fields), column=0, columnspan=3, sticky="ew", pady=4)
+                self.device_editors.append(calibrate)
         buttons = ttk.Frame(body)
         buttons.grid(row=1, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)

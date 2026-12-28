@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>右腕随动分析</title>
+<style>
+body{font:16px/1.6 system-ui;margin:2% auto;width:min(94%,1200px);color:#dce8f3;background:#0e1928}
+h1{font-size:25px;margin:0}p{margin:6px 0 15px}small{color:#b2c2d3}
+nav{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin:12px 0}
+button,select{padding:7px 12px;background:#25394d;color:white;border:1px solid #54677c;border-radius:5px;font:inherit}
+button,label,select{cursor:pointer}canvas{width:100%;display:block;background:#122338;cursor:crosshair}
+#detail{min-height:3em;padding:12px;background:#1c3044;font-variant-numeric:tabular-nums}
+#summary{color:#facc80}label{font-weight:bold}
+#comparisons{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px}
+#comparisons canvas{cursor:default}#comparisons section{max-width:560px}
+</style>
+<h1>右腕随动分析 · Link 5</h1>
+<p id="summary"></p>
+<nav><select aria-label="姿态" id="poses"></select><button id="zoom">放大腕部</button>
+<label style="color:#00ffe0"><input id="show1" type="checkbox" checked>随动候选 <span id="n1"></span></label>
+<label style="color:#ffac34"><input id="show2" type="checkbox" checked>固定背景 <span id="n2"></span></label>
+<label style="color:#c4cce9"><input id="show0" type="checkbox" checked>证据不足 <span id="n0"></span></label>
+</nav>
+<canvas id="view" width="1280" height="720"></canvas>
+<p id="detail"></p>
+<div id="comparisons"></div>
+<p id="joints"></p>
+<small>基座与 link5 局部坐标均以毫米表示。分析范围为 link5 原点周围 150 mm，排除距机械臂模型表面小于 12 mm 的点。
+同一姿态只计一次。支持票需在一个预测位置附近匹配，且另一位置明确空出。遮挡、深度缺失或两种解释都有支持时保留为未知。
+随动候选可能包含模型偏差或其他附属结构，不能据此认定为线缆。此报告不参与碰撞过滤。</small>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id), canvas=el('view'), ctx=canvas.getContext('2d');
+const names=['证据不足','随动候选','固定背景'], colors=['#c4cce980','#00ffe0','#ffac34'];
+const count=data.frames.length;
+el('summary').textContent='共 '+data.samples+' 组记录，'+count+' 个独立姿态。'+
+ (count<data.minimum?'至少需要 '+data.minimum+' 个独立姿态，目前无法判定随动。':'点击画面中的点查看两种假设的支持票。');
+let zoom=false, image, frame, scale, x0, y0;
+function shown(p){return el('show'+p[2]).checked}
+function draw(){
+ if(!image.naturalWidth)return;
+ const w=image.naturalWidth,h=image.naturalHeight,pts=frame.points;
+ canvas.height=Math.round(canvas.width*h/w);
+ let x=w/2,y=h/2;
+ if(zoom && pts.length){
+  x=pts.reduce((v,p)=>v+p[0],0)/pts.length;
+  y=pts.reduce((v,p)=>v+p[1],0)/pts.length;
+ }
+ const factor=zoom?3:1;
+ x0=Math.min(w-w/factor,Math.max(0,x-w/(2*factor)));
+ y0=Math.min(h-h/factor,Math.max(0,y-h/(2*factor)));
+ scale=canvas.width*factor/w;
+ ctx.imageSmoothingEnabled=false;
+ ctx.drawImage(image,x0,y0,w/factor,h/factor,0,0,canvas.width,canvas.height);
+ for(const p of pts){
+  if(!shown(p))continue;
+  ctx.fillStyle=colors[p[2]];
+  ctx.fillRect((p[0]-x0+.15)*scale,(p[1]-y0+.15)*scale,.7*scale,.7*scale);
+ }
+}
+function load(){
+ el('comparisons').replaceChildren();
+ frame=data.frames[el('poses').selectedIndex];
+ frame.counts.forEach((n,i)=>el('n'+i).textContent=n);
+ el('joints').textContent='J1 – J6  (°)     '+frame.joints.join('  /  ');
+ el('detail').textContent=frame.points.length?'点击彩色点查看像素、坐标与支持票。':'该姿态没有可分析的腕部残留点。';
+ image=new Image();image.onload=draw;image.src='data:image/png;base64,'+frame.image;
+}
+function project(matrix,mm){
+ const [x,y,z]=matrix.map(row=>row[3]+mm.reduce((s,n,i)=>s+n*row[i]/1000,0));
+ return z>0?[x/z,y/z]:null;
+}
+function comparePoint(p){
+ const parent=el('comparisons');
+ parent.replaceChildren();
+ if(!p||count<2)return;
+ data.frames.forEach((other,i)=>{
+  if(other===frame)return;
+  const section=document.createElement('section'), panel=document.createElement('canvas');
+  const vote=p[11+i];
+  section.textContent='姿态 '+(i+1)+' · '+names[vote]+'   |   青圈随动预测，橙圈固定预测';
+  panel.width=640;panel.height=canvas.height/2;
+  section.append(panel);parent.append(section);
+  const photo=new Image();
+  photo.onload=()=>{
+   const c=panel.getContext('2d');
+   c.drawImage(photo,0,0,panel.width,panel.height);
+   const locations=[project(other.link,p.slice(8,11)),project(other.base,p.slice(5,8))];
+   locations.forEach((uv,j)=>{
+    const col=colors[j+1];
+    if(!uv||uv[0]<0||uv[0]>=photo.width||uv[1]<0||uv[1]>=photo.height){
+     c.fillStyle='#10243b';c.fillRect(4,4+24*j,130,22);
+     c.font='14px sans-serif';c.fillStyle=col;c.fillText((j?'固定':'随动')+'预测在画外',10,20+24*j);
+     return;
+    }
+    c.beginPath();c.arc((uv[0]+.5)*panel.width/photo.width,(uv[1]+.5)*panel.height/photo.height,7+5*j,0,2*Math.PI);
+    c.strokeStyle='#10243b';c.lineWidth=5;c.stroke();c.strokeStyle=col;c.lineWidth=3;c.stroke();
+   });
+  };
+  photo.src='data:image/png;base64,'+other.image;
+ });
+}
+canvas.onclick=e=>{
+ const u=x0+e.offsetX*canvas.width/canvas.clientWidth/scale-.5;
+ const v=y0+e.offsetY*canvas.height/canvas.clientHeight/scale-.5;
+ let best=5, point;
+ for(const p of frame.points){
+  const d=Math.hypot(p[0]-u,p[1]-v);
+  if(shown(p)&&d<best){best=d;point=p}
+ }
+ comparePoint(point);
+ el('detail').textContent=point?
+  names[point[2]]+'   ·   像素 ('+point.slice(0,2)+')   ·   随动 '+point[3]+' 票 / 固定 '+point[4]+
+  ' 票   ·   基座 ('+point.slice(5,8)+') mm   ·   link5 ('+point.slice(8,11)+') mm':'附近没有已显示的点。';
+};
+data.frames.forEach((_,i)=>el('poses').add(new Option('姿态 '+(i+1),' '+i)));
+el('poses').onchange=load;
+el('zoom').onclick=()=>{zoom=!zoom;el('zoom').textContent=zoom?'查看全景':'放大腕部';draw()};
+for(const box of document.querySelectorAll('input'))box.onchange=draw;
+load();
+</script>
+</html>

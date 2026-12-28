@@ -23,6 +23,7 @@ Data:
   data-view          View a recorded episode
 
 Deployment:
+  rua-wrist          Read-only AprilTag calibration for the right wrist
   rtc-client         Run the canonical robot-side RTC client
   legacy-bridge      Compatibility alias for rtc-client
 EOF
@@ -48,6 +49,7 @@ case "$command_name" in
   data-upload) module="bimanual_vla.data.upload" ;;
   data-validate) module="bimanual_vla.data.validate" ;;
   data-view) module="bimanual_vla.data.viewer" ;;
+  rua-wrist) module="bimanual_vla.rua.wrist" ;;
   rtc-client) module="bimanual_vla.deployment.client" ;;
   legacy-bridge) module="bimanual_vla.deployment.legacy_bridge" ;;
   -h|--help|help)
@@ -62,7 +64,7 @@ case "$command_name" in
 esac
 
 quest_python=""
-if [[ "$module" == "bimanual_vla.collection.gui" && -z "${BIMANUAL_VLA_PYTHON:-}" ]]; then
+if [[ ( "$module" == "bimanual_vla.collection.gui" || "$command_name" == "rua-wrist" ) && -z "${BIMANUAL_VLA_PYTHON:-}" ]]; then
   # The VR GUI needs ADB and the Pinocchio/CasADi stack, not just Tk.
   for conda_root in "${HOME}/miniconda3" "${HOME}/anaconda3" \
     "${HOME}/mambaforge" "${HOME}/miniforge3" "${HOME}/.conda"; do
@@ -101,7 +103,7 @@ activate_selected_environment() {
   fi
 }
 
-if [[ "$module" == "bimanual_vla.collection.gui" ]]; then
+if [[ "$module" == "bimanual_vla.collection.gui" || "$command_name" == "rua-wrist" ]]; then
   activate_selected_environment
 fi
 

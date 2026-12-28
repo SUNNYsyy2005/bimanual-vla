@@ -1,0 +1,1652 @@
+"""Real local Episode and worker, synthetic cameras, stubbed hardware and Dashboard."""
+from types import SimpleNamespace
+from unittest.mock import Mock
+import json
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from tests.rua_fakes import mock_motion_feedback
+from bimanual_vla.rua import autonomy, client, episode, piper_path, rgbd, right_arm as arm
+
+episode.load_harness()
+pytest.importorskip("rua_harness")
+from bimanual_vla.rua import official, piper_planner as planner
+from bimanual_vla.rua.piper_vision import Vision
+
+Q = (0., .6, -.9, .2, .5, .1, .02)
+ID = ("serial:fake", "canFake", 42)
+
+
+def scene():
+    y, x = np.mgrid[:100, :120]
+    points = np.stack(((x-60)/200, (y-50)/200, np.full(x.shape, .5)), axis=-1)
+    frames = {k: SimpleNamespace(color_rgb=np.zeros((100, 120, 3), np.uint8),
+                                 points_xyz_m=points.copy(), intrinsics=(100., 100., 60., 50.),
+                                 timestamp_s=time.monotonic()) for k in rgbd.LABELS.values()}
+    return rgbd.Views(frames, {k: np.eye(4) for k in frames})
+
+
+def reply(code=None, status="completed"):
+    args = {"code": code} if code else {"status": status, "summary": "verified test scene"}
+    return {"tool_calls": [{"id": "c", "type": "function", "function": {
+        "name": "python" if code else "finish", "arguments": json.dumps(args)}}]}
+
+
+@pytest.fixture
+def sim(monkeypatch):
+    state = SimpleNamespace(q=Q, stop=autonomy.RunGuard(), notify=Mock(), replies=Mock())
+    def capture(*a):
+        return arm.Observation(ID, time.monotonic(), state.q, 1, scene())
+
+    def execute(obs, route, *a, collision_check=True):
+        state.q = tuple(route[-1])
+        return route[-1]
+
+    state.execute = Mock(side_effect=execute)
+    monkeypatch.setattr(autonomy, "capture", capture)
+    monkeypatch.setattr(arm, "verify", lambda _: None)
+    monkeypatch.setattr(arm, "execute_route", state.execute)
+    monkeypatch.setattr(client, "_reply", state.replies)
+    monkeypatch.setattr(client, "extract_targets", lambda *a: [client.Target("test")])
+    monkeypatch.setattr(autonomy.segmentation, "locate", lambda *a: SimpleNamespace(issues=[], hint="test"))
+    monkeypatch.setattr(arm.planning, "check_route", Mock())
+    def run(*, collision_check=True):
+        return autonomy.run(("mock", "secret", "model", "test"), Mock(), ID, Mock(),
+                            state.stop, state.notify, collision_check=collision_check)
+    state.run = run
+    # Simulate the independent Tk heartbeat during cold mesh loads / IK.
+    done = threading.Event()
+    def poll():
+        while not done.wait(.05):
+            state.stop.heartbeat()
+    ui = threading.Thread(target=poll, daemon=True)
+    ui.start()
+    try:
+        yield state
+    finally:
+        done.set()
+        ui.join()
+
+
+def test_worker_and_persistent_episode(sim):
+    sim.replies.side_effect = [reply("p=robot.state().right.at; robot.look('all',grid=True); print('pose',p)"),
+                               reply("print('saved',p); robot.goto('right',by=[0,0,.008],dry_run=True)"),
+                               reply("robot.goto('right',by=[0,0,.008])"), reply(), reply()]
+    result = sim.run()
+    assert "completed" in result and "1 verified" in result
+    sim.execute.assert_called_once()
+    text = str(sim.notify.call_args_list)
+    assert "saved" in text and "Traceback" not in text and "reachable, 1 steps" in text
+    assert sim.replies.call_count == 5
+
+
+def test_left_rejected_even_when_caught(sim):
+    sim.replies.return_value = reply("robot.goto('left',by=[.01,0,0])")
+    with pytest.raises(RuntimeError, match="configured right"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_no_motion_on_finish_recheck(sim):
+    sim.replies.side_effect = [reply(), reply("robot.gripper('right', 0.1)")]
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_continuous_route():
+    pose = piper_path.tcp(Q)
+    pose[2, 3] += .04
+    path = piper_path.line(Q, pose, lambda: None)
+    assert len(path) > 5
+    samples = np.array([p for _, p in piper_path.samples(path, .04, False)])
+    assert np.max(np.abs(np.diff(samples, axis=0))) <= .04/50
+    np.testing.assert_allclose(piper_path.tcp(samples[-1])[:3, 3], pose[:3, 3], atol=.0005)
+    pose[2, 3] += .2
+    with pytest.raises(ValueError, match="200 mm"):
+        piper_path.line(Q, pose, lambda: None)
+
+
+def test_projection():
+    vision = Vision(scene(), 1, Mock())
+    p = vision.world("head", (70, 60))
+    np.testing.assert_allclose(p.xyz, [.05, .05, .5])
+    np.testing.assert_allclose(vision.pixel(p.xyz, "right_wrist"), [70, 60])
+
+
+def test_workspace_isolated(sim):
+    sim.replies.side_effect = [reply("import os; print('secrets?', 'secret' in os.environ.values())"),
+                               reply(status="stuck")]
+    assert "stuck" in sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_absolute_and_orientation(sim):
+    sim.replies.side_effect = [reply("s=robot.state().right; robot.goto('right', xyz=s.at, yaw=s.angles[1]+1)"),
+                               reply(), reply()]
+    sim.run()
+    sim.execute.assert_called_once()
+    np.testing.assert_allclose(piper_path.tcp(sim.q)[:3, 3], piper_path.tcp(Q)[:3, 3], atol=.0005)
+
+
+def test_motion_not_repeated_within_cell(sim):
+    sim.replies.return_value = reply("for i in range(2): robot.goto('right',by=[0,0,.006])")
+    with pytest.raises(RuntimeError, match="one motion"):
+        sim.run()
+    sim.execute.assert_called_once()
+
+
+def test_dashboard_stop_wins(sim):
+    def delayed(*args):
+        sim.stop.set()
+        return reply("robot.gripper('right', 0.3)")
+    sim.replies.side_effect = delayed
+    with pytest.raises(RuntimeError, match="stop"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_geometry_blocks_preflight(sim, monkeypatch):
+    monkeypatch.setattr(arm.planning, "check_route", Mock(side_effect=ValueError("obstacle")))
+    sim.replies.return_value = reply("robot.goto('right', by=[0,0,.005])")
+    with pytest.raises(RuntimeError, match="obstacle"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["complete", "stop", "obstacle", "stale", "later", "cached", "drift",
+                                  "reuse_first_frame", "slow_path"])
+def test_segment_sender(monkeypatch, case):
+    mock_motion_feedback(monkeypatch)
+    pose = piper_path.tcp(Q)
+    pose[2, 3] += .016
+    route = piper_path.line(Q, pose, lambda: None)
+    q = np.array(Q)
+    stop = autonomy.RunGuard()
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    driver.GetCanName.return_value = ID[1]
+
+    def joints(*raw):
+        q[:6] = np.asarray(raw)/arm.RAD_FACTOR
+        if case == "stop":
+            stop.set()
+
+    old_scene = scene()
+    old_scene.arm = ID[0]
+    first_frames = {}
+    def fresh():
+        time.sleep(.01)
+        if case == "cached":
+            return old_scene
+        if case == "drift":
+            q[0] = .002
+        views = scene()
+        views.arm = ID[0]
+        if case == "reuse_first_frame":
+            first_frames[threading.current_thread()] = views
+            return next(iter(first_frames.values()))
+        if case == "stale":
+            for frame in views.frames.values():
+                frame.timestamp_s -= 2
+        return views
+
+    driver.JointCtrl.side_effect = joints
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "feedback", lambda name: q.copy())
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .04)
+    windows = []
+    def check_window(window, cloud, check):
+        windows.append(np.asarray(window))
+        if case == "slow_path" and len(windows) == 1:
+            time.sleep(.63)
+        if case == "obstacle" or (case == "later" and np.array_equal(window[-1], route[2])):
+            raise ValueError("obstacle")
+    monkeypatch.setattr(arm.planning, "check_route", check_window)
+    monkeypatch.setattr(stop, "wait", lambda t: stop.is_set())
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    args = obs, route, driver, SimpleNamespace(fresh=fresh), stop, False
+    if case == "complete":
+        np.testing.assert_allclose(arm._follow_route(*args), route[-1], atol=.00002)
+        assert driver.JointCtrl.call_count >= 50
+        assert all(c.args == (1, 1, 100, 0) for c in driver.ModeCtrl.call_args_list)
+        assert all(len(w) == 2 for w in windows)
+        for i in range(1, len(route)):
+            assert any(np.array_equal(w[1], route[i]) for w in windows)
+    elif case == "slow_path":
+        with pytest.raises(RuntimeError, match=r"Motion depth check stalled: .*limit 600 ms.*capture .*cloud .*path "):
+            arm._follow_route(*args)
+        driver.JointCtrl.assert_not_called()
+    elif case == "reuse_first_frame":
+        with pytest.raises(RuntimeError, match="Segment 2/.*Expected new depth"):
+            arm._follow_route(*args)
+        np.testing.assert_allclose(q, route[1], atol=.00002)
+    elif case == "later":
+        with pytest.raises(RuntimeError, match="Segment 2/.*obstacle"):
+            arm._follow_route(*args)
+        np.testing.assert_allclose(q, route[1], atol=.00002)
+        np.testing.assert_allclose(windows[-1][0], q)
+    else:
+        with pytest.raises(RuntimeError):
+            arm._follow_route(*args)
+        assert driver.JointCtrl.call_count == int(case == "stop")
+    driver.GripperCtrl.assert_not_called()
+
+
+def test_missing_sandbox_fails_closed(sim, monkeypatch):
+    start = official.Kernel.start
+    def unconfined(worker):
+        start(worker)
+        worker.sandbox_note = "landlock: not available on this kernel"
+    monkeypatch.setattr(official.Kernel, "start", unconfined)
+    with pytest.raises(RuntimeError, match="isolation unavailable"):
+        sim.run()
+    sim.replies.assert_not_called()
+    sim.execute.assert_not_called()
+
+
+@pytest.fixture
+def fake_masks(monkeypatch):
+    import base64
+    import io
+    from PIL import Image
+    png = io.BytesIO()
+    Image.new("L", (120, 100), 255).save(png, format="PNG")
+    def sam(route, data=None):
+        if route == "health":
+            return {"ok": True}
+        if route == "image":
+            return {"image_id": 1}
+        return {"masks": [{"score": .9, "png_b64": base64.b64encode(png.getvalue()).decode()}]}
+    monkeypatch.setattr(autonomy.segmentation, "request", sam)
+
+
+def test_real_proxy_vision(sim, fake_masks):
+    sim.replies.side_effect = [reply("a=robot.find('head','bowl'); b=robot.measure(a[0]); "
+                                    "robot.look('head',masks=b); print('depth',b.top)"), reply(), reply()]
+    sim.run()
+    assert "depth 0.5" in str(sim.notify.call_args_list)
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("bad, error", [
+    ("robot.look('head', masks=bowl.find, plate.find)", "SyntaxError"),
+    ("robot.look('head', masks=[bowl.find, plate.find])", "AttributeError"),
+])
+def test_multi_mask_correction_reaches_model(sim, fake_masks, bowl_masks, bad, error):
+    setup = "bowl=robot.find('head','black bowl')\nplate=robot.measure('plate',cams='head')\n"
+    sim.replies.side_effect = [reply(setup + bad),
+                               reply(setup + "robot.look('head', masks=[bowl, plate])"),
+                               reply(status="stuck")]
+    sim.run()
+    messages = sim.replies.call_args_list[1].args[2]["messages"]
+    answer = next(m["content"] for m in messages if m["role"] == "tool")
+    assert error in answer and "masks=[a, b]" in answer
+    last = sim.replies.call_args.args[2]["messages"][-1]
+    assert last["role"] == "user" and any(part["type"] == "image_url" for part in last["content"])
+    sim.execute.assert_not_called()
+
+
+def test_gripper(sim):
+    sim.replies.side_effect = [reply("robot.gripper('right', .4)"), reply(), reply()]
+    sim.run()
+    assert sim.q[6] == pytest.approx(.4*arm.GRIPPER_MAX_M)
+    sim.execute.assert_called_once()
+
+
+def test_true_collision_geometry_without_hardware():
+    if not arm.planning.URDF.exists():
+        pytest.skip("Piper/Pika mesh cache unavailable")
+    goal = piper_path.tcp(Q)
+    goal[2, 3] += .04
+    route = piper_path.line(Q, goal, lambda: None)
+    assert arm.planning.check_route(route, None) > 10
+    with pytest.raises(ValueError, match="Insufficient valid workspace"):
+        arm.planning.check_route(route, np.zeros((0, 3)))
+
+
+@pytest.mark.parametrize("joint,value", [(0, 2.3), (5, -2.15), (5, 2.15), (4, np.nan)])
+def test_urdf_violation_reports_joint_and_waypoint(joint, value):
+    if not arm.planning.URDF.exists():
+        pytest.skip("Piper/Pika mesh cache unavailable")
+    bad = np.array(Q)
+    bad[joint] = value
+    with pytest.raises(ValueError, match=rf"URDF joint limits at waypoint 1: joint{joint+1}=.*expected"):
+        arm.planning.check_route([Q, bad], None)
+
+
+def test_bare_look_refreshes_camera_pair(sim, monkeypatch):
+    capture = Mock(wraps=autonomy.capture)
+    monkeypatch.setattr(autonomy, "capture", capture)
+    sim.replies.side_effect = [reply("robot.look('all')"), reply(status="stuck")]
+    sim.run()
+    assert capture.call_count == 2
+    messages = sim.replies.call_args.args[2]["messages"]
+    counts = [sum(part["type"] == "image_url" for part in m["content"])
+              for m in messages if isinstance(m.get("content"), list)]
+    assert sum(counts) <= 3
+    assert counts[-1] == 2
+    sim.execute.assert_not_called()
+
+
+def test_cloud_outside_workspace_is_not_clear():
+    if not arm.planning.URDF.exists():
+        pytest.skip("Piper/Pika mesh cache unavailable")
+    with pytest.raises(ValueError, match="after robot and table filtering"):
+        arm.planning.check_route([Q, Q], np.ones((3000, 3))*2)
+
+
+def test_unexpected_protocol_cannot_reach_motion(sim):
+    sim.replies.return_value = {"tool_calls": [{"type": "function", "function": {
+        "name": "goto", "arguments": {"arm": "right", "by": [0, 0, .01]}}}]}
+    with pytest.raises(RuntimeError, match="requires python"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def changing_wrist(monkeypatch, offsets):
+    capture = autonomy.capture
+    shifts = iter(offsets)
+    def shifted(*args):
+        obs = capture(*args)
+        obs.scene.frames["Right wrist"].points_xyz_m[..., 2] += next(shifts)
+        return obs
+    monkeypatch.setattr(autonomy, "capture", shifted)
+
+
+def test_look_accepts_changed_wrist_and_discards_same_turn_action(sim, monkeypatch):
+    changing_wrist(monkeypatch, [0, .04])
+    sim.replies.side_effect = [reply("robot.look('head'); robot.goto('right',by=[0,0,.008])"),
+                               reply(status="stuck")]
+    sim.run()
+    assert "Right wrist: changed pixels" in str(sim.replies.call_args.args[2]["messages"])
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("camera", ["Overhead", "Right wrist"])
+def test_background_walk_warns_without_discarding_route(sim, monkeypatch, camera):
+    capture = autonomy.capture
+    def background(*args):
+        obs = capture(*args)
+        frame = obs.scene.frames[camera]
+        # Camera depth alone is inside 1.1 m. Its base-frame position is outside.
+        obs.scene.matrices[camera][0, 3] = 1.6
+        if background.seen:
+            frame.color_rgb[:40, :40] = 255
+            frame.points_xyz_m[:40, :40, 2] += .15
+        background.seen = True
+        return obs
+    background.seen = False
+    monkeypatch.setattr(autonomy, "capture", background)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"), reply(), reply()]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert f"Warning: {camera}: background change" in str(sim.notify.call_args_list)
+
+
+@pytest.mark.parametrize("before,after", [(1.4, .5), (.5, 1.4), (1.4, 0.), (0., 0.), (.5, .5)])
+def test_background_does_not_hide_local_change(sim, before, after):
+    old, new = (autonomy.capture(None, ID) for _ in range(2))
+    for obs, z in ((old, before), (new, after)):
+        frame = obs.scene.frames["Overhead"]
+        frame.points_xyz_m[:40, :40, 2] = 1.5
+        frame.points_xyz_m[60:81, 60:81, 2] = z
+    frame.color_rgb[:40, :40] = 255
+    frame.color_rgb[60:81, 60:81] = 255
+    with pytest.raises(autonomy.SceneChanged, match="local color change"):
+        autonomy.recheck(old, new)
+
+
+def test_wrist_change_uses_both_transforms(sim):
+    old, new = (autonomy.capture(None, ID) for _ in range(2))
+    old.scene.matrices["Right wrist"][0, 3] = 1.6
+    new.scene.frames["Right wrist"].color_rgb[:40, :40] = 255
+    with pytest.raises(autonomy.SceneChanged, match="Right wrist"):
+        autonomy.recheck(old, new)
+
+
+def test_scene_change_discards_route_before_motion(sim, monkeypatch):
+    changing_wrist(monkeypatch, [0, .04, 0, .04, .04, .04, .04, .04])
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"),
+                               reply("robot.goto('right',by=[0,0,.004])"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert (piper_path.tcp(sim.q)[2, 3] - piper_path.tcp(Q)[2, 3]) == pytest.approx(.004, abs=.0005)
+
+
+def test_continually_changing_wrist_stops(sim, monkeypatch):
+    from bimanual_vla.rua import piper_session
+    from itertools import cycle
+    monkeypatch.setattr(piper_session, "SCENE_WAIT_S", .1)
+    changing_wrist(monkeypatch, cycle([0, .04]))
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008])")
+    with pytest.raises(RuntimeError, match="Scene still changing"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_scene_recovery_after_three_replans(sim, monkeypatch):
+    changing_wrist(monkeypatch, [0] + [.04]*3 + [0]*3 + [.04]*5)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])")]*3 + [
+        reply("robot.goto('right',by=[0,0,.004])"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert "Views stable again" in str(sim.replies.call_args_list[3].args[2]["messages"])
+    assert (piper_path.tcp(sim.q)[2, 3]-piper_path.tcp(Q)[2, 3]) == pytest.approx(.004, abs=.0005)
+
+
+def test_overhead_transient_waits_for_three_matching_pairs(sim, monkeypatch):
+    capture = autonomy.capture
+    frames = [capture() for _ in range(5)]
+    frames[1].scene.frames["Overhead"].points_xyz_m[..., 2].flat[:686] += .04
+    reader = Mock(side_effect=frames)
+    monkeypatch.setattr(autonomy, "capture", reader)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"), reply(status="stuck")]
+    sim.run()
+    assert reader.call_count == 5
+    assert "5.72% > 4%" in str(sim.notify.call_args_list)
+    sim.execute.assert_not_called()
+
+
+def test_scene_wait_honors_operator_stop(sim, monkeypatch):
+    changing_wrist(monkeypatch, [0, .04])
+    def stop_on_wait(event):
+        if "Waiting for stable views" in event[0]:
+            sim.stop.set()
+    sim.notify.side_effect = stop_on_wait
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008])")
+    with pytest.raises(RuntimeError, match="Operator stop"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_scene_recovery_budget(sim, monkeypatch):
+    changing_wrist(monkeypatch, [0] + ([.04]*3 + [0]*3)*3 + [.04])
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008])")
+    with pytest.raises(RuntimeError, match="after 6 replans"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_scene_recovery_propagates_camera_fault(sim, monkeypatch):
+    capture = autonomy.capture
+    first, second = capture(), capture()
+    second.scene.frames["Overhead"].points_xyz_m[..., 2] += .04
+    monkeypatch.setattr(autonomy, "capture", Mock(side_effect=[first, second, RuntimeError("camera lost")]))
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008])")
+    with pytest.raises(RuntimeError, match="camera lost"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_code_error_kept_after_stop(sim):
+    sim.replies.side_effect = [reply("print(unknown_thing)"), reply(status="stuck")]
+    sim.run()
+    assert "NameError" in sim.stop.last_error
+    assert "unknown_thing" in sim.stop.last_error
+    sim.execute.assert_not_called()
+
+
+def test_out_of_range_preview_returns_move_without_python_error(sim):
+    sim.replies.side_effect = [
+        reply("m=robot.goto('right', xyz=[0.272,-0.549,0.13], pitch=90, yaw=0, roll=0, dry_run=True); "
+              "print(m.reached, m.moved, m.notes)"),
+        reply(status="stuck")]
+    sim.run()
+    text = str(sim.notify.call_args_list)
+    assert "Preflight rejected" in text and "False False" in text and "200 mm / 45 deg" in text
+    assert not sim.stop.last_error and "Traceback" not in text
+    sim.execute.assert_not_called()
+
+
+def test_rejected_preview_cannot_fall_through_to_motion(sim):
+    sim.replies.side_effect = [
+        reply("robot.goto('right', by=[.3,0,0], dry_run=True); robot.gripper('right',.4)"),
+        reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_far_preview_preserves_rotation_and_rechecks_path(sim, monkeypatch):
+    sim.q = (*Q[:6], .001)
+    original = piper_path.tcp(sim.q)
+    line = Mock(wraps=piper_path.line)
+    monkeypatch.setattr(piper_path, "line", line)
+    sim.replies.side_effect = [reply("print(robot.state().right)\n"
+                                    "print(robot.goto('right',by=[0,0,.201],pitch=0,yaw=0,roll=0,dry_run=True))\n"
+                                    "robot.goto('right',by=[0,0,.201],pitch=0,yaw=0,roll=0)"),
+                               reply(status="stuck")]
+    sim.run()
+    candidate = line.call_args.args[1]
+    np.testing.assert_allclose(candidate[:3, :3], original[:3, :3])
+    np.testing.assert_allclose(candidate[:3, 3]-original[:3, 3], [0, 0, .1005])
+    text = str(sim.notify.call_args_list)
+    assert "measured gripper opening 1.00 mm" in text
+    assert arm.planning.check_route.call_args.args[1] is None
+    assert "Intermediate translation only passed preflight" in text
+    assert "fully open (blocked?)" not in text
+    assert "Motion skipped after failed preflight" in text
+    assert not sim.stop.last_error
+    sim.execute.assert_not_called()
+
+
+def test_intermediate_obstacle_is_reported(sim, monkeypatch):
+    monkeypatch.setattr(arm.planning, "check_route", Mock(side_effect=ValueError("obstacle")))
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.201],dry_run=True)"), reply(status="stuck")]
+    sim.run()
+    assert "Intermediate translation also blocked: obstacle" in str(sim.notify.call_args_list)
+    sim.execute.assert_not_called()
+
+
+def test_context_preserves_whole_exchanges():
+    messages = [dict(role="system"), dict(role="user")]
+    for i in range(8):
+        messages.extend([dict(role="assistant", index=i), dict(role="tool", content="x"*3000)])
+    result = official.model_window(messages)
+    assert result[:2] == messages[:2]
+    assert [m["role"] for m in result[2:]] == ["assistant", "tool"]*2
+    assert [m["index"] for m in result[2::2]] == [6, 7]
+    assert len(result[-1]["content"]) < 2000
+    assert len(messages[-1]["content"]) == 3000
+
+
+def test_alternative_is_checked_and_not_auto_executed(sim, monkeypatch):
+    original = piper_path.line
+    def constrained(q, goal, check):
+        if .01 < abs(goal[0, 3]-piper_path.tcp(q)[0, 3]) < .2:
+            raise ValueError("IK")
+        return original(q, goal, check)
+    monkeypatch.setattr(piper_path, "line", constrained)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[.3,0,0],dry_run=True)"),
+                               reply(status="stuck")]
+    sim.run()
+    prompt = sim.replies.call_args.args[2]["messages"]
+    assert len(prompt) == 2 and "by=[0.00938, 0.0, 0.0]" in str(prompt[-1]["content"][-1])
+    arm.planning.check_route.assert_called_once()
+    sim.execute.assert_not_called()
+
+
+def test_unreachable_approach_never_substitutes_a_lift(monkeypatch):
+    start = piper_path.tcp(Q)
+    goal = start.copy()
+    goal[:3, 3] += [.28, -.33, -.2]
+    line = Mock(side_effect=ValueError("IK failed"))
+    monkeypatch.setattr(piper_path, "line", line)
+    with pytest.raises(ValueError, match="No closer straight waypoint"):
+        piper_path.intermediate_route(Q, piper_path.translation_preview(Q, goal), lambda: None)
+    assert 1 < line.call_count <= 6
+    for call in line.call_args_list:
+        step = call.args[1][:3, 3] - start[:3, 3]
+        assert step[0] > 0 and step[1] < 0 and step[2] < 0
+        np.testing.assert_allclose(call.args[1][:3, :3], start[:3, :3])
+
+
+def test_first_failed_preview_owns_hint(sim):
+    sim.replies.side_effect = [
+        reply("robot.goto('right',by=[0,0,.201],dry_run=True)\n"
+              "robot.goto('right',by=[.3,0,0],dry_run=True)"),
+        reply(status="stuck")]
+    sim.run()
+    prompt = sim.replies.call_args.args[2]["messages"][-1]["content"][-1]["text"]
+    assert "by=[0.0, 0.0, 0.1005]" in prompt
+    arm.planning.check_route.assert_called_once()
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_repeated_absolute_goal_uses_measured_progress(sim, direction):
+    target = piper_path.tcp(sim.q)[:3, 3] + [0, 0, .25]
+    def preview(dx):
+        xyz = (target + [dx, 0, 0]).tolist()
+        return reply(f"robot.goto('right',xyz={xyz},dry_run=True)")
+    sim.replies.side_effect = [preview(0), reply(f"robot.goto('right',by=[0,0,{direction*.008}])"),
+                               preview(.001), reply(status="stuck")]
+    if direction < 0:
+        with pytest.raises(RuntimeError, match="No progress toward repeated TCP goal"):
+            sim.run()
+    else:
+        assert "1 verified" in sim.run()
+    sim.execute.assert_called_once()
+
+
+def test_near_limit_observation_discloses_joint_constraint(sim):
+    sim.q = (Q[0], .001, -.002, *Q[3:])
+    sim.replies.return_value = reply(status="stuck")
+    sim.run()
+    task = sim.replies.call_args.args[2]["messages"][1]["content"][0]["text"]
+    assert "Joints [2, 3]" in task and "dry_run=True" in task
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("dz", [.008, .3])
+def test_current_pose_block_ends_replanning(sim, monkeypatch, dz):
+    error = arm.planning.CurrentPoseBlocked("Depth obstacle near link1_0 (current pose)")
+    monkeypatch.setattr(arm.planning, "check_route", Mock(side_effect=error))
+    sim.replies.return_value = reply(f"robot.goto('right', by=[0,0,{dz}], dry_run=True)")
+    with pytest.raises(RuntimeError, match="link1_0"):
+        sim.run()
+    sim.replies.assert_called_once()
+    sim.execute.assert_not_called()
+
+
+def test_preview_is_reused_only_on_same_snapshot(sim, monkeypatch):
+    original = piper_path.preflight
+    preflight = Mock(wraps=original)
+    monkeypatch.setattr(piper_path, "preflight", preflight)
+    def checked_execution(obs, route, *args):
+        piper_path.preflight(route, obs.scene, sim.stop.check)
+        sim.q = tuple(route[-1])
+        return route[-1]
+    sim.execute.side_effect = checked_execution
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008],dry_run=True)"),
+                               reply("robot.goto('right',by=[0,0,.008])"), reply(), reply()]
+    sim.run()
+    assert preflight.call_count == 1
+    preview, execution = arm.planning.check_route.call_args_list
+    assert preview.args[1] is None
+    assert execution.args[1] is not None
+
+
+def test_collision_check_toggle_end_to_end(sim, monkeypatch):
+    """Geometry checks run independently of the live depth monitor."""
+    from unittest.mock import MagicMock
+    from bimanual_vla.rua import planning
+
+    def reject_environment(route, cloud, check):
+        if cloud is not None:
+            raise ValueError("Depth obstacle near link6")
+    check_route = Mock(side_effect=reject_environment)
+    monkeypatch.setattr(planning, "check_route", check_route)
+
+    # 1) Enabled (default): geometry preview never consults the scene.
+    sim.replies.side_effect = [
+        reply("print(robot.goto('right',by=[0,0,.008],dry_run=True))"),
+        reply(status="stuck"),
+    ]
+    res_on = autonomy.run(("mock", "secret", "model", "test"), Mock(), ID, Mock(),
+                          sim.stop, sim.notify, collision_check=True)
+    assert "stuck" in res_on
+    assert check_route.call_count == 1 and check_route.call_args.args[1] is None
+    assert "Environment unverified" in str(sim.notify.call_args_list)
+    sim.execute.assert_not_called()
+
+    # 2) Disabled: run through REAL arm.execute_route (with stubbed CAN driver) without monitor thread.
+    check_route.reset_mock()
+    monkeypatch.undo()  # restore real arm.execute_route before re-applying stubs
+    mock_motion_feedback(monkeypatch)
+    state_q = {"q": np.array(Q, dtype=float)}
+    driver = MagicMock()
+    driver.GetCanName.return_value = ID[1]
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
+    driver.JointCtrl.side_effect = lambda *j: state_q.__setitem__(
+        "q", np.r_[np.asarray(j, dtype=float) / arm.RAD_FACTOR, state_q["q"][6]])
+    monkeypatch.setattr(autonomy, "capture", lambda *a: arm.Observation(ID, time.monotonic(), tuple(state_q["q"]), 1, scene()))
+    monkeypatch.setattr(arm, "verify", lambda _: None)
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: [])
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", lambda name: 1)
+    stop = autonomy.RunGuard()
+    monkeypatch.setattr(arm, "feedback", lambda name: (stop.heartbeat(), state_q["q"].copy())[1])
+    monkeypatch.setattr(arm, "connect_piper", lambda serial: driver)
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: 0.04)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    monkeypatch.setattr(client, "extract_targets", lambda *a: [client.Target("test")])
+    monkeypatch.setattr(autonomy.segmentation, "locate", lambda *a: SimpleNamespace(issues=[], hint="test"))
+    monkeypatch.setattr(planning, "check_route", check_route)
+
+    live = Mock()
+    live.fresh.side_effect = lambda: scene()
+    replies = Mock(side_effect=[
+        reply("print(robot.goto('right',by=[0,0,.008],dry_run=True))"),
+        reply("robot.goto('right',by=[0,0,.008])"),
+        reply(),
+        reply(),
+    ])
+    monkeypatch.setattr(client, "_reply", replies)
+    notify = Mock()
+    res_off = autonomy.run(("mock", "secret", "model", "test"), live, ID, Mock(),
+                           stop, notify, collision_check=False)
+    assert "completed" in res_off and "1 verified" in res_off
+    assert check_route.called and all(c.args[1] is None for c in check_route.call_args_list)
+    assert live.fresh.call_count == 1  # only open() extract_targets, never monitor thread
+    assert driver.JointCtrl.called
+    driver.ModeCtrl.assert_called_with(1, 1, 100, 0)
+    assert "collision check disabled" in str(notify.call_args_list)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("mode", ["auto", "swing"])
+def test_swing_preflight_and_feedback(sim, monkeypatch, enabled, mode):
+    line = Mock(side_effect=ValueError("no straight IK"))
+    monkeypatch.setattr(piper_path, "line", line)
+    cmd = f"robot.goto('right',by=[0,0,.008],path='{mode}'"
+    sim.replies.side_effect = [reply(f"print({cmd},dry_run=True))"), reply(cmd + ")"), reply(), reply()]
+    assert "1 verified" in sim.run(collision_check=enabled)
+    assert line.call_count == (2 if mode == "auto" else 0)
+    sim.execute.assert_called_once()
+    assert sim.execute.call_args.kwargs.get("collision_check", True) is enabled
+    route = sim.execute.call_args.args[1]
+    assert np.max(np.abs(np.diff(route, axis=0))) <= arm.MAX_ANGLE
+    assert np.all(route[:, 6] == Q[6])
+    assert piper_path.tcp(route[-1])[2, 3] == pytest.approx(piper_path.tcp(Q)[2, 3]+.008, abs=.0005)
+    assert "Joint swing" in str(sim.notify.call_args_list)
+    assert arm.planning.check_route.call_args.args[1] is None
+
+
+def test_only_auto_falls_back_on_ik_failure(monkeypatch):
+    goal = piper_path.tcp(Q)
+    goal[2, 3] += .008
+    check = Mock()
+    verify = Mock()
+    monkeypatch.setattr(piper_path, "line", Mock(side_effect=ValueError("no straight IK")))
+    with pytest.raises(ValueError, match="no straight IK"):
+        planner.plan(Q, goal, "line", check, verify, Q)
+    verify.assert_not_called()
+    plan = planner.plan(Q, goal, "auto", check, verify, Q)
+    assert plan.kind == "swing"
+    verify.assert_called_once_with(plan.route)
+    assert check.call_count > 1
+
+
+@pytest.mark.parametrize("off,dip", [(.031, 0.), (0., .011)])
+def test_auto_swing_limits(monkeypatch, off, dip):
+    monkeypatch.setattr(planner.ik, "swing_curve", lambda *a: (off, dip))
+    with pytest.raises(ValueError, match="Auto swing deviates"):
+        planner.Chain(lambda: None).swing(Q, np.array(Q[:6]), True)
+
+
+def test_solver_cancelled_during_search():
+    stop = Mock(side_effect=[None, RuntimeError("cancelled")])
+    with pytest.raises(RuntimeError, match="cancelled"):
+        planner.Chain(stop).solutions(Q, piper_path.tcp(Q), Q)
+
+
+def test_symmetric_pose_only_when_open_and_permitted(monkeypatch):
+    current = np.eye(4)
+    current[2, 3] = .3
+    current[:3, :3] = planner.rotation_of(90, 180, 0)
+    goal = current.copy()
+    goal[0, 3] += .02
+    goal[:3, :3] = planner.rotation_of(90, 0, 0)
+    monkeypatch.setattr(piper_path, "tcp", lambda q: current.copy())
+    monkeypatch.setattr(planner.Chain, "search", lambda self, q, goal, start:
+                        [planner.ik.Solution(np.array(q[:6]), 0., 0.)])
+    monkeypatch.setattr(piper_path, "line", Mock(return_value=np.array([Q, Q])))
+    opened = (*Q[:6], arm.GRIPPER_MAX_M)
+    for q, allow in [(Q, True), (opened, False)]:
+        with pytest.raises(piper_path.GoalLimit):
+            planner.plan(q, goal, "auto", Mock(), Mock(), Q, allow_flip=allow)
+    result = planner.plan(opened, goal, "auto", Mock(), Mock(), Q, allow_flip=True)
+    np.testing.assert_allclose(result.goal[:3, :3], current[:3, :3], atol=1e-9)
+    assert "symmetric" in result.notes[0]
+
+
+def test_pika_finger_correction_is_bounded():
+    goal = np.eye(4)
+    goal[:3, :3] = planner.rotation_of(90, 0, 0)
+    z = planner.minimum_z(goal[:3, :3], Q[6])
+    assert .029 < z < .032
+    goal[2, 3] = z - .003
+    corrected, notes = planner.corrected(goal, Q[6])
+    assert corrected[2, 3] == pytest.approx(z)
+    assert "3.00 mm" in notes[0]
+    goal[2, 3] = .012
+    with pytest.raises(ValueError, match="Fingertip clearance"):
+        planner.corrected(goal, Q[6])
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_recorded_bowl_candidate_is_checked_not_sent(sim, enabled):
+    sim.q = (-1.544773, .001431, -.001990, -.080966, .328331, .069167, .0003)
+    sim.replies.side_effect = [reply("robot.goto('right',xyz=[.277,-.552,.12],pitch=90,yaw=0,roll=0,dry_run=True)"),
+                               reply(status="stuck")]
+    sim.run(collision_check=enabled)
+    sim.execute.assert_not_called()
+    arm.planning.check_route.assert_called_once()
+    route = arm.planning.check_route.call_args.args[0]
+    target = np.array([.277, -.552, .12])
+    assert np.linalg.norm(piper_path.tcp(route[-1])[:3, 3]-target) < np.linalg.norm(
+        piper_path.tcp(sim.q)[:3, 3]-target)
+    prompt = sim.replies.call_args.args[2]["messages"][-1]["content"][-1]["text"]
+    assert "Endpoint IK only" in prompt and "pitch=" in prompt and "Remaining path" in prompt
+
+
+def test_swing_rejection_never_dispatches(sim, monkeypatch):
+    monkeypatch.setattr(arm.planning, "check_route", Mock(side_effect=ValueError("swept obstacle")))
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008],path='swing')")
+    with pytest.raises(RuntimeError, match="swept obstacle"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("lock_roll", [True, False])
+def test_large_rotation_preview_respects_symmetry_and_roll_lock(sim, monkeypatch, enabled, lock_roll):
+    # Synthetic vertical open-gripper pose with the reported 119.4 mm / 177.9 degree delta.
+    sim.q = (*Q[:6], arm.GRIPPER_MAX_M)
+    current = np.eye(4)
+    current[2, 3] = .3
+    current[:3, :3] = planner.rotation_of(90, 177.9, 0)
+    monkeypatch.setattr(piper_path, "tcp", lambda q: current.copy())
+    monkeypatch.setattr(planner.Chain, "search", lambda self, q, goal, start:
+                        [planner.ik.Solution(np.array(q[:6]), 0., 0.)])
+    line = Mock(return_value=np.array([sim.q, sim.q]))
+    monkeypatch.setattr(piper_path, "line", line)
+    approach = Mock(return_value=(None, "No bounded waypoint"))
+    monkeypatch.setattr(planner, "approach", approach)
+    roll = ",roll=0" if lock_roll else ""
+    sim.replies.side_effect = [
+        reply(f"print(robot.goto('right',xyz=[.1194,0,.3],pitch=90,yaw=0{roll},dry_run=True))"),
+        reply(status="stuck"),
+    ]
+    sim.run(collision_check=enabled)
+    sim.execute.assert_not_called()
+    if lock_roll:
+        line.assert_not_called()
+        approach.assert_called_once()
+        assert "119.4 mm, 177.9 deg" in str(sim.notify.call_args_list)
+    else:
+        approach.assert_not_called()
+        line.assert_called_once()
+        assert "symmetric" in str(sim.notify.call_args_list)
+
+
+def test_fast_rua_orientation_commit_and_alias():
+    from bimanual_vla.rua.piper_pose import PoseMemory
+    memory = PoseMemory()
+    measured = planner.rotation_of(87, 160, 15)
+    _, retained, _ = memory.resolve(measured, None, None, None)
+    np.testing.assert_allclose(retained, measured)
+    target = np.eye(4)
+    target[:3, :3] = planner.rotation_of(90, 180, 0)
+    memory.verified((90, 0, 0), SimpleNamespace(goal=target, flipped=True))
+    memory.grip_goal = 0.
+    # Previewing another pose should never overwrite the earlier command.
+    memory.resolve(measured, 10, 20, 30)
+    _, same, notes = memory.resolve(measured, 90, 0, None)
+    assert "equivalent" in notes[0]
+    np.testing.assert_allclose(same, target[:3, :3], atol=1e-8)
+    _, explicit, notes = memory.resolve(measured, 90, 0, 0)
+    assert not notes
+    np.testing.assert_allclose(explicit, planner.rotation_of(90, 0, 0), atol=1e-8)
+
+
+def test_endpoint_ranking_precedes_path_selection(monkeypatch):
+    q = np.array([*Q[:6], arm.GRIPPER_MAX_M])
+    goal = np.eye(4)
+    goal[:3, :3] = planner.rotation_of(90, 0, 0)
+    goal[2, 3] = .3
+    # Isolate ranking from the real arm's 45-degree single-command cap.
+    monkeypatch.setattr(piper_path, "check_goal", Mock())
+    sol = planner.ik.Solution
+    chain = Mock()
+    chain.search.side_effect = [[sol(q[:6]+.2, 0, 0)], [sol(q[:6], .01, 0), sol(q[:6]+.01, 0, 0)]]
+    choices = planner.endpoints(chain, q, goal, q, True)
+    assert chain.search.call_count == 2
+    assert [c[3] for c in choices] == [True, False, True]
+    assert not planner.exact(choices[-1][0])
+
+
+def test_near_miss_is_only_an_offer(sim, monkeypatch):
+    goal = piper_path.tcp(Q)
+    goal[2, 3] += .02
+    reachable = goal.copy()
+    reachable[2, 3] -= .01
+    endpoint = piper_path.line(Q, reachable, lambda: None)[-1]
+    original = planner.Chain.search
+
+    def search(self, q, target, start):
+        if np.allclose(target, goal):
+            return [planner.ik.Solution(endpoint[:6], .01, 0.)]
+        return original(self, q, target, start)
+
+    monkeypatch.setattr(planner.Chain, "search", search)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.02])"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
+    assert "Approximate endpoint" in str(sim.notify.call_args_list)
+    assert "10.0 mm" in str(sim.notify.call_args_list)
+    arm.planning.check_route.assert_called_once()
+
+
+def test_official_wait_is_observation_only(sim):
+    sim.replies.side_effect = [reply("print('waited',robot.wait(1))"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
+    assert "waited 1" in str(sim.notify.call_args_list)
+
+
+def test_upstream_depth_scene_prompt_types_and_records(fake_masks):
+    v = Vision(scene(), 1, Mock())
+    try:
+        for prompt in (dict(at=(60, 50)), dict(points=[(60, 50), (5, 5)], labels=[1, 0]),
+                       dict(box=(25, 25, 70, 70))):
+            mask = v.find("head", **prompt)[0]
+            assert mask.seq == 1 and mask.frame_id == "1/head"
+        obj = v.measure(mask, cams="head")
+        assert obj.found and obj.grip_yaw is not None
+        assert obj.size[0] >= obj.size[1]
+        v.update(scene(), 2)
+        assert v.calls["things"]()[0].id == obj.id
+        with pytest.raises(ValueError, match="current observation"):
+            v.current(mask)
+        with pytest.raises(ValueError, match="not known"):
+            v.measure(mask)
+    finally:
+        v.close()
+
+
+def test_pair_triangulation_and_cv_conventions():
+    views = scene()
+    views.matrices["Right wrist"][0, 3] = .1
+    v = Vision(views, 1, Mock())
+    result = v.world("head", (60, 50), pair=("right_wrist", (40, 50)))
+    np.testing.assert_allclose(result.xyz, (0., 0., .5))
+    assert result.gap_mm < .01
+    assert result.angle_deg > 0
+
+
+def test_two_view_depth_disagreement_rejected(fake_masks):
+    views = scene()
+    views.matrices["Right wrist"][0, 3] = .1
+    v = Vision(views, 1, Mock())
+    try:
+        masks = [v.find(cam, "plate")[0] for cam in ("head", "right_wrist")]
+        with pytest.raises(ValueError, match="Views disagree"):
+            v.measure(masks)
+    finally:
+        v.close()
+
+
+def test_pinned_proxy_all_public_calls_accounted_for():
+    from rua_harness.robot.proxy import Robot
+
+    vision = Vision(scene(), 1, Mock())
+    calls = set(vision.calls) | {"goto", "gripper", "home", "wait", "task", "state"}
+    assert {name for name in vars(Robot) if not name.startswith("_")} == calls
+
+
+def test_explicit_home_only_offers_return(sim):
+    sim.replies.side_effect = [reply("robot.goto('right', by=[0,0,.008])"),
+                               reply("robot.home('right')"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert "Return to starting TCP proposed only" in str(sim.notify.call_args_list)
+
+
+@pytest.mark.parametrize("extra", ["grip=.5", "contact=True"])
+def test_simulator_motion_overrides_not_executed(sim, extra):
+    sim.replies.return_value = reply(f"robot.goto('right',by=[0,0,.01],{extra})")
+    with pytest.raises(RuntimeError, match="separate gripper"):
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_grip_feedback_stays_unknown(sim):
+    sim.replies.side_effect = [reply("g=robot.gripper('right','close');print(g, g.holding)"),
+                               reply(status="stuck")]
+    sim.run()
+    text = str(sim.notify.call_args_list)
+    assert "holding unknown" in text and "measured 0.00 mm" in text
+    assert "fingers did not close" not in text
+    assert "None" in text
+
+
+def test_driver_height_search_uses_piper_landing_predicate(monkeypatch):
+    goal = piper_path.tcp(Q)
+    goal[2, 3] = .25
+    alts = planner.Alternatives(planner.Chain(lambda: None), Q, Q)
+    def lands(arm_name, pose, joints):
+        if pose[2, 3] >= .271:
+            return planner.ik.Solution(np.array(Q[:6]), 0., 0.)
+    monkeypatch.setattr(alts, "_lands", lands)
+    heights = [p[2, 3] for p, label in alts.poses(goal) if label == "different height"]
+    assert len(heights) == 1
+    assert .271 <= heights[0] <= .275
+
+
+@pytest.mark.skipif(not arm.planning.URDF.is_file(), reason="Requires Piper + Pika meshes")
+def test_large_rotation_alternative_with_real_fk_and_geometry():
+    from scipy.spatial.transform import Rotation
+    q = np.array([-1.544773, .001431, -.001990, -.080966, .328331, .069167, .0003])
+    goal = piper_path.tcp(q)
+    goal[2, 3] += .1194
+    goal[:3, :3] = Rotation.from_euler("z", 177.9, degrees=True).as_matrix() @ goal[:3, :3]
+    routes = []
+
+    def preview(route):
+        piper_path.preview(route, lambda: None)
+        routes.append(route)
+
+    with pytest.raises(piper_path.GoalLimit, match="119.4 mm, 177.9 deg"):
+        planner.plan(q, goal, "auto", lambda: None, preview, q)
+    assert not routes
+    command, note = planner.approach(q, goal, lambda: None, preview, q)
+    assert command and "differs from original request" in note
+    assert len(routes) == 1
+    piper_path.check_goal(piper_path.tcp(q), piper_path.tcp(routes[0][-1]))
+
+
+@pytest.fixture
+def bowl_masks(monkeypatch):
+    from bimanual_vla.rua.piper_vision import LocalMasks, Segment
+    pixels = np.zeros((100, 120), bool)
+    pixels[30:70, 40:80] = True
+    segment = Mock(side_effect=lambda *a, **kw: [Segment(pixels.copy(), .95, (40, 30, 80, 70), 1600)])
+    monkeypatch.setattr(LocalMasks, "health", lambda self: {"ok": True})
+    monkeypatch.setattr(LocalMasks, "segment", segment)
+    return segment
+
+
+@pytest.mark.parametrize("bad,good", [("Right wrist", "head"), ("Overhead", "right_wrist")])
+def test_single_valid_cloud_only(bowl_masks, bad, good):
+    views = scene()
+    views.frames[bad].points_xyz_m[30:60, 40:80] = np.nan
+    views.matrices[bad][0, 3] = .3
+    v = Vision(views, 1, Mock())
+    try:
+        obj = v.measure("black bowl")
+        assert obj.found and obj.views == [good]
+        assert list(obj.masks) == list(obj.frame_ids) == [good]
+        assert abs(obj.center_xyz[0]) < .01 and obj.size[0] < .21
+        assert bad in str(obj.notes)
+    finally:
+        v.close()
+
+
+@pytest.mark.parametrize("mode", ["text", "mask", "still_missing", "no_match"])
+def test_failed_measure_refreshes_once(sim, bowl_masks, monkeypatch, mode):
+    capture = Mock(wraps=autonomy.capture)
+    monkeypatch.setattr(autonomy, "capture", capture)
+    original = rgbd.Views.measure
+    first = []
+    def measure(views, *args):
+        if not first:
+            first.append(views)
+        if mode == "still_missing" or (mode != "no_match" and views is first[0]):
+            raise rgbd.TargetDepthError("insufficient aligned depth")
+        return original(views, *args)
+    monkeypatch.setattr(rgbd.Views, "measure", measure)
+    if mode == "no_match":
+        bowl_masks.side_effect = lambda *a, **kw: []
+    target = "robot.find('head','bowl')[0]" if mode == "mask" else "'bowl'"
+    sim.replies.side_effect = [reply(f"obj=robot.measure({target}); print('new frame',obj.seq); "
+                                     "robot.goto('right',by=[0,0,.008])"), reply(status="stuck")]
+    sim.run()
+    text = str(sim.notify.call_args_list)
+    assert capture.call_count == 2, text
+    assert "Measurement refreshed" in text
+    if mode == "text":
+        assert "new frame 2" in text and "Review them" in text
+    elif mode == "mask":
+        assert "Find the target again" in text
+    else:
+        assert bowl_masks.call_count == 4
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_startup_wrist_fallback(fake_masks, bowl_masks, monkeypatch, missing):
+    seg = autonomy.segmentation
+    if missing:
+        monkeypatch.setattr(seg, "request", lambda *a: {"ok": True, "image_id": 1, "masks": []})
+    views = scene()
+    views.frames["Overhead"].points_xyz_m[:] = np.nan
+    v = Vision(views, 1, Mock())
+    try:
+        det = seg.locate(views, [client.Target("bowl")], v.measure)
+        assert not det.issues and "Right wrist only" in det.hint
+        bowl_masks.side_effect = lambda *a, **kw: []
+        det = seg.locate(views, [client.Target("bowl")], v.measure)
+        assert det.issues and det.retryable
+    finally:
+        v.close()
+
+
+def test_startup_retries_missing_target(sim, monkeypatch):
+    missing = SimpleNamespace(hint="missing", issues=["depth missing"], retryable=True)
+    found = SimpleNamespace(hint="found", issues=[])
+    locate = Mock(side_effect=[missing, found])
+    monkeypatch.setattr(autonomy.segmentation, "locate", locate)
+    sim.replies.side_effect = [reply(status="stuck")]
+    sim.run()
+    assert locate.call_count == 2
+    assert locate.call_args_list[0].args[0] is not locate.call_args_list[1].args[0]
+    sim.execute.assert_not_called()
+
+
+def test_waypoint_survives_read_only_cell_until_new_exposure(sim):
+    sim.replies.side_effect = [
+        reply("robot.goto('right',by=[.3,0,0],dry_run=True)"),
+        reply("print(robot.state().right)"),
+        reply("robot.look('all')"),
+        reply(status="stuck"),
+    ]
+    sim.run()
+    windows = [call.args[2]["messages"] for call in sim.replies.call_args_list]
+    assert "single intermediate step" in str(windows[1][-1]["content"])
+    assert "single intermediate step" in str(windows[2][-1]["content"])
+    assert "single intermediate step" not in str(windows[3][-1]["content"])
+    sim.execute.assert_not_called()
+
+
+def test_stop_preserves_simultaneous_motion_fault(sim):
+    def interrupted(*args):
+        sim.stop.set()
+        raise RuntimeError("Segment 1/15: tracking failed")
+    sim.execute.side_effect = interrupted
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.006])")
+    with pytest.raises(RuntimeError, match="Segment 1/15: tracking failed"):
+        sim.run()
+    assert sim.stop.is_set()
+    sim.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_ruckig_reference_limits_and_geometry(segmented, monkeypatch):
+    from bimanual_vla.collection import gui
+    monkeypatch.setattr(gui, "load_gui_preferences", lambda: {})
+    config = piper_path.servo_settings()
+    assert (config.hz, config.max_velocity, config.max_acceleration, config.max_jerk) == (100, 1.2, 8, 60)
+    end = np.array(Q) + [.12, .6, -.4, .2, .3, -1.25, 0]
+    route = np.linspace(Q, end, 33)
+    commands = list(piper_path.samples(route, 1.2, False, config=config, segmented=segmented))
+    points = np.array([point for _, point in commands])
+    assert len(points) < (1000 if segmented else 150)
+    np.testing.assert_array_equal(points[-1], end)
+    for index, point in commands:
+        step = route[index+1] - route[index]
+        fraction = (point[5] - route[index, 5]) / step[5]
+        assert -1e-9 <= fraction <= 1 + 1e-9
+        np.testing.assert_allclose(point, route[index] + fraction * step, atol=1e-12)
+    padded = np.vstack([Q, Q, Q, points, end, end])
+    for order, limit in enumerate((1.2, 8., 60.), 1):
+        assert np.max(abs(np.diff(padded, n=order, axis=0))) * config.hz**order <= limit + 1e-7
+    if segmented:
+        assert all(np.any(np.all(points == knot, axis=1)) for knot in route[1:])
+    else:
+        slower = list(piper_path.samples(route, 1.2, True, config=config))
+        assert len(slower) > len(points)
+
+
+def test_ruckig_preserves_corner_and_driver_cap():
+    from bimanual_vla.deployment.servo import ServoConfig
+    route = np.tile(Q, (3, 1))
+    route[1:, 0] += .04
+    route[2, 1] += .04
+    points = np.array([p for _, p in piper_path.samples(route, .1, False, config=ServoConfig())])
+    assert any(np.array_equal(p, route[1]) for p in points)
+    assert np.all((points[:, 1] == route[0, 1]) | (points[:, 0] == route[1, 0]))
+    assert np.max(abs(np.diff(points, axis=0))) <= .001 + 1e-12
+
+
+def test_ruckig_saved_limits(monkeypatch):
+    from bimanual_vla.collection import gui
+    prefs = dict(inference_joint_max_speed_rad_s="0.5", inference_joint_max_acceleration_rad_s2="4",
+                 inference_joint_max_jerk_rad_s3="90", inference_joint_jerk_limit_enabled=False)
+    monkeypatch.setattr(gui, "load_gui_preferences", lambda: prefs)
+    config = piper_path.servo_settings()
+    assert (config.max_velocity, config.max_acceleration, config.max_jerk) == (.5, 4, 60)
+    assert config.jerk_limit_enabled
+    prefs["inference_joint_max_speed_rad_s"] = "nan"
+    with pytest.raises(ValueError, match="inference_joint_max_speed"):
+        piper_path.servo_settings()
+
+
+def test_gripper_keeps_separate_speed_limit():
+    route = piper_path.grip(Q, "close")
+    points = np.array([p for _, p in piper_path.samples(route, None, False)])
+    assert np.max(abs(np.diff(points[:, 6]))) * 50 <= .003
+    assert np.all(points[:, :6] == route[0, :6])
+    np.testing.assert_allclose(points[-1], route[-1])
+
+
+def test_sender_waits_for_previous_can_echo_within_tick(monkeypatch):
+    mock_motion_feedback(monkeypatch)
+    clock = [0.]
+    sent = []
+    q = np.array(Q)
+    def wait(delay):
+        clock[0] += delay
+        return False
+
+    def feedback(name):
+        if sent and clock[0] - sent[-1] < .004:
+            raise RuntimeError("Simulated late local control frame")
+        return q.copy()
+
+    def joints(*values):
+        sent.append(clock[0])
+        clock[0] += .001  # SDK latency is inside the tick
+        q[:6] = np.asarray(values) / arm.RAD_FACTOR
+
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    driver.JointCtrl.side_effect = joints
+    stop = Mock(wait=wait)
+    monkeypatch.setattr(arm, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(arm, "feedback", feedback)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, 0., Q, 1, scene())
+    route = np.tile(Q, (4, 1))
+    route[:, 0] += np.arange(4) * .0001
+    arm._send_segment(obs, route, driver, None, stop, q.copy(), list(enumerate(route[1:])),
+                      SimpleNamespace(hz=100), collision_check=False)
+    np.testing.assert_allclose(sent, [.01, .02, .03])
+
+
+def test_curved_ik_clock_rechecks_quantized_reference(monkeypatch):
+    from bimanual_vla.deployment.servo import ServoConfig
+    q = np.r_[np.deg2rad([-83.62, 58.949, -40.8, 1.369, 45.083, -52.361]), .0002]
+    goal = piper_path.tcp(q)
+    goal[:3, 3] = [.019, -.242, .136]
+    goal[:3, :3] = planner.rotation_of(41, -175, -15)
+    route = piper_path.line(q, goal, lambda: None)
+    cfg = ServoConfig()
+    checks = Mock()
+    monkeypatch.setattr(arm.planning, "check_route", checks)
+    args = route, 1.2, False, cfg, arm.NOMINAL_JOINT_LIMITS_RAD, lambda: None
+    commands = piper_path.checked_commands(*args)
+    segmented = list(piper_path.samples(route, 1.2, False, config=cfg, segmented=True))
+    assert len(commands) < len(segmented) / 2
+    refs = np.array([point for _, point in commands])
+    np.testing.assert_array_equal(refs[-1], route[-1])
+    checked = checks.call_args.args[0]
+    np.testing.assert_allclose(checked[1:, :6], np.rint(refs[:, :6]*arm.RAD_FACTOR)/arm.RAD_FACTOR)
+    padded = np.vstack([q, q, q, refs, route[-1], route[-1]])
+    for order, limit in enumerate((1.2, 8., 60.), 1):
+        assert np.max(abs(np.diff(padded, n=order, axis=0))) * cfg.hz**order <= limit + 1e-7
+    checks.side_effect = ValueError("Smoothed route blocked")
+    with pytest.raises(ValueError, match="Smoothed route blocked"):
+        piper_path.checked_commands(*args)
+
+
+def test_piper_ik_excludes_urdf_incompatible_wrist():
+    if not arm.planning.URDF.exists():
+        pytest.skip("Piper/Pika mesh cache unavailable")
+    q = np.array([-1.40443154, 1.44134526, -1.01948172, .012409291, .985692149, -1.512066, .0002])
+    target = q.copy()
+    target[5] = -2.15
+    arm.check_limits(target, arm.NOMINAL_JOINT_LIMITS_RAD)
+    chain = planner.Chain(lambda: None)
+    assert chain.within_range(q[:6])
+    assert not chain.within_range(target[:6])
+    assert chain.low[5] == arm.planning.robot()[0].lowerPositionLimit[5]
+    assert np.all(chain.low >= arm.NOMINAL_JOINT_LIMITS_RAD[:, 0])
+    assert np.all(chain.high <= arm.NOMINAL_JOINT_LIMITS_RAD[:, 1])
+    for sol in chain.search(q, piper_path.tcp(target), q):
+        assert chain.within_range(sol.q)
+
+
+@pytest.mark.parametrize("lag", [0, 1, 2])
+def test_delayed_ruckig_tracking(lag):
+    start = np.asarray(Q)
+    end = start.copy()
+    end[5] += .4
+    route = np.linspace(start, end, 12)
+    samples = [start] + [p for _, p in piper_path.samples(route, 1.2, False)]
+    tracker = arm.JointTracking(start)
+    for i, target in enumerate(samples[1:], 1):
+        actual = samples[max(0, i-lag)]
+        reader = SimpleNamespace(command_time=i*.01, joint_time=i*.01+.007)
+        assert tracker.ready(actual, target, reader, "Motion", samples[min(i+1, len(samples)-1)])
+
+
+def test_tracking_requires_a_single_coherent_pose():
+    start = np.asarray(Q)
+    first, second, mixed = start.copy(), start.copy(), start.copy()
+    first[1] += .02
+    second[0] += .02
+    tracker = arm.JointTracking(start)
+    assert tracker.ready(first, first, SimpleNamespace(command_time=1., joint_time=1.005), "Motion")
+    assert not tracker.ready(mixed, second, SimpleNamespace(command_time=1.01, joint_time=1.015), "Motion")
+
+
+def test_tracking_hold_does_not_renew_old_command():
+    start = np.asarray(Q)
+    target = start.copy()
+    target[5] += .02
+    tracker = arm.JointTracking(start)
+    assert tracker.ready(start, start, SimpleNamespace(command_time=1., joint_time=1.005), "Motion")
+    assert tracker.ready(start, target, SimpleNamespace(command_time=1.01, joint_time=1.015), "Motion")
+    for t in (1.025, 1.035):
+        assert not tracker.ready(start, target, SimpleNamespace(command_time=1.01, joint_time=t), "Motion")
+    with pytest.raises(RuntimeError, match=r"Motion tracking error J6: .*0.02000 rad.*no progress"):
+        tracker.ready(start, target, SimpleNamespace(command_time=1.01, joint_time=1.045), "Motion")
+
+
+@pytest.mark.parametrize("case", ["recover", "blocked", "large", "grip", "stop", "final"])
+def test_tracking_hold_never_advances_without_feedback(monkeypatch, case):
+    mock_motion_feedback(monkeypatch)
+    q = np.array(Q)
+    route = np.tile(Q, (4, 1))
+    route[:, 0] += np.arange(4) * .003
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    sends = []
+    reads = 0
+    stopped = False
+
+    def send(*values):
+        sends.append((reads, values))
+        q[:6] = np.asarray(values) / arm.RAD_FACTOR
+
+    def receive(name):
+        nonlocal reads, stopped
+        reads += 1
+        actual = q.copy()
+        if len(sends) == 1:
+            if case in ("blocked", "stop") or (case == "recover" and reads <= 4):
+                actual[5] -= .018
+            if case == "stop":
+                stopped = True
+            if case == "large":
+                actual[3] -= .05
+            if case == "grip":
+                actual[6] += .002
+        if case == "final" and len(sends) == 3:
+            actual[2] -= .004
+        return actual
+
+    driver.JointCtrl.side_effect = send
+    monkeypatch.setattr(arm, "feedback", receive)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda t: stopped)
+    args = (obs, route, driver, None, stop, q.copy(), list(enumerate(route[1:])), SimpleNamespace(hz=100))
+    if case == "recover":
+        arm._send_segment(*args, collision_check=False)
+        assert [tick for tick, _ in sends] == [2, 5, 6]
+        assert [int(v[0]) for _, v in sends] == list(np.rint(route[1:, 0]*arm.RAD_FACTOR))
+    else:
+        message = {"blocked": "Motion tick 2/3 tracking error J6", "large": "tracking error J4",
+                   "grip": "gripper tracking error", "stop": "Stopped sending",
+                   "final": "Final endpoint tracking error J3"}[case]
+        with pytest.raises(RuntimeError, match=message):
+            arm._send_segment(*args, collision_check=False)
+        assert len(sends) == (3 if case == "final" else 1)
+        if case in ("large", "grip"):
+            assert reads == 3
+
+
+def test_reverse_motion_does_not_match_future_or_expired_pose():
+    start = np.asarray(Q)
+    target = start.copy()
+    target[3] += .02
+    tracker = arm.JointTracking(start)
+    assert tracker.ready(start, start, SimpleNamespace(command_time=1., joint_time=1.005), "Motion")
+    reverse = start.copy()
+    reverse[3] -= .01
+    assert not tracker.ready(reverse, target, SimpleNamespace(command_time=1.03, joint_time=1.035), "Motion")
+    with pytest.raises(RuntimeError, match="repeated joint feedback"):
+        tracker.ready(reverse, target, SimpleNamespace(command_time=1.03, joint_time=1.035), "Motion")
+    with pytest.raises(RuntimeError, match="predates"):
+        arm.JointTracking(start).ready(target, target, SimpleNamespace(command_time=2., joint_time=1.99), "Motion")
+
+
+def test_tracking_holds_before_sending_excessive_lead():
+    start = np.asarray(Q)
+    target, upcoming = start.copy(), start.copy()
+    target[0], upcoming[0] = .026, .038
+    tracker = arm.JointTracking(start)
+    assert tracker.ready(start, start, SimpleNamespace(command_time=1., joint_time=1.005), "Motion")
+    assert not tracker.ready(start, target, SimpleNamespace(command_time=1.02, joint_time=1.025),
+                             "Motion", upcoming)
+    assert tracker.ready(target, target, SimpleNamespace(command_time=1.02, joint_time=1.035),
+                         "Motion", upcoming)
+
+
+def test_delayed_j3_holds_then_finishes_without_skipping():
+    # Synthetic 79-tick profile illustrating the previously rejected tick 19.
+    start = np.array([-1.533, .108, 0., .59, .44, -.768, .0005])
+    end = start.copy()
+    end[2] -= .60
+    from bimanual_vla.deployment.servo import ServoConfig
+    route = np.linspace(start, end, 16)
+    commands = [q for _, q in piper_path.samples(route, 1.2, False, config=ServoConfig())]
+    assert len(commands) == 79
+    tracker = arm.JointTracking(start)
+    history = [start]
+    issued = []
+    sent = 0.
+    for tick in range(1, 220):
+        reader = SimpleNamespace(command_time=sent, joint_time=tick*.01-.0052)
+        actual = history[max(0, len(history)-5)]
+        last = history[-1]
+        upcoming = commands[len(issued)]
+        if tracker.ready(actual, last, reader, "Motion", upcoming):
+            assert np.max(abs(upcoming-actual)) <= arm.MAX_LEAD_RAD
+            sent = tick*.01
+            issued.append(upcoming)
+            history.append(upcoming)
+        else:
+            history.append(last)
+        if len(issued) == len(commands):
+            break
+    assert len(history) > len(commands)+1
+    np.testing.assert_array_equal(issued, commands)
+
+
+def test_converging_hold_needs_latest_target_and_has_deadline():
+    start = np.array(Q)
+    goal = start.copy()
+    goal[2] -= .030
+    tracker = arm.JointTracking(start)
+    for i in range(8):
+        actual = start.copy()
+        actual[2] -= i*.001
+        reader = SimpleNamespace(command_time=2., joint_time=2.005+i*.01)
+        assert not tracker.ready(actual, goal, reader, "Motion")
+    reader.joint_time = 2.085
+    with pytest.raises(RuntimeError, match=r"J3: .*catch-up timeout.*80.0 ms"):
+        tracker.ready(actual, goal, reader, "Motion")
+
+
+def test_catchup_recovers_after_more_than_three_samples():
+    start = np.array(Q)
+    goal = start.copy()
+    goal[2] -= .03
+    tracker = arm.JointTracking(start)
+    for i in range(6):
+        actual = start.copy()
+        actual[2] -= i*.004
+        reader = SimpleNamespace(command_time=2., joint_time=2.005+i*.01)
+        assert tracker.ready(actual, goal, reader, "Motion") == (i == 5)
+    assert tracker.blocked == 0
+
+
+def test_progress_of_one_joint_cannot_hide_stalled_sibling():
+    start = np.array(Q)
+    goal = start.copy()
+    goal[1:3] += [.03, .02]
+    tracker = arm.JointTracking(start)
+    with pytest.raises(RuntimeError, match=r"J3: .*no progress"):
+        for i in range(3):
+            actual = start.copy()
+            actual[1] += i*.002
+            reader = SimpleNamespace(command_time=2., joint_time=2.005+i*.01)
+            assert not tracker.ready(actual, goal, reader, "Motion")
+
+
+def test_catchup_rejects_divergence():
+    start = np.array(Q)
+    goal = start.copy()
+    goal[2] -= .02
+    tracker = arm.JointTracking(start)
+    reader = SimpleNamespace(command_time=2., joint_time=2.005)
+    assert not tracker.ready(start, goal, reader, "Motion")
+    reader.joint_time += .01
+    start[2] += .004
+    with pytest.raises(RuntimeError, match=r"J3: .*moving away"):
+        tracker.ready(start, goal, reader, "Motion")
+
+
+@pytest.mark.parametrize("start,actual", [(.040, .04110), (.043, .04110), (.040, .04085)])
+def test_jaw_directed_progress_within_half_mm(start, actual):
+    arm.verify_opening(start, .04135, actual)
+
+
+@pytest.mark.parametrize("actual", [.04110, .041, .04084, .04186])
+def test_jaw_near_target_still_requires_directed_progress(actual):
+    with pytest.raises(RuntimeError, match="directed progress"):
+        arm.verify_opening(.04110, .04135, actual)
+
+
+@pytest.mark.parametrize("case", ["reported", "blocked", "late", "unstable", "stop"])
+def test_jaw_settling_in_sender(monkeypatch, case):
+    import struct
+    reader = mock_motion_feedback(monkeypatch)
+    original = reader.read
+    def with_effort():
+        frames = original()
+        frames[0x2a8] = frames[0x2a8][:4] + struct.pack(">h", -126) + frames[0x2a8][6:]
+        return frames
+    reader.read = with_effort
+    q = np.array(Q)
+    q[6] = .043
+    route = np.tile(q, (2, 1))
+    route[1, 6] = .04135
+    commands = list(piper_path.samples(route, None, False))
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    ticks = 0
+    def read(name):
+        nonlocal ticks
+        actual = q.copy()
+        if driver.GripperCtrl.call_count == len(commands):
+            ticks += 1
+            actual[6] = .04110
+            if case in ("late", "stop") and ticks <= 23:
+                actual[6] = .042
+            if case == "unstable" and ticks % 2:
+                actual[6] = .04150
+        return actual
+    def grip(pos, *args):
+        if case != "blocked":
+            q[6] = pos / arm.GRIPPER_FACTOR
+    driver.GripperCtrl.side_effect = grip
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda t: case == "stop" and ticks >= 21)
+    args = (obs, route, driver, None, stop, q.copy(), commands, None)
+    if case in ("reported", "late"):
+        final = arm._send_segment(*args, collision_check=False)
+        assert final[6] == pytest.approx(.04110)
+        assert ticks == (26 if case == "late" else 20)
+    else:
+        reason = {"blocked": r"stalled.*Closing.*43.00 mm.*-0.126 N·m.*Holding unknown",
+                  "unstable": "not stable", "stop": "Stopped before feedback"}[case]
+        with pytest.raises(RuntimeError, match=reason):
+            arm._send_segment(*args, collision_check=False)
+    if case == "blocked":
+        assert driver.GripperCtrl.call_count < len(commands)
+    else:
+        assert driver.GripperCtrl.call_count == len(commands)
+    driver.JointCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["intermediate", "late", "final", "unstable"])
+def test_tcp_settling_keeps_final_precision(monkeypatch, case):
+    mock_motion_feedback(monkeypatch)
+    q = np.array(Q)
+    route = np.tile(q, (2, 1))
+    route[1, 2] += .004
+    tcp = piper_path.tcp(route[1])[:3, 3]
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    ticks = 0
+    def read(name):
+        nonlocal ticks
+        if not driver.JointCtrl.called:
+            return q
+        ticks += 1
+        result = route[1].copy()
+        if case != "late" or ticks <= 23:
+            result[2] -= .0015 if case != "unstable" else .0013 + .00045*(ticks % 2)
+            assert .0005 < np.linalg.norm(piper_path.tcp(result)[:3, 3]-tcp) < .001
+        return result
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda t: False)
+    args = (obs, route, driver, None, stop, q.copy(), [(0, route[1])], SimpleNamespace(hz=100))
+    if case == "unstable":
+        with pytest.raises(RuntimeError) as exc:
+            arm._send_segment(*args, collision_check=False)
+        assert not isinstance(exc.value, arm.SettledTCPMiss)
+    elif case == "final":
+        with pytest.raises(arm.SettledTCPMiss, match=r"TCP final endpoint.*0.50 mm.*target.*measured"):
+            arm._send_segment(*args, collision_check=False)
+    else:
+        arm._send_segment(*args, collision_check=False, intermediate=case == "intermediate")
+        assert ticks == (20 if case == "intermediate" else 26)
+    driver.JointCtrl.assert_called_once()
+
+
+def simulate_tcp_miss(sim, *, error_mm=.553, drift=0.):
+    def miss(obs, route, *args, **kwargs):
+        final = route[-1].copy()
+        xyz = piper_path.tcp(final)[:3, 3]
+        final[2] -= .001
+        mm = np.linalg.norm(piper_path.tcp(final)[:3, 3]-xyz)*1000
+        final[2] = route[-1, 2] - .001 * error_mm / mm
+        sim.q = final.copy()
+        sim.q[2] += drift
+        raise arm.SettledTCPMiss("simulated stable endpoint", final)
+    sim.execute.side_effect = miss
+
+
+def test_tcp_miss_replans_from_measured_pose(sim):
+    original = sim.execute.side_effect
+    simulate_tcp_miss(sim)
+    def replan(*args):
+        sim.execute.assert_called_once()
+        prompt = str(args[2]["messages"])
+        images = args[2]["messages"][-1]["content"]
+        assert sum(part["type"] == "image_url" for part in images) == 2
+        assert "0.553 mm" in prompt and "Movement occurred" in prompt
+        assert "No movement." not in prompt
+        sim.execute.side_effect = original
+        return reply("robot.goto('right',by=[0,0,.006])")
+    iterator = iter([reply("robot.goto('right',by=[0,0,.008]); robot.gripper('right',.5)"),
+                     replan, reply(), reply()])
+    def response(*args):
+        item = next(iterator)
+        return item(*args) if callable(item) else item
+    sim.replies.side_effect = response
+    assert "1 verified" in sim.run(collision_check=False)
+    first, second = sim.execute.call_args_list
+    assert not np.array_equal(first.args[1][-1], second.args[1][0])
+    assert "0 verified" in str(sim.notify.call_args_list)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("twice", "Two consecutive"), ("drift", "Endpoint drift"),
+    ("completion", "unverified goto"), ("large", "TCP intermediate endpoint")])
+def test_tcp_miss_stop_conditions(sim, case, reason):
+    simulate_tcp_miss(sim, drift=.0004 if case == "drift" else 0.,
+                      error_mm=1.05 if case == "large" else .553)
+    move = reply("robot.goto('right',by=[0,0,.008])")
+    sim.replies.side_effect = [move, reply("robot.gripper('right',.5)"),
+                               reply() if case == "completion" else move]
+    with pytest.raises(RuntimeError, match=reason):
+        sim.run()
+    assert sim.execute.call_count == (2 if case == "twice" else 1)
+
+
+@pytest.mark.parametrize("case", ["waypoint", "stale", "different"])
+def test_tcp_waypoint_requires_checked_route_and_same_observation(sim, case):
+    simulate_tcp_miss(sim)
+    steps = [reply("robot.goto('right',by=[0,0,.201],dry_run=True)")]
+    if case == "stale":
+        steps.append(reply("robot.look('all')"))
+    step = .008 if case == "different" else .1005
+    sim.replies.side_effect = steps + [reply(f"robot.goto('right',by=[0,0,{step}])"), reply(status="stuck")]
+    result = sim.run()
+    sim.execute.assert_called_once()
+    assert ("1 verified" if case == "waypoint" else "0 verified") in result

@@ -1,0 +1,80 @@
+"""No CAN device required. Replay time-stamped status and local echoes."""
+import socket
+import struct
+
+import pytest
+
+from bimanual_vla.rua.piper_feedback import MotionFeedback, FAST, DRIVERS
+
+
+def feed(rx, stamp, keys):
+    for key in keys:
+        data = bytearray(8)
+        if key in DRIVERS:
+            data[5] = 64
+        if key == 0x2a8:
+            data[6] = 64
+        if key == 0x2a1:
+            data[:4] = bytes([1, 0, 1, 0])
+        rx.accept(key, bytes(data), 0, stamp)
+
+
+def test_independent_clock_and_stale_status():
+    rx = MotionFeedback("fake")
+    for tick in range(201):
+        stamp = 1 + tick * .005
+        feed(rx, stamp, FAST)
+        if tick % 10 == 0:
+            feed(rx, stamp, DRIVERS)
+        if tick % 2 == 0:
+            assert len(rx.snapshot(stamp)) == 11
+    for tick in range(1, 8):
+        feed(rx, 2 + tick*.01, FAST)
+    with pytest.raises(RuntimeError, match="Stale CAN feedback 0x26"):
+        rx.snapshot(2.07)
+
+
+def test_nonadvancing_feedback_and_transient_fault():
+    rx = MotionFeedback("fake")
+    feed(rx, 1., FAST | DRIVERS)
+    rx.snapshot(1.)
+    with pytest.raises(RuntimeError, match="Missing fresh"):
+        rx.snapshot(1.01)
+    with pytest.raises(RuntimeError, match="fault"):
+        rx.accept(0x261, bytes(8), 0, 1.005)
+    with pytest.raises(RuntimeError, match="gap"):
+        feed(rx, 1.03, FAST)
+
+
+@pytest.mark.parametrize("case", ["local", "external", "late", "missing", "wrong", "duplicate"])
+def test_only_single_matching_loopback_allowed(monkeypatch, case):
+    rx = MotionFeedback("fake")
+    monkeypatch.setattr("bimanual_vla.rua.piper_feedback.time.time", lambda: 1.)
+    feed(rx, 1., FAST | DRIVERS)
+    payload = struct.pack(">ii", 1234, 5678)
+    rx.expect(0x155, payload)
+    if case == "missing":
+        with pytest.raises(RuntimeError, match="Missing CAN loopback"):
+            rx.snapshot(1.01)
+    elif case == "local":
+        rx.accept(0x155, payload, socket.MSG_DONTROUTE, 1.001)
+        assert rx.snapshot(1.002)
+    else:
+        if case == "duplicate":
+            rx.accept(0x155, payload, socket.MSG_DONTROUTE, 1.001)
+        with pytest.raises(RuntimeError, match="Unexpected control"):
+            rx.accept(0x155, bytes(8) if case == "wrong" else payload,
+                      0 if case == "external" else socket.MSG_DONTROUTE,
+                      1.02 if case == "late" else 1.002)
+
+
+def test_joint_feedback_time_uses_oldest_pair_and_final_echo(monkeypatch):
+    rx = MotionFeedback("fake")
+    feed(rx, 1., FAST | DRIVERS)
+    feed(rx, 1.005, [0x2a5, 0x2a6])
+    assert rx.joint_time == 1.
+    monkeypatch.setattr("bimanual_vla.rua.piper_feedback.time.time", lambda: 1.)
+    for key in (0x155, 0x156, 0x157):
+        rx.expect(key, bytes(8))
+        rx.accept(key, bytes(8), socket.MSG_DONTROUTE, 1.001)
+        assert rx.command_time == (1.001 if key == 0x157 else None)

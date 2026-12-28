@@ -1,4 +1,5 @@
 """Exercise the desktop preview without a server, checkpoint or robot."""
+import sys
 import json
 import os
 import time
@@ -74,6 +75,7 @@ def test_snapshot_closes_camera_even_on_error():
 
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="Requires a Tk display")
 def test_unified_gui(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "keyring", Mock())
     import tkinter as tk
     from bimanual_vla.collection.gui import CollectorGUI
     from bimanual_vla.data.panel import DataProcessPanel
@@ -112,6 +114,12 @@ def test_unified_gui(tmp_path, monkeypatch):
         gui.inference_allow_execution_var.set(True)
         switch("Remote RUA")
         panel = gui.rua_panel
+        panel.calibrate_button.invoke()
+        window = gui._camera_calibration
+        assert window.winfo_exists() and window.devices["right"] == gui.right_can_var.get()
+        assert window.devices["right_wrist"] == gui.right_wrist_var.get()
+        window.close()
+        panel.sam_mode.set("Off")
         assert panel.side.grid_info() and not gui.inference_wall.grid_info()
         with patch("subprocess.Popen") as proc:
             gui.start_inference()
@@ -138,5 +146,125 @@ def test_unified_gui(tmp_path, monkeypatch):
         switch("Remote VLA")
         assert gui.inference_wall.grid_info() and gui.inference_rtc_enabled_var.get()
         assert gui.device_notebook.tab(4, "state") == "normal"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("user", ["alice", ""])
+def test_saved_token_scope_and_removal(monkeypatch, user):
+    from bimanual_vla.rua import credentials
+    store = {}
+    ring = Mock()
+    ring.set_password.side_effect = lambda s, a, t: store.update({(s, a): t})
+    ring.get_password.side_effect = lambda s, a: store.get((s, a))
+    ring.delete_password.side_effect = lambda s, a: store.pop((s, a))
+    monkeypatch.setitem(sys.modules, "keyring", ring)
+    login = Mock(return_value=("verified", {"state": "ready"}))
+    monkeypatch.setattr(client, "connect", login)
+    url = client.DEFAULT_URL
+    credentials.connect(url, user, "input", "")
+    assert list(store.values()) == ["verified"]
+    credentials.connect(url + "/", user, "", "")
+    login.assert_called_with(url + "/", "", "verified")
+    for address, account in [(url, "bob"), ("http://other", user)]:
+        with pytest.raises(ValueError, match="No saved"):
+            credentials.connect(address, account, "", "")
+    assert login.call_count == 2
+    credentials.forget(url, user)
+    assert not store
+
+
+@pytest.mark.parametrize("saved", [None, "expired"])
+def test_root1_ssh_fallback(monkeypatch, saved):
+    from bimanual_vla.rua import credentials
+    ring = Mock()
+    ring.get_password.return_value = saved
+    monkeypatch.setitem(sys.modules, "keyring", ring)
+    ssh = Mock(return_value="fresh")
+    monkeypatch.setattr(credentials, "_root1_token", ssh)
+    login = Mock(side_effect=([client.Unauthorized()] if saved else []) + [("fresh", {"state": "ready"})])
+    monkeypatch.setattr(client, "connect", login)
+    assert credentials.connect(client.DEFAULT_URL, "root1", "", "")[0] == "fresh"
+    ssh.assert_called_once_with()
+    login.assert_called_with(client.DEFAULT_URL, "", "fresh")
+    assert ring.set_password.call_args.args[-1] == "fresh"
+
+
+def test_root1_ssh_uses_system_libraries(monkeypatch):
+    from bimanual_vla.rua import credentials
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/conda/lib")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/test/agent")
+    with patch.object(credentials.subprocess, "run") as run:
+        run.return_value.stdout = "'example'\n"
+        assert credentials._root1_token() == "example"
+    env = run.call_args.kwargs["env"]
+    assert "LD_LIBRARY_PATH" not in env
+    assert env["SSH_AUTH_SOCK"] == "/test/agent"
+    assert os.environ["LD_LIBRARY_PATH"] == "/conda/lib"
+
+
+def test_ssh_scope(monkeypatch):
+    from bimanual_vla.rua import credentials
+    ring = Mock()
+    ring.get_password.return_value = None
+    monkeypatch.setitem(sys.modules, "keyring", ring)
+    ssh = Mock()
+    monkeypatch.setattr(credentials, "_root1_token", ssh)
+    for url, user in [("http://other", "root1"), (client.DEFAULT_URL, "alice"), (client.DEFAULT_URL, "")]:
+        with pytest.raises(ValueError, match="No saved"):
+            credentials.connect(url, user, "", "")
+    monkeypatch.setattr(client, "connect", Mock(side_effect=client.Unauthorized()))
+    with pytest.raises(client.Unauthorized):
+        credentials.connect(client.DEFAULT_URL, "root1", "wrong", "")
+    ssh.assert_not_called()
+
+
+def test_auto_target_response(monkeypatch):
+    post = Mock()
+    monkeypatch.setattr(client, "request", post)
+    image = Image.new("RGB", (40, 40))
+
+    def parse(raw):
+        post.return_value = {"choices": [{"message": {"content": raw}, "finish_reason": "stop"}]}
+        return client.extract_targets(client.DEFAULT_URL, "fake", "model", "move", {"Overhead": image})
+
+    assert parse('```json\n[{"text":"bowl","role":"pick"},{"text":"plate","role":"place"}]\n```') == (
+        client.Target("bowl", "pick"), client.Target("plate", "place"))
+    payload = post.call_args.args[-1]
+    assert "tools" not in payload and payload["messages"][1]["content"][1]["type"] == "image_url"
+    for invalid in ('<plan>move</plan>', '[{"role":"execute","text":"arm"}]',
+                    '[{"role":"pick","text":"x","text":"y"}]', '{}'):
+        with pytest.raises(ValueError, match="Manual"):
+            parse(invalid)
+
+
+@pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="Requires a Tk display")
+def test_rua_prompts_survive_leave_and_clear(tmp_path):
+    import tkinter as tk
+    from bimanual_vla.rua.panel import RuaPanel
+
+    root = tk.Tk()
+    root.withdraw()
+    path = tmp_path / "rua" / "prompts.json"
+    def reopen():
+        return RuaPanel(root, tk.Frame(root), lambda: ({}, 30), lambda: None, prompt_path=path)
+    try:
+        panel = reopen()
+        prompt = "把黑碗放到盘子上。\nKeep it upright.\n"
+        panel.instruction.insert("end", prompt)
+        panel.target.set("black bowl, plate")
+        panel.secret.set("never save this")
+        panel.right_mode.set(True)
+        panel.leave()
+        assert json.loads(path.read_text()) == {"instruction": prompt, "target": "black bowl, plate"}
+        assert path.stat().st_mode & 0o777 == 0o600
+        restored = reopen()
+        assert restored.instruction.get("1.0", "end-1c") == prompt
+        assert restored.target.get() == "black bowl, plate"
+        assert not restored.right_mode.get() and not restored.busy and restored.stop_event is None
+        restored.instruction.delete("1.0", "end")
+        restored.target.set("")
+        restored.leave()
+        assert reopen()._prompts() == {"instruction": "", "target": ""}
     finally:
         root.destroy()

@@ -1,5 +1,6 @@
 """Local Fast-RUA SAM3 service. Never send credentials or images off loopback."""
 import base64
+from dataclasses import dataclass
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from PIL import Image, ImageDraw
 
 from .client import NoRedirect
+from .rgbd import TargetDepthError, Views
 
 HARNESS = Path.home() / ".cache/bimanual-vla/Fast-RUA-e1833be/harness"
 
@@ -21,6 +23,32 @@ def request(path, body=None, timeout=30):
     req = Request("http://127.0.0.1:18300/" + path, data, {"Content-Type": "application/json"})
     with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=timeout) as response:
         return json.loads(response.read(4 * 1024**2))
+
+
+def _download_checkpoint(python, checkpoint, env):
+    # Run the Hub client in rua_sam3, without passing credentials on the command line.
+    script = """
+import sys
+from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import HfHubHTTPError
+try:
+    hf_hub_download('facebook/sam3', 'sam3.pt', local_dir=sys.argv[1],
+                    endpoint='https://huggingface.co')
+except HfHubHTTPError as exc:
+    if exc.response is not None and exc.response.status_code in (401, 403):
+        sys.exit(3)
+    raise
+"""
+    download_env = dict(env, HF_ENDPOINT="https://huggingface.co")
+    result = subprocess.run([str(python), "-c", script, str(checkpoint.parent)],
+                            env=download_env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode == 3:
+        raise RuntimeError("SAM3 access denied. Request access at https://huggingface.co/facebook/sam3 "
+                           "and run hf auth login in rua_sam3. Choose Off to skip SAM3.")
+    if result.returncode or not checkpoint.is_file():
+        raise RuntimeError("SAM3 download failed. Check network, disk space and huggingface_hub in rua_sam3 "
+                           "or set SAM3_CHECKPOINT_PATH.")
 
 
 class LocalSAM:
@@ -43,14 +71,16 @@ class LocalSAM:
             self.close()
         root = Path(os.environ.get("FAST_RUA_HARNESS", HARNESS)).expanduser()
         checkpoint = Path(os.environ.get("SAM3_CHECKPOINT_PATH", root / "checkpoints/sam3.pt")).expanduser()
-        if not checkpoint.is_file():
-            raise RuntimeError("SAM3 weights missing. Set SAM3_CHECKPOINT_PATH or clear the SAM3 target.")
+        if not checkpoint.is_file() and "SAM3_CHECKPOINT_PATH" in os.environ:
+            raise RuntimeError("SAM3 weights missing. Set SAM3_CHECKPOINT_PATH or choose Off.")
         python = Path(os.environ.get("SAM3_PYTHON", Path(sys.prefix).parent / "rua_sam3/bin/python")).expanduser()
         service = root / "services/sam3_server.py"
         if not python.is_file() or not service.is_file():
             raise RuntimeError("Check SAM3_PYTHON and FAST_RUA_HARNESS.")
         env = {k: v for k, v in os.environ.items() if k not in
                {"HF_AUTH_TOKEN", "HF_TOKEN", "PYTHONPATH", "LD_LIBRARY_PATH"}}
+        if not checkpoint.is_file():
+            _download_checkpoint(python, checkpoint, env)
         env["HF_HUB_OFFLINE"] = "1"
         self.process = subprocess.Popen([str(python), str(service), "--checkpoint", str(checkpoint),
                                          "--port", "18300", "--cache-images", "4"],
@@ -78,28 +108,102 @@ class LocalSAM:
                 process.wait()
 
 
-def locate(images, target):
-    label = next(iter(images))
-    image = images[label].convert("RGB")
-    data = request("image", {"rgb_b64": base64.b64encode(image.tobytes()).decode(),
-                             "shape": [image.height, image.width]})
-    result = request("segment", {"image_id": data["image_id"], "text": target,
-                                 "max_masks": 1, "min_score": .5})
-    if not result.get("masks"):
-        raise ValueError("SAM3 found no matching object. Check the target and camera.")
-    match = result["masks"][0]
+@dataclass
+class Detection:
+    overlay: Image.Image
+    hint: str
+    legend: list
+    issues: list
+    bounds: tuple = ()
+    retryable: bool = False
+
+
+COLORS = ("#31d49a", "#50aaff", "#ffce4d", "#ee87d1", "#fd9059", "#b49cff")
+
+
+def _mask(match, size):
     with Image.open(io.BytesIO(base64.b64decode(match["png_b64"], validate=True)), formats=["PNG"]) as raw:
-        if raw.size != image.size:
+        if raw.size != size:
             raise ValueError("SAM3 image size mismatch.")
         mask = raw.convert("L")
     bounds = mask.getbbox()
     if bounds is None:
         raise ValueError("Empty SAM3 mask.")
     x, y, right, bottom = bounds
-    box = [x, y, right-1, bottom-1]
-    tint = Image.blend(image, Image.new("RGB", image.size, "#12ddae"), .45)
-    overlay = Image.composite(tint, image, mask)
-    ImageDraw.Draw(overlay).rectangle(box, outline="#ffce4d", width=2)
-    hint = (f"SAM3 estimate for {target!r} in {label} ({image.width}x{image.height}), "
-            f"pixel box [left, top, right, bottom] = {box}.")
-    return overlay, hint
+    return mask, [x, y, right-1, bottom-1]
+
+
+def locate(images, targets, wrist_measure=None):
+    label = next(iter(images))
+    image = images[label].convert("RGB")
+    data = request("image", {"rgb_b64": base64.b64encode(image.tobytes()).decode(),
+                             "shape": [image.height, image.width]})
+    overlay = image.copy()
+    lines = [f"SAM3 estimates in {label} ({image.width}x{image.height}), "
+             "pixel boxes [left, top, right, bottom]. IDs apply only to this frame."]
+    legend, issues, boxes = [], [], []
+    seen = {}
+    wrist_seen = {}
+    missing = []
+
+    def fallback(target, key, reason):
+        if wrist_measure is None:
+            issues.append(f"{key}: {reason}")
+            return ""
+        try:
+            obj = wrist_measure(target.text, cams="right_wrist")
+        except TargetDepthError as exc:
+            missing.append(f"{key}: {reason}, {exc}")
+            return ""
+        if not obj.found:
+            missing.append(f"{key}: {reason}, Right wrist: {obj.why_missing}")
+            return ""
+        pixels = obj.masks["right_wrist"].pixels.tobytes()
+        if pixels in wrist_seen:
+            issues.append(f"{key} and {wrist_seen[pixels]} have the same wrist mask")
+        wrist_seen[pixels] = key
+        return f" · {reason}. Right wrist only, center (m) {obj.center_xyz}"
+
+    for index, target in enumerate(targets):
+        result = request("segment", {"image_id": data["image_id"], "text": target.text,
+                                     "max_masks": 8, "min_score": .5})
+        matches = result["masks"]
+        name = f"{target.role.title()} · {target.text}"
+        if len(matches) > 1:
+            issues.append(f"{target.text}: multiple matches")
+        if not matches:
+            detail = fallback(target, target.text, f"{label}: not found" if wrist_measure else "not found")
+            legend.append((COLORS[index], name + " · wrist only") if detail else ("#b64432", name + " · missing"))
+            lines.append(name + (detail or ": no match"))
+        for instance, match in enumerate(matches, 1):
+            mask, box = _mask(match, image.size)
+            key = f"{chr(65 + index)}{instance}"
+            pixels = mask.convert("1").tobytes()
+            if pixels in seen:
+                issues.append(f"{key} and {seen[pixels]} have the same mask")
+            seen[pixels] = key
+            color = COLORS[index]
+            tint = Image.blend(image, Image.new("RGB", image.size, color), .42)
+            overlay.paste(tint, mask=mask)
+            boxes.append((key, box, color))
+            detail = ""
+            if isinstance(images, Views) and label in images.matrices:
+                try:
+                    xyz = images.measure(label, mask)
+                    detail = f" · visible surface median in right base (mm) {list((xyz * 1000).round(1))}"
+                except TargetDepthError as exc:
+                    detail = fallback(target, key, str(exc))
+                except ValueError as exc:
+                    issues.append(f"{key}: {exc}")
+            lines.append(f"{key} {name}: {box}{detail}")
+        if matches:
+            legend.append((COLORS[index], f"{chr(65 + index)} · {name} ×{len(matches)}"))
+    draw = ImageDraw.Draw(overlay)
+    for key, box, color in boxes:
+        draw.rectangle(box, outline=color, width=2)
+        x, y = box[:2]
+        x, y = max(0, min(x, image.width - 22)), max(0, min(y, image.height - 16))
+        draw.rectangle((x, y, x + 21, y + 15), fill=color)
+        draw.text((x + 3, y + 1), key, fill="#102333")
+    return Detection(overlay, "\n".join(lines), legend, issues + missing,
+                     tuple(tuple(box) for _, box, _ in boxes), retryable=bool(missing) and not issues)

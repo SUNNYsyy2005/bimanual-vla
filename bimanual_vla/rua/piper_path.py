@@ -1,0 +1,348 @@
+"""Piper TCP geometry and bounded, continuous point-to-point joint trajectories."""
+import math
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from bimanual_vla.deployment.client import ExecutionBlocked
+from . import planning, right_arm as arm
+
+# Midpoint of the inner pad contact surfaces in the pinned Pika URDF, link6 frame.
+# RUA points along local X and closes along Y. Piper points along local Z.
+TOOL = np.array([[0., 0., -1., -.0005], [0., 1., 0., 0.],
+                 [1., 0., 0., .1727], [0., 0., 0., 1.]])
+MAX_REACH = .20
+MAX_TURN = math.radians(45)
+TCP_FINAL_M = .0005
+TCP_INTERMEDIATE_M = .001
+
+
+class GoalLimit(ValueError):
+    """The goal exceeds the per-command limits, before any IK is attempted."""
+
+
+def joint_limits():
+    """Restrict IK to the same joint ranges accepted by both preflight checks."""
+    model, _ = planning.robot()
+    low, high = arm.NOMINAL_JOINT_LIMITS_RAD.T
+    limits = np.column_stack((np.maximum(low, model.lowerPositionLimit[:6]),
+                              np.minimum(high, model.upperPositionLimit[:6])))
+    if not np.isfinite(limits).all() or np.any(limits[:, 0] >= limits[:, 1]):
+        raise ValueError("Invalid Piper/Pika IK joint limits")
+    return limits
+
+
+def translation_preview(q, goal):
+    """An intermediate translation for preflight only, preserving the current TCP rotation."""
+    start = tcp(q)
+    delta = goal[:3, 3] - start[:3, 3]
+    distance = math.hypot(*delta)
+    if not math.isfinite(distance) or distance <= MAX_REACH:
+        return None
+    # Keep each hypothetical leg well inside the limit despite coordinate rounding.
+    legs = math.ceil(distance / (.75 * MAX_REACH))
+    by = np.round(delta / legs, 5)
+    start[:3, 3] += by
+    return start, by.tolist()
+
+
+def tcp(q):
+    return arm.eef(q) @ TOOL
+
+
+class TCPNearMiss(RuntimeError):
+    """Inside the intermediate envelope but outside final tolerance."""
+
+
+def verify_tcp(actual, target, *, intermediate=False):
+    """Compare FK positions in the right base frame, never camera estimates."""
+    limit = TCP_INTERMEDIATE_M if intermediate else TCP_FINAL_M
+    measured = tcp(actual)[:3, 3]
+    expected = tcp(target)[:3, 3]
+    error = np.linalg.norm(measured - expected)
+    if not np.isfinite(error) or error > limit:
+        stage = "intermediate" if intermediate else "final"
+        failure = TCPNearMiss if not intermediate and error <= TCP_INTERMEDIATE_M else RuntimeError
+        raise failure(f"TCP {stage} endpoint not verified: error {error*1000:.3f} mm "
+                      f"(limit {limit*1000:.2f} mm), right base XYZ mm "
+                      f"target {(expected*1000).round(3).tolist()}, "
+                      f"measured {(measured*1000).round(3).tolist()}")
+
+
+def intermediate_route(q, candidate, check):
+    """Backtrack along the approach ray only. The caller still preflights the result."""
+    first = tcp(q)
+    waypoint, translation = candidate
+    delta = np.asarray(translation, dtype=float)
+    scale = 1
+    while True:
+        check()
+        by = np.round(delta / scale, 5)
+        goal = first.copy()
+        goal[:3, 3] += by
+        try:
+            route = line(q, goal, check)
+        except (ExecutionBlocked, ValueError) as exc:
+            check()
+            scale *= 2
+            if scale > 32 or np.linalg.norm(delta) / scale < .004:
+                raise ValueError(f"No closer straight waypoint at current orientation: {exc}") from exc
+            continue
+        actual = tcp(route[-1])[:3, 3] - first[:3, 3]
+        remaining = waypoint[:3, 3] - first[:3, 3] - actual
+        if np.linalg.norm(remaining) >= np.linalg.norm(delta):
+            raise ValueError("Intermediate endpoint does not approach the target")
+        return route, by.tolist()
+
+
+def vector(value):
+    if not isinstance(value, (tuple, list, np.ndarray)) or len(value) != 3:
+        raise ValueError("Expected three coordinates in metres")
+    return np.array([scalar(x) for x in value])
+
+
+def scalar(x):
+    if isinstance(x, np.generic):
+        x = x.item()
+    return arm.number(x)
+
+
+def check_goal(first, goal):
+    if not np.isfinite(goal).all():
+        raise ValueError("Non-finite TCP goal")
+    relative = Rotation.from_matrix(first[:3, :3].T @ goal[:3, :3]).as_rotvec()
+    distance = np.linalg.norm(goal[:3, 3] - first[:3, 3])
+    angle = np.linalg.norm(relative)
+    if distance > MAX_REACH or angle > MAX_TURN:
+        raise GoalLimit(f"TCP request {distance*1000:.1f} mm, {math.degrees(angle):.1f} deg exceeds 200 mm / 45 deg")
+    if distance < .0005 and angle < .002:
+        raise ValueError("Target already reached or below motion resolution")
+    return relative, distance, angle
+
+
+def line(q, goal, check):
+    """Solve a straight TCP path with shortest-arc orientation interpolation."""
+    first = tcp(q)
+    relative, distance, angle = check_goal(first, goal)
+    count = math.ceil(max(distance / .004, angle / .015))
+    ik = arm.PiperContinuousIK()
+    limits = joint_limits()
+    path = [np.asarray(q, dtype=float)]
+    pending = [i / count for i in range(count, 0, -1)]
+    reached = 0.
+    while pending:
+        check()
+        f = pending.pop()
+        pose = first.copy()
+        pose[:3, 3] += f * (goal[:3, 3] - first[:3, 3])
+        pose[:3, :3] = first[:3, :3] @ Rotation.from_rotvec(relative * f).as_matrix()
+        flange = pose @ np.linalg.inv(TOOL)
+        last = path[-1]
+        target = ik.solve(last[:6], flange[:3, 3], Rotation.from_matrix(flange[:3, :3]).as_euler("xyz", degrees=True),
+                          max_joint_step_rad=arm.MAX_ANGLE, position_tolerance_m=.00025,
+                          rotation_tolerance_rad=.003, max_nfev=80,
+                          joint_limits=limits.copy())
+        nxt = np.r_[target, last[6]]
+        arm.check_limits(nxt, limits)
+        actual = tcp(nxt)
+        if (np.max(abs(nxt-last)) > arm.MAX_ANGLE or np.linalg.norm(actual[:3, 3]-pose[:3, 3]) > .0005
+                or Rotation.from_matrix(actual[:3, :3].T @ pose[:3, :3]).magnitude() > .003):
+            if (f - reached) * count > .063:
+                pending.extend((f, (f + reached) / 2))
+                continue
+            raise ValueError(f"IK could not follow TCP line at {f:.1%}")
+        reached = f
+        path.append(nxt)
+    return np.asarray(path)
+
+
+def align_endpoint(route, joints):
+    """Use the selected terminal IK on the same branch, within Piper step limits."""
+    if (np.max(np.abs(route[-1, :6] - joints)) < .05 and
+            np.max(np.abs(route[-2, :6] - joints)) <= arm.MAX_ANGLE):
+        route[-1, :6] = joints
+
+
+def grip(q, opening):
+    if opening in ("open", "close"):
+        opening = float(opening == "open")
+    width = scalar(opening) * arm.GRIPPER_MAX_M
+    if not 0 <= width <= arm.GRIPPER_MAX_M or abs(width-q[6]) < .0001:
+        raise ValueError("Invalid opening or already at goal")
+    return np.linspace(q, [*q[:6], width], math.ceil(abs(width-q[6]) / .0045) + 1)
+
+
+def check_segments(path):
+    if len(path) < 2 or not np.isfinite(path).all():
+        raise ValueError("Missing trajectory")
+    delta = np.abs(np.diff(path, axis=0))
+    if (delta[:, :6].max() > arm.MAX_ANGLE or delta[:, 6].max() > arm.MAX_STEP
+            or (delta[:, :6].any() and delta[:, 6].any())):
+        raise ValueError("Unsafe joint or gripper segment")
+
+
+def preview(path, check):
+    check_segments(path)
+    planning.check_route(path, None, check)
+
+
+def preflight(path, views, check, *, collision_check=True):
+    check_segments(path)
+    if collision_check:
+        if views is None:
+            raise ValueError("Missing depth")
+        planning.check_route(path, arm.scene_cloud(views), check)
+
+
+def servo_settings():
+    """Snapshot the saved inference limits once per goal, capped at the approved profile."""
+    from bimanual_vla.collection.gui import load_gui_preferences
+    from bimanual_vla.deployment.servo import ServoConfig
+
+    prefs = load_gui_preferences()
+    defaults = ServoConfig()
+
+    def limit(key, default, ceiling):
+        value = float(prefs.get(key, default))
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid {key}")
+        return min(value, ceiling)
+
+    return ServoConfig(
+        hz=100.,
+        max_velocity=limit("inference_joint_max_speed_rad_s", defaults.max_velocity, 1.2),
+        max_acceleration=limit("inference_joint_max_acceleration_rad_s2", defaults.max_acceleration, 8.),
+        max_jerk=limit("inference_joint_max_jerk_rad_s3", defaults.max_jerk, 60.),
+    )
+
+
+def _runs(path, segmented):
+    """Keep sharp corners and explicit depth boundaries at zero velocity."""
+    steps = np.diff(path[:, :6], axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    start = 0
+    for i in range(1, len(steps)):
+        if (segmented or lengths[i-1] * lengths[i] == 0 or
+                steps[i-1] @ steps[i] < math.cos(math.radians(15)) * lengths[i-1] * lengths[i]):
+            if lengths[start] > 0:
+                yield start, i
+            start = i
+    if lengths[start] > 0:
+        yield start, len(path)-1
+
+
+def _curve_limits(curve, speed, config):
+    """Bound all joint derivatives under scalar Ruckig time scaling."""
+    a, b, c, _ = curve.c
+    h = np.diff(curve.x)[:, None]
+    # Bernstein control values bound the first and second derivatives
+    # throughout each cubic, including extrema between reference ticks.
+    d1 = np.max(abs(np.stack([c, c+b*h, c+2*b*h+3*a*h*h])))
+    d2 = np.max(abs(np.stack([2*b, 2*b+6*a*h])))
+    d3 = np.max(abs(6*a))
+    v, acc, jerk = speed, config.max_acceleration, config.max_jerk
+    return max(1., d1, math.sqrt((d1*acc + d2*v*v) / acc),
+               ((d1*jerk + 3*d2*v*acc + d3*v**3) / jerk)**(1/3))
+
+
+def _joint_profiles(path, speed, gentle, config, segmented):
+    """A synchronized scalar clock follows the IK knots without stopping at each one."""
+    import ruckig
+    from scipy.interpolate import CubicSpline
+
+    if not 0 < speed <= config.max_velocity:
+        raise ValueError("Invalid driver speed")
+    generator = ruckig.Ruckig(1, 1 / config.hz)
+    inputs = ruckig.InputParameter(1)
+    inputs.duration_discretization = ruckig.DurationDiscretization.Discrete
+    elapsed = 0.
+    for start, end in _runs(path, segmented):
+        knots = path[start:end+1, :6]
+        distances = np.r_[0., np.cumsum(np.max(abs(np.diff(knots, axis=0)), axis=1))]
+        curve = CubicSpline(distances, knots, bc_type="natural")
+        scale = _curve_limits(curve, speed, config) * (1.5 if gentle else 1.)
+        inputs.max_velocity = [speed / scale]
+        inputs.max_acceleration = [config.max_acceleration / scale**2]
+        inputs.max_jerk = [config.max_jerk / scale**3]
+        inputs.target_position = [distances[-1]]
+        trajectory = ruckig.Trajectory(1)
+        result = generator.calculate(inputs, trajectory)
+        elapsed += trajectory.duration
+        if int(result) < 0 or not 0 < trajectory.duration <= elapsed <= 60:
+            raise ValueError("Invalid Ruckig trajectory or duration exceeds 60 s")
+        yield start, end, curve, trajectory
+    if not elapsed:
+        raise ValueError("Empty joint trajectory")
+
+
+def _grip_timing(path):
+    cumulative = np.r_[0., np.cumsum(abs(np.diff(path[:, 6])) / .003)]
+    if not 0 < cumulative[-1] <= 60:
+        raise ValueError("Invalid gripper trajectory duration")
+    return cumulative
+
+
+def check_duration(path, speed, gentle, config):
+    check_segments(path)
+    if config is None:
+        _grip_timing(path)
+        return
+    # Exhaust the nominal profiles without materializing every 100 Hz sample.
+    for _ in _joint_profiles(path, speed, gentle, config, segmented=True):
+        pass
+
+
+def _grip_samples(path, gentle):
+    # Preserve the separate 50 Hz gripper interpolation and 3 mm/s ceiling.
+    cumulative = _grip_timing(path)
+    duration = cumulative[-1]
+    ticks = math.ceil(50 * max(1., (3 if gentle else 2) * duration))
+    for i in range(1, ticks+1):
+        t = arm.smootherstep(i/ticks) * duration
+        j = min(len(path)-2, np.searchsorted(cumulative, t, side="right")-1)
+        u = np.clip((t-cumulative[j])/(cumulative[j+1]-cumulative[j]), 0., 1.)
+        yield j, path[j] + u * (path[j+1]-path[j])
+
+
+def samples(path, speed, gentle, *, config=None, segmented=False):
+    check_segments(path)
+    if path[-1, 6] != path[0, 6]:
+        yield from _grip_samples(path, gentle)
+        return
+    config = config or servo_settings()
+    for start, end, curve, trajectory in _joint_profiles(path, speed, gentle, config, segmented):
+        ticks = round(trajectory.duration * config.hz)
+        for i in range(1, ticks):
+            distance = trajectory.at_time(i / config.hz)[0][0]
+            if not 0 <= distance <= curve.x[-1]:
+                raise ValueError("Ruckig left the checked path")
+            j = min(end - 1, start + np.searchsorted(curve.x, distance, side="right") - 1)
+            yield j, np.r_[curve(distance), path[start, 6]]
+        yield end - 1, path[end].copy()
+
+
+def checked_commands(path, speed, gentle, config, limits, check):
+    """Compile and recheck the actual 100 Hz polyline, including CAN quantization."""
+    commands = list(samples(path, speed, gentle, config=config))
+    if config is None:
+        return commands
+    executed = [path[0]]
+    fk = arm.PiperContinuousIK()._kinematics
+    for j, point in commands:
+        check()
+        q = point.copy()
+        q[:6] = np.rint(q[:6] * arm.RAD_FACTOR) / arm.RAD_FACTOR
+        arm.check_limits(q, limits)
+        # Compare to the nearest point on this source segment. Bound TCP
+        # deviation even if a spline overshoots near a short IK interval.
+        a = path[j, :6]
+        delta = path[j+1, :6] - a
+        u = np.clip((q[:6]-a) @ delta / (delta @ delta), 0., 1.)
+        p, r = fk.evaluate(q[:6])
+        ref, rot = fk.evaluate(a + u*delta)
+        if (np.linalg.norm(p-ref + (r-rot) @ TOOL[:3, 3]) > .0005 or
+                Rotation.from_matrix(r.T @ rot).magnitude() > .003):
+            raise ValueError("Smoothed reference deviates from the checked IK path")
+        executed.append(q)
+    preview(np.asarray(executed), check)
+    return commands
