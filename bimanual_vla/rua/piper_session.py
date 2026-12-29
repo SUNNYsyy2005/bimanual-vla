@@ -189,8 +189,9 @@ class PiperSession(Session):
         close = np.flatnonzero(np.minimum(q - low, high - q) < np.deg2rad(1)) + 1
         if not len(close):
             return ""
-        if q[1] < 0:
-            return (f"Measured J2 {np.degrees(q[1]):.4f} deg below nominal zero. "
+        if arm.outside_zero(q):
+            return (f"Measured J2 {np.degrees(q[1]):.4f} deg (min 0), "
+                    f"J3 {np.degrees(q[2]):.4f} deg (max 0). "
                     "Only inward targets can be considered. If the first command is out of range, "
                     "stop and request an encoder and driver limit check. Do not grip.")
         return (f"Joints {close.tolist()} within one degree of travel limits. "

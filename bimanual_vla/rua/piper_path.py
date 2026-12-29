@@ -6,7 +6,7 @@ from scipy.spatial.transform import Rotation
 
 from bimanual_vla.deployment.client import ExecutionBlocked
 from . import planning, right_arm as arm
-from .piper_limits import check_reference
+from .piper_limits import check_reference, outside_zero
 
 # Midpoint of the inner pad contact surfaces in the pinned Pika URDF, link6 frame.
 # RUA points along local X and closes along Y. Piper points along local Z.
@@ -359,7 +359,7 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
         check()
         q = point.copy()
         q[:6] = np.rint(q[:6] * arm.RAD_FACTOR) / arm.RAD_FACTOR
-        check_reference(q, limits, executed[-1][1], driver_limits,
+        check_reference(q, limits, executed[-1], driver_limits,
                         f"Quantized reference {len(executed)}")
         # Compare to the nearest point on this source segment. Bound TCP
         # deviation even if a spline overshoots near a short IK interval.
@@ -372,7 +372,7 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
                 Rotation.from_matrix(r.T @ rot).magnitude() > .003):
             raise ValueError("Smoothed reference deviates from the checked IK path")
         executed.append(q)
-    if path[0, 1] < 0:
+    if outside_zero(path[0]):
         check_segments(np.asarray(executed))
         planning.check_route(executed, None, check, startup=True)
     else:

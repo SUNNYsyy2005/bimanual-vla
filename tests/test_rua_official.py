@@ -1663,7 +1663,7 @@ def test_j2_zero_offset_cannot_override_driver_limits(monkeypatch):
     arm.check_limits(q, limits, measured=True)
     with pytest.raises(ValueError, match="J2 -0.1130"):
         arm.check_limits(q, limits)
-    for joint, value in [(1, np.deg2rad(-.201)), (2, .001), (6, .071)]:
+    for joint, value in [(1, np.deg2rad(-.201)), (2, np.deg2rad(.501)), (6, .071)]:
         wrong = q.copy()
         wrong[joint] = value
         with pytest.raises(ValueError):
@@ -1681,20 +1681,25 @@ def test_j2_zero_offset_cannot_override_driver_limits(monkeypatch):
     monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .04)
     obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
     for depth in (True, False):
-        with pytest.raises(ValueError if not depth else RuntimeError, match="still below zero"):
+        with pytest.raises(ValueError if not depth else RuntimeError, match="driver limits: J2"):
             arm._follow_route(obs, np.array([q, goal]), driver, None, autonomy.RunGuard(),
                               False, collision_check=depth)
     driver.JointCtrl.assert_not_called()
     driver.ModeCtrl.assert_not_called()
 
 
-@pytest.mark.parametrize("offset", [-97, -113])
+@pytest.mark.parametrize("offset", [-97, -113, -151, 0])
 @pytest.mark.parametrize("depth", [True, False])
-def test_j2_inward_startup(monkeypatch, offset, depth):
+def test_inward_startup(monkeypatch, offset, depth):
     mock_motion_feedback(monkeypatch)
     q = np.r_[np.array([-87901, offset, -6496, 797, 25760, 3009])/arm.RAD_FACTOR, .0006]
+    if offset in (-151, 0):
+        # Recorded startup in 1798514746620478177, plus isolated J3.
+        q = np.r_[np.array([-88006, offset, 372, -751, 19198, 1054])/arm.RAD_FACTOR, .0005]
     goal = q.copy()
     goal[1] = .01
+    if q[2] > 0:
+        goal[2] = -.01
     driver = Mock()
     driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
     driver._vla_joint_limits[1, 0] = np.deg2rad(-.5)  # synthetic hardware range
@@ -1718,10 +1723,21 @@ def test_j2_inward_startup(monkeypatch, offset, depth):
     stop = autonomy.RunGuard()
     monkeypatch.setattr(stop, "wait", lambda _: False)
     obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+    if q[2] > 0:
+        with pytest.raises(RuntimeError if depth else ValueError, match="driver limits: J3"):
+            arm._follow_route(obs, np.array([q, goal]), driver, None, stop, False, collision_check=depth)
+        driver.JointCtrl.assert_not_called()
+        driver.ModeCtrl.assert_not_called()
+        driver._vla_joint_limits[2, 1] = np.deg2rad(.5)
     result = arm._follow_route(obs, np.array([q, goal]), driver, SimpleNamespace(fresh=fresh),
                                stop, False, collision_check=depth)
     refs = [call.args[1] for call in driver.JointCtrl.call_args_list]
-    assert offset <= refs[0] < 0 < refs[-1]
+    if offset:
+        assert offset <= refs[0] < 0 < refs[-1]
+    if offset in (-151, 0):
+        j3 = [call.args[2] for call in driver.JointCtrl.call_args_list]
+        assert 372 >= j3[0] > 0 > j3[-1]
+        assert np.all(np.diff(j3) <= 0)
     assert np.all(np.diff(refs) >= 0)
     np.testing.assert_allclose(result, goal, atol=.00002)
 
@@ -1738,11 +1754,11 @@ def test_j2_startup_no_reentry_or_negative_goal():
     goal[1] = .01
     for previous in (mid, goal):
         with pytest.raises(ValueError, match="J2"):
-            check_reference(start, limits, previous[1], driver, "test")
+            check_reference(start, limits, previous, driver, "test")
         with pytest.raises(ValueError, match="joint2"):
             arm.planning.check_route([previous, start, goal], None, startup=True)
     with pytest.raises(ValueError, match="missing driver"):
-        check_reference(mid, limits, start[1], None, "test")
+        check_reference(mid, limits, start, None, "test")
     with pytest.raises(ValueError, match="joint2"):
         arm.planning.check_route([start, mid], None, startup=True)
     with pytest.raises(ValueError, match="joint2"):
@@ -2037,3 +2053,32 @@ def test_writer_discards_remainder_after_feedback_pause(monkeypatch):
         arm._send_segment(obs, route, driver, None, stop, start, list(enumerate(route[1:])),
                           SimpleNamespace(hz=100), collision_check=False)
     driver.JointCtrl.assert_called_once()
+
+
+def test_zero_stops_recover_independently():
+    from bimanual_vla.rua.piper_limits import check_inward, check_reference
+    limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    driver = limits.copy()
+    driver[1, 0], driver[2, 1] = np.deg2rad([-.5, .5])
+    start = np.r_[np.deg2rad([-88.006, -.2, .5, -.751, 19.198, 1.054]), .0005]
+    arm.check_limits(start, limits, measured=True)
+    with pytest.raises(ValueError, match="J3"):
+        arm.check_limits(np.r_[start[0], 0., start[2:]], limits, phase="Target")
+    goal = start.copy()
+    goal[1:3] = [.01, -.01]
+    for index, other in ((1, 2), (2, 1)):
+        mid = start.copy()
+        mid[index] = 0.
+        mid[other] *= .5
+        check_reference(mid, limits, start, driver, "test")
+        assert arm.planning.check_route([start, mid, goal], None, startup=True)
+        bad = mid.copy()
+        bad[index] = start[index]/2
+        with pytest.raises(ValueError, match=f"J{index+1}"):
+            check_inward(bad, mid, "test")
+        with pytest.raises(ValueError, match=f"J{index+1}"):
+            check_reference(bad, limits, start, driver, "test", actual=mid)
+        with pytest.raises(ValueError, match=f"joint{index+1}"):
+            arm.planning.check_route([start, mid, bad, goal], None, startup=True)
+        with pytest.raises(ValueError, match=f"joint{other+1}"):
+            arm.planning.check_route([start, mid], None, startup=True)
