@@ -3246,3 +3246,59 @@ def test_different_causes_do_not_count_as_identical_previews(sim, monkeypatch):
         reply(status="stuck")]
     sim.run()
     sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["quiet", "missing", "unconfirmed", "pulse", "stop"])
+def test_partial_dwell_at_initial_deadline(monkeypatch, case):
+    # motion-1798533684751706100. Shift the last J5 correction and J1 pulse
+    # to a deterministic 50-sample deadline. Subsequent feedback is synthetic.
+    final = np.array([-1.530967914, .779097525, -.842435524, 0., 1.109627979, 0., .0006])
+    target = np.array([-1.529604570, .780226206, -.843008933, 0., 1.109980258, 0., .0006])
+    start = final.copy()
+    start[4] -= .00138
+    reader = mock_motion_feedback(monkeypatch)
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    samples = 0
+
+    def read(name):
+        nonlocal samples
+        if driver.JointCtrl.called:
+            samples += 1
+        return start if samples < 34 else final
+
+    original = reader.read
+
+    def frames():
+        data = original()
+        if case == "unconfirmed":
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    def speeds():
+        if samples == 50 and case == "missing":
+            return None
+        if samples in (8, 20, 47) or (case == "pulse" and samples > 50):
+            return (.022,) + (0.,)*5
+        return (0.,)*6
+
+    reader.read = frames
+    reader.motor_speeds = speeds
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), tuple(start), 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: case == "stop" and samples >= 53)
+
+    def send():
+        return arm._send_segment(obs, np.array([start, target]), driver, None, stop, start,
+                                 [(0, target)], SimpleNamespace(hz=100), collision_check=False)
+
+    if case == "quiet":
+        np.testing.assert_allclose(send(), final, atol=1e-6)
+        assert 68 <= samples <= 69
+    else:
+        with pytest.raises(RuntimeError):
+            send()
+        assert samples == {"missing": 50, "unconfirmed": 50, "pulse": 200, "stop": 53}[case]
+    driver.JointCtrl.assert_called_once()
+    driver.GripperCtrl.assert_not_called()

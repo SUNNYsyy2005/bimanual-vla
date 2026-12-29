@@ -1079,6 +1079,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         motion_log.record("arrival_rejected", motion_status=status, reason=str(exc),
                                           pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms)
                         raise
+                endpoint_stable = False
                 try:
                     if grip:
                         verify_opening(start[6], planned[6], final[6])
@@ -1103,7 +1104,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     issue = str(exc)
                 else:
                     near.clear()
-                    if _stable_endpoint(stable, final):
+                    endpoint_stable = _stable_endpoint(stable, final)
+                    if endpoint_stable:
                         if settled:
                             break
                         issue = "Position stable, waiting for motor and firmware confirmation"
@@ -1117,11 +1119,17 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if review:
                         # Observation time depends on feedback continuity, not
                         # the joint index, zero crossing or target pose.
-                        can_wait = (not extended and status in (0, 1) and dwell.pose_stable
+                        # A late correction can leave a valid endpoint with only
+                        # part of its dwell at the initial deadline. Keep listening.
+                        pending_dwell = (endpoint_stable and status == 0 and dwell.steady_sample
+                                         and dwell.pose_since is not None and errors[6] <= .0001)
+                        can_wait = (not extended and status in (0, 1)
+                                    and (dwell.pose_stable or pending_dwell)
                                     and not (settled and can_reobserve))
                         reasons = []
                         if not dwell.pose_stable:
-                            reasons.append("insufficient stable pose or stale motor data")
+                            reasons.append("pose dwell incomplete" if dwell.continuous
+                                           else "missing or stale feedback")
                         if not dwell.still:
                             reasons.append("motor speed dwell incomplete")
                         if not arrived:
@@ -1140,6 +1148,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                           issue=issue)
                         if can_wait:
                             arrival_review = piper_servo.ArrivalReview(final)
+                            arrival_review.rebuilding = not dwell.pose_stable
                             extended = True
                             deadline = began + 2.
                             motion_log.record("arrival_wait", actual=final, tcp_error_mm=tcp_mm)
