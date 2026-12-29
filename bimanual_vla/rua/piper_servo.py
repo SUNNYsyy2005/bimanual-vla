@@ -63,6 +63,81 @@ class EndpointDwell:
         return ready
 
 
+class MotorWindow:
+    """Second opinion for an unchanged encoder pose during read-only arrival review.
+
+    Bounded by the sender's 200 samples. Never used for tracking or to
+    classify an out-of-tolerance endpoint as reached.
+    """
+
+    def __init__(self):
+        self.times = []
+        self.velocities = []
+        self.anchor = None
+
+    def update(self, stamp, actual, status, speeds, dwell):
+        if (status != 0 or not dwell.steady_sample or not np.isfinite(stamp)
+                or (self.times and not 0 < stamp - self.times[-1] <= .025)
+                or (self.anchor is not None and (
+                    not np.array_equal(actual[:6], self.anchor[:6])
+                    or abs(actual[6] - self.anchor[6]) > .0001))):
+            self.times.clear()
+            self.velocities.clear()
+            self.anchor = None
+            return
+        if self.anchor is None:
+            self.anchor = actual.copy()
+        self.times.append(stamp)
+        self.velocities.append(tuple(speeds))
+
+    def review(self, quiet_ms):
+        if len(self.times) < 60 or self.times[-1] - self.times[0] < 1.:
+            return "insufficient unchanged feedback"
+        if quiet_ms < 50:
+            return "awaiting continuous low speed for 50 ms"
+        t = np.asarray(self.times)
+        dt = np.diff(t)
+        v = np.asarray(self.velocities)
+        recent = t[1:] > t[-1] - .2
+        for index, x in enumerate(v.T, 1):
+            # Apply limits independently. Motion on another axis cannot
+            # cancel this one, and opposite speeds cannot hide high energy.
+            peak = np.max(abs(x))
+            rms = np.sqrt(np.average(x[1:]**2, weights=dt))
+            if peak >= .30 or rms >= .10:
+                return f"J{index} high speed amplitude"
+            tail = x[1:][recent]
+            weights = dt[recent]
+            if (abs(np.average(x[1:], weights=dt)) >= .01
+                    or abs(np.average(tail, weights=weights)) >= .01
+                    or np.average(abs(tail) < .01, weights=weights) <= .5):
+                return f"J{index} sustained speed"
+            active = x[abs(x) >= .01]
+            if len(active) < 3:
+                continue
+            if not (active.min() < 0 < active.max()):
+                return f"J{index} repeated one-way pulses"
+            # A sustained run followed by reversal can have zero net speed.
+            direction = np.where(abs(x) >= .01, np.sign(x), 0)
+            start = 0
+            for k in range(1, len(x)):
+                if direction[k] != direction[k-1]:
+                    start = k
+                elif direction[k] and t[k] - t[start] >= .1:
+                    return f"J{index} sustained directional run"
+            # Check both frame cadence and elapsed time under CAN jitter.
+            uniform = np.interp(np.linspace(t[0], t[-1], len(t)), t, x)
+            for series in (x, uniform):
+                power = series @ series
+                if power == 0:
+                    continue
+                n = len(series)
+                corr = np.correlate(series, series, "full")[n:n+n//3]
+                if np.max(abs(corr)) >= .65 * power:
+                    return f"J{index} periodic speed"
+        return ""
+
+
 class ArrivalReview:
     """Bound passive endpoint corrections against the original review pose."""
 

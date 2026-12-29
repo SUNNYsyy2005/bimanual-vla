@@ -103,3 +103,52 @@ def test_motor_telemetry_is_signed_separate_and_expires(monkeypatch):
     assert not rx.frames
     monkeypatch.setattr(time, "time", lambda: 1.006)
     assert rx.motor_speeds() is None
+
+
+@pytest.mark.parametrize("case", [
+    "balanced", "periodic", "reversal", "one_way", "biased", "peak", "rms",
+    "drift", "jaw", "missing", "gap", "moving", "tail", "short",
+])
+def test_motor_window_requires_independent_stationary_evidence(case):
+    import numpy as np
+    from bimanual_vla.rua.piper_servo import EndpointDwell, MotorWindow
+
+    dwell, window = EndpointDwell(), MotorWindow()
+    rng = np.random.default_rng(42)
+    v = np.zeros((141, 6))
+    noise = rng.choice([-.06, .06], 110)
+    v[1:111, 3] = noise
+    v[1:111, 5] = -noise
+    if case == "periodic":
+        v[1:111, 5] = .05 * np.sin(np.arange(110) * np.pi / 4)
+    if case == "reversal":
+        v[1:111, 5] = np.repeat([.06, -.06], 55)
+    if case == "one_way":
+        v[::12, 1] = .04
+    if case == "biased":
+        v[1:111, 5] += .05
+    if case == "peak":
+        v[45, 2] = -.31
+    if case == "rms":
+        v[1:111, 3] *= 3
+    if case == "tail":
+        v[-15:, 3] = np.tile([.06, -.06, 0.], 5)
+    if case == "short":
+        v = v[:85]
+    for i, speed in enumerate(v):
+        t = .01 * i + (.05 if case == "gap" and i >= 80 else 0)
+        q = np.zeros(7)
+        if case == "drift":
+            q[2] = i * .00001
+        if case == "jaw" and i >= 70:
+            q[6] = .0002
+        if case == "missing" and i == 70:
+            speed = None
+        status = int(case == "moving" and i == 70)
+        dwell.update(t, q, np.eye(4), status, speed)
+        window.update(t, q, status, speed, dwell)
+    reason = window.review(dwell.quiet_ms)
+    if case == "balanced":
+        assert not reason
+    else:
+        assert reason

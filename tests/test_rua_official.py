@@ -3104,10 +3104,10 @@ def test_arrival_correction_rebuilds_evidence(monkeypatch, case):
     driver.GripperCtrl.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["unchanged", "late", "noisy", "missing", "drift", "stop", *range(6)])
+@pytest.mark.parametrize("case", ["unchanged", "late", "balanced", "noisy", "missing", "drift", "stop", *range(6)])
 def test_noisy_motor_wait_is_read_only(monkeypatch, case):
     # Pose and target from motion-1798531827972505125. Pulse train and
-    # subsequent feedback are synthetic. Only the late case has a valid goal.
+    # subsequent feedback are synthetic. The balanced case has no 200 ms quiet interval.
     measured = np.array([-1.5253654067, .5549797957, -.602732004, 0., .8617737717, 0., .0006])
     target = np.array([-1.5248479854, .5557335262, -.6033708913, -.0002170795,
                        .8623570837, .0036041370, .0006])
@@ -3116,7 +3116,7 @@ def test_noisy_motor_wait_is_read_only(monkeypatch, case):
         measured = np.array([-.8 + .1*axis, .5 + .06*axis, -.85, .15, .45, -.12, .0006])
         target = measured.copy()
         target[axis] += .005 * (-1 if axis % 2 else 1)
-    if case in ("late", "noisy"):
+    if case in ("late", "noisy", "balanced"):
         target[5] = .002
     start = measured.copy()
     start[2] -= .004
@@ -3143,7 +3143,15 @@ def test_noisy_motor_wait_is_read_only(monkeypatch, case):
             data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
         return data
 
+    rng = np.random.default_rng(16)
+    pulses = np.zeros(201)
+    for offset in range(1, 191, 10):
+        offset += int(rng.integers(0, 4))
+        pulses[offset:offset+2] = rng.uniform(.025, .085) * np.array([1, -1])
+
     def speeds():
+        if case == "balanced":
+            return (0.,)*5 + (pulses[samples],)
         if case == "missing" and samples == 70:
             return None
         pulse = samples % 5 == 0 and (samples <= 80 or case == "noisy")
@@ -3162,7 +3170,10 @@ def test_noisy_motor_wait_is_read_only(monkeypatch, case):
         return arm._send_segment(obs, np.array([start, target]), driver, None, stop, start,
                                  [(0, target)], SimpleNamespace(hz=100), collision_check=False)
 
-    if case == "late":
+    if case == "balanced":
+        np.testing.assert_allclose(send(), measured, atol=1e-6)
+        assert 165 <= samples < 200
+    elif case == "late":
         np.testing.assert_allclose(send(), measured, atol=1e-6)
         assert 101 <= samples <= 102
     else:

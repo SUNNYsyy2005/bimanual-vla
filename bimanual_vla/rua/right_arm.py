@@ -1025,6 +1025,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             deadline = began + RECOVERY_WINDOW_S
             extended = False
             review = not (grip or hold or intermediate or CARRIED_WIDTH.get() is not None)
+            window = piper_servo.MotorWindow() if review else None
             target_tcp = piper_path.tcp(planned)
             for sample in range(1, 201):
                 if stop.wait(.01):
@@ -1040,6 +1041,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     measured_tcp[:3, :3] @ target_tcp[:3, :3].T).magnitude())
                 arrived = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
                 settled = arrived and (not review or dwell.still)
+                if window is not None:
+                    window.update(reader.joint_time, final, status, speeds, dwell)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
                                   motion_status=status, motor_rad_s=speeds, tcp_error_mm=tcp_mm,
                                   still=dwell.still, extended=extended, tcp_error_deg=angle_deg,
@@ -1071,6 +1074,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             # Discard every pre-correction sample, including firmware arrival.
                             stable.clear()
                             near.clear()
+                            window = piper_servo.MotorWindow()
                             dwell = piper_servo.EndpointDwell()
                             dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
                             arrived = settled = False
@@ -1079,6 +1083,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         motion_log.record("arrival_rejected", motion_status=status, reason=str(exc),
                                           pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms)
                         raise
+                motor_issue = ""
                 endpoint_stable = False
                 try:
                     if grip:
@@ -1108,6 +1113,14 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if endpoint_stable:
                         if settled:
                             break
+                        if (extended and arrived and dwell.pose_stable and window is not None
+                                and abs(final[6] - planned[6]) <= .0001 and angle_deg <= .25):
+                            motor_issue = window.review(dwell.quiet_ms)
+                            if not motor_issue:
+                                motion_log.record("arrival_window_verified", samples=len(window.times),
+                                                  duration_s=window.times[-1] - window.times[0],
+                                                  quiet_ms=dwell.quiet_ms, tcp_error_mm=tcp_mm)
+                                break
                         issue = "Position stable, waiting for motor and firmware confirmation"
                     else:
                         issue = "Endpoint not stable for three consecutive readings"
@@ -1131,7 +1144,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             reasons.append("pose dwell incomplete" if dwell.continuous
                                            else "missing or stale feedback")
                         if not dwell.still:
-                            reasons.append("motor speed dwell incomplete")
+                            reasons.append(motor_issue or "motor speed dwell incomplete")
                         if not arrived:
                             reasons.append("firmware arrival dwell incomplete")
                         if np.max(errors[:6]) > REVIEW_RAD:
