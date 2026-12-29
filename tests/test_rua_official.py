@@ -2699,12 +2699,14 @@ def test_snapshot_drift_before_goto(sim, monkeypatch, case):
         sim.run()
     sim.execute.assert_not_called()
 
-@pytest.mark.parametrize("case", ["gradual", "jump", "returned", "large", "jaw", "expired", "fault", "j4"])
+@pytest.mark.parametrize("case", ["gradual", "jump", "returned", "large", "jaw", "expired", "fault", "j4", "j6"])
 def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, case):
     from contextlib import contextmanager
     from pathlib import Path
 
     sim.q = J4_SETTLED
+    if case == "j6":
+        sim.q = (*sim.q[:5], 355 / arm.RAD_FACTOR, sim.q[6])
     started, observed = threading.Event(), threading.Event()
     owner = threading.get_ident()
     samples = []
@@ -2712,7 +2714,7 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
     offsets = {"jump": [0., .005, .005], "returned": [.002, .004, .002, 0.],
                "large": [.002, .004, .006, .008], "jaw": [0., .0007],
                "expired": [0., 0.], "fault": [0.]}.get(case, [.001, .002, .003, .004, .005])
-    offsets = [] if case == "j4" else list(offsets)
+    offsets = [] if case in ("j4", "j6") else list(offsets)
 
     @contextmanager
     def reader(obs):
@@ -2722,8 +2724,27 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
         cycle = 0
         inject_j4 = case == "j4" and not started.is_set()
 
+        inject_j6 = case == "j6" and not started.is_set()
+        if inject_j6:
+            from tests.rua_fakes import idle_cycle
+            from bimanual_vla.rua.piper_feedback import MotionFeedback
+            rx = MotionFeedback("fake")
+            rx.idle_zero = arm.IdleZero(obs.q, arm.RAD_FACTOR, arm.GRIPPER_FACTOR)
+            raw_q = np.rint(np.asarray(obs.q[:6]) * arm.RAD_FACTOR).astype(int)
+
         def read():
             nonlocal cycle
+            if inject_j6 and started.is_set():
+                for _ in range(48 if cycle == 0 else 4):
+                    raw = raw_q.copy()
+                    if 46 <= cycle <= 47:
+                        raw[5] = 0
+                    idle_cycle(rx, cycle, raw)
+                    cycle += 1
+                sim.q = (*obs.q[:5], raw[5] / arm.RAD_FACTOR, obs.q[6])
+                samples.append(sim.q)
+                observed.set()
+                return np.array(sim.q)
             if inject_j4 and started.is_set():
                 for _ in range(4):
                     raw = 0 if 1 <= cycle <= 6 else 304
@@ -2748,6 +2769,8 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
                         raise RuntimeError("Lost CAN during inference")
             return np.array(sim.q)
 
+        if inject_j6:
+            read.idle_zero = rx.idle_zero
         if case == "j4":
             read.j4 = arm.IdleJ4()
         try:
@@ -2785,7 +2808,7 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
         return send(*args, **kwargs)
     sim.execute.side_effect = guarded_send
     sim.replies.side_effect = dashboard
-    if case in ("gradual", "expired", "j4"):
+    if case in ("gradual", "expired", "j4", "j6"):
         assert "1 verified" in sim.run()
         sim.execute.assert_called_once()
         route = sim.execute.call_args.args[1]
@@ -2800,6 +2823,10 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
     assert not reader_open
     rows = [json.loads(line) for line in Path(sim.stop.motion_log).read_text().splitlines()]
     assert any(r["stage"] == "inference_wait" for r in rows)
+    if case == "j6":
+        assert samples[0][5] == 0 and samples[-1][5] == 355 / arm.RAD_FACTOR
+        assert any(r["stage"] == "idle_zero_review" and r["settled"] for r in rows)
+        assert sum(r["stage"] == "snapshot_resample" for r in rows) == 3
     if case == "large":
         assert sum(r["stage"] == "snapshot_resample" for r in rows) == 3
 

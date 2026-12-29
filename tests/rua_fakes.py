@@ -30,3 +30,19 @@ def mock_motion_feedback(monkeypatch):
                              joint_time=1., command_time=None, motor_speeds=lambda: (0.,)*6)
     monkeypatch.setattr(arm, "MotionFeedback", lambda name: nullcontext(reader))
     return reader
+
+
+def idle_cycle(rx, cycle, raw, *, fault=""):
+    import struct
+    stamp = 1. + cycle * .005
+    for i in range(6):
+        if fault == "missing" and i == 0:
+            continue
+        speed = 10 if fault == "speed" and i == 2 else 0
+        pos = 30 + i + int(fault == "position" and i == 3)
+        rx.accept(0x251+i, struct.pack(">hhi", speed, 0, pos), 0, stamp)
+    rx.accept(0x2A1, bytes([1, 0, 1, 0, int(fault == "busy"), 0, 0, 0]), 0, stamp)
+    for i in range(3):
+        rx.accept(0x2A5+i, struct.pack(">ii", *raw[2*i:2*i+2]), 0, stamp)
+    jaw = 800 if fault == "jaw" else 600
+    rx.accept(0x2A8, struct.pack(">iHBB", jaw, 0, 64, 0), 0, stamp)

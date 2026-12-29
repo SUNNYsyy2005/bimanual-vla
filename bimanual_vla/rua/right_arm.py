@@ -23,7 +23,7 @@ from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
 from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
-from .piper_feedback import PAUSE_REVIEW, CARRIED_WIDTH, check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
+from .piper_feedback import PAUSE_REVIEW, CARRIED_WIDTH, check_status, IdleJ4, IdleZero, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -78,11 +78,14 @@ def idle_feedback(obs):
     receiver = MotionFeedback(name)
     if abs(obs.q[3] * RAD_FACTOR - 304) < 1e-6 and obs.q[6] <= .001:
         receiver.j4 = IdleJ4()
+    receiver.idle_zero = IdleZero(obs.q, RAD_FACTOR, GRIPPER_FACTOR,
+                                  legacy_j4=getattr(receiver, "j4", None) is not None)
     with receiver as reader:
         def read():
             return _decode(reader.read())
 
         read.j4 = getattr(reader, "j4", None)
+        read.idle_zero = getattr(reader, "idle_zero", None)
         yield read
     verify_identity()
 

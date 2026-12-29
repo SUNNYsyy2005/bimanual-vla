@@ -807,9 +807,9 @@ class PiperSession(Session):
             return False
         self.stop.check()
         self.notify(("Discarded stale model response · checking joints and both cameras", None))
-        if trace.j4_recovered:
+        if trace.idle_recovered:
             if not self._can_replan_drift(self.obs):
-                raise RuntimeError("Idle J4 recovery requires an empty gripper")
+                raise RuntimeError("Idle joint recovery requires an empty gripper")
             trace.check_history()
         updated = autonomy.capture(self.live, self.identity)
         try:
@@ -840,8 +840,8 @@ class PiperSession(Session):
             self.obs, updated, drift, self.live, self.identity, self.stop)
         if history is not None:
             history.check_history()
-            if history.j4_recovered:
-                arm.check_pose(np.asarray(stable.q), self.obs.q, phase="J4 reobservation",
+            if history.idle_recovered:
+                arm.check_pose(np.asarray(stable.q), self.obs.q, phase="Idle joint reobservation",
                                joint_limit=.0003, grip_limit=.0001)
         arm.check_limits(self.obs.q, path.joint_limits(), phase="Previous snapshot")
         if not self._can_replan_drift(updated):

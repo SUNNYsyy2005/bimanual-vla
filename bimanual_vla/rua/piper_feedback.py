@@ -140,10 +140,95 @@ class IdleJ4:
             raise RuntimeError(f"Inconsistent idle J4 feedback: {self.invalid}")
 
 
+class IdleZero:
+    """Read-only evidence for one brief run of zero packets near the encoder origin.
+
+    Raw motor positions are compared to themselves, never converted to joint
+    angles. This evidence can discard a reply, never validate a command.
+    """
+
+    def __init__(self, q, rad_factor, grip_factor, *, legacy_j4=False):
+        self.q = q
+        self.rad_factor = rad_factor
+        self.grip_factor = grip_factor
+        self.legacy_j4 = legacy_j4
+        self.stamps = {}
+        self.positions = {}
+        self.moving = set()
+        self.quiet_since = None
+        self.axis = self.started = self.returned = None
+        self.zero_frames = 0
+        self.invalid = ""
+        self.settled = False
+
+    def accept(self, key, data, stamp):
+        if key not in FAST and key not in MOTORS:
+            return
+        if self.started is not None and self.returned is None and stamp > self.started + .025:
+            raise RuntimeError(f"Idle J{self.axis+1} did not return within 25 ms")
+        previous = self.stamps.get(key)
+        self.stamps[key] = stamp
+        if previous is not None and not 0 < stamp - previous <= .015:
+            self.quiet_since = None
+        if key in MOTORS:
+            speed, _, position = struct.unpack(">hhi", data)
+            if abs(speed) >= 10:
+                self.moving.add(key)
+            else:
+                self.moving.discard(key)
+            if self.positions.get(key) != position:
+                self.quiet_since = None
+            self.positions[key] = position
+        elif key == 0x2A1:
+            if data[4] != 0:
+                self.moving.add(key)
+            else:
+                self.moving.discard(key)
+        elif key == 0x2A8:
+            if abs(struct.unpack_from(">i", data)[0] / self.grip_factor - self.q[6]) > .0001:
+                self.invalid = "gripper changed"
+        else:
+            for i, raw in enumerate(struct.unpack(">ii", data), 2 * (key - 0x2A5)):
+                error = abs(raw / self.rad_factor - self.q[i])
+                if error <= .0003:
+                    if self.axis == i and self.returned is None:
+                        self.returned = stamp
+                    continue
+                if (raw != 0 or not .003 < error <= .007
+                        or (i == 3 and self.legacy_j4)):
+                    self.invalid = f"J{i+1} changed outside isolated zero"
+                    continue
+                self.zero_frames += 1
+                if self.axis == i and self.returned is None:
+                    continue
+                if self.axis is not None:
+                    raise RuntimeError(f"Repeated or multi-axis idle zero at J{i+1}")
+                self.axis, self.started = i, stamp
+                motion_log.record("idle_zero", joint=i+1, expected_rad=self.q[i], stamp=stamp)
+                if self.quiet_since is None or stamp - self.quiet_since < .2:
+                    self.invalid = "missing 200 ms of stationary motor and firmware feedback"
+
+        # Require all eleven streams to stay current, even while the HTTP
+        # response is pending. A later fault invalidates a completed dwell.
+        complete = len(self.stamps) == len(FAST) + len(MOTORS)
+        fresh = complete and stamp - min(self.stamps.values()) <= .015
+        if not fresh or self.moving:
+            self.quiet_since = None
+        if self.axis is not None:
+            if self.invalid or self.quiet_since is None:
+                reason = self.invalid or "motor, firmware or feedback continuity changed"
+                raise RuntimeError(f"Idle J{self.axis+1} zero unverified: {reason}")
+            if self.returned is not None and min(self.stamps.values()) - self.returned >= .2:
+                self.settled = True
+        elif fresh and not self.moving and self.quiet_since is None:
+            self.quiet_since = stamp
+
+
 class MotionFeedback:
     def __init__(self, name):
         self.name = name
         self.j4 = None
+        self.idle_zero = None
         self.monitor_motors = False
         self.motors = {}
         self.frames = {}
@@ -164,7 +249,7 @@ class MotionFeedback:
             ids = FAST | DRIVERS | CONTROL
             if self.j4 is not None:
                 ids = ids | {0x254}
-            if self.monitor_motors:
+            if self.monitor_motors or self.idle_zero is not None:
                 ids = ids | MOTORS
             filters = b"".join(struct.pack("=II", k, 0xC00007FF) for k in ids)
             self.bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
@@ -201,6 +286,10 @@ class MotionFeedback:
                     return
             source = "local host" if local else "bus RX"
             raise RuntimeError(f"Unexpected control frame 0x{key:03X} on {self.name} ({source})")
+        if self.idle_zero is not None:
+            self.idle_zero.accept(key, data, stamp)
+            if key in MOTORS and not (self.j4 is not None and key == 0x254):
+                return
         if self.monitor_motors and key in MOTORS:
             self.motors[key] = stamp, struct.unpack_from(">h", data)[0] * .001
             return

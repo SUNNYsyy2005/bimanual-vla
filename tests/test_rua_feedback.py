@@ -4,6 +4,7 @@ import struct
 
 import pytest
 
+from tests.rua_fakes import idle_cycle
 from bimanual_vla.rua.piper_feedback import MotionFeedback, FAST, DRIVERS
 
 
@@ -218,3 +219,56 @@ def test_late_feedback_does_not_compress_next_tick():
     clock.after_feedback_wait()
     clock.wait(stop)
     stop.wait.assert_called_with(pytest.approx(.01))
+
+
+def idle_receiver():
+    from bimanual_vla.rua import right_arm as arm
+    raw = [355, 355, -355, 355, 355, 355]
+    q = [v / arm.RAD_FACTOR for v in raw] + [.0006]
+    rx = MotionFeedback("fake")
+    rx.idle_zero = arm.IdleZero(q, arm.RAD_FACTOR, arm.GRIPPER_FACTOR)
+    return rx, raw
+
+
+@pytest.mark.parametrize("axis", range(6))
+@pytest.mark.parametrize("count", [1, 4])
+def test_idle_zero_needs_full_dwell_before_replan(axis, count):
+    rx, raw = idle_receiver()
+    for k in range(100):
+        sample = raw.copy()
+        if 45 <= k < 45 + count:
+            sample[axis] = 0
+        idle_cycle(rx, k, sample)
+        if k < 45 + count + 40:
+            assert not rx.idle_zero.settled
+    assert rx.idle_zero.settled and rx.idle_zero.axis == axis
+    assert rx.idle_zero.zero_frames == count
+    assert rx.frames.keys() == FAST
+
+
+@pytest.mark.parametrize("fault", ["speed", "missing", "busy", "position", "jaw",
+                                    "repeated", "multiple", "persistent", "drift", "early"])
+def test_idle_zero_requires_independent_evidence(fault):
+    rx, raw = idle_receiver()
+    with pytest.raises(RuntimeError, match="Idle J|multi-axis"):
+        for k in range(110):
+            sample = raw.copy()
+            if k == 45 or (fault == "early" and k == 3) or (fault == "persistent" and k > 45):
+                sample[5] = 0
+            if fault == "repeated" and k == 95:
+                sample[5] = 0
+            if fault == "multiple" and k == 45:
+                sample[0] = 0
+            if fault == "drift" and k == 46:
+                sample[5] = 100
+            idle_cycle(rx, k, sample, fault=fault if 46 <= k < 52 else "")
+
+
+def test_idle_zero_returns_on_25_ms_boundary():
+    rx, raw = idle_receiver()
+    for k in range(570, 680):
+        sample = raw.copy()
+        if 623 <= k < 628:
+            sample[5] = 0
+        idle_cycle(rx, k, sample)
+    assert rx.idle_zero.zero_frames == 5 and rx.idle_zero.settled
