@@ -146,3 +146,27 @@ test('overview limits activity to five rows and escapes task names', () => {
   assert.equal(elements.activityTitle.textContent, '活跃任务');
   assert.match(elements.overviewActivity.innerHTML, /当前没有活跃任务/);
 });
+
+test('GPU stop requires an eligible live row and confirmation', async () => {
+  const {context, elements, gpus} = dashboard();
+  gpus[0].uuid = 'GPU-test';
+  gpus[0].processes = [{pid: 123, start_ticks: '456'}, {pid: 999}];
+  context.fillGpus(gpus);
+  const list = elements.get('gpuList');
+  assert.match(list.innerHTML, /结束进程/);
+  assert.doesNotMatch(list.innerHTML, /data-pid="999"/);
+  context.fillGpus(gpus, 'old');
+  assert.doesNotMatch(list.innerHTML, /结束进程/);
+  const button = {dataset: {gpuId: 'GPU-test', pid: '123', start: '456', force: '0'},
+    parentElement: {textContent: 'PID 123'}};
+  let body;
+  context.api = async (_, options) => { body = JSON.parse(options.body); return {exited: true}; };
+  context.loadGpuResources = async () => {};
+  context.show = () => {};
+  context.window = {confirm: () => false};
+  await context.stopGpuProcess(button);
+  assert.equal(body, undefined);
+  context.window.confirm = () => true;
+  await context.stopGpuProcess(button);
+  assert.deepEqual(body, {gpu_uuid: 'GPU-test', pid: 123, start_ticks: '456', force: false});
+});

@@ -5780,6 +5780,36 @@ async function loadGpuResources() {
   return gpuResourcesRequest;
 }
 
+function gpuStopButton(g, p) {
+  if (!p.start_ticks) return '';
+  return `<button class="inline danger" data-gpu-id="${esc(g.uuid)}" data-pid="${esc(p.pid)}"
+    data-start="${esc(p.start_ticks)}" data-force="${p.can_force ? '1' : '0'}"
+    onclick="stopGpuProcess(this)">${p.can_force ? '强制结束' : '结束进程'}</button>`;
+}
+
+async function stopGpuProcess(button) {
+  const {gpuId, pid, start, force} = button.dataset;
+  const hard = force === '1';
+  const action = hard ? '强制结束' : '结束进程';
+  const warning = hard ? '强制结束可能导致未保存的数据丢失。' : '这会中断该进程的所有任务。';
+  if (!window.confirm(action + '？\n' + button.parentElement.textContent.trim() + '\n' + warning)) return;
+  button.disabled = true;
+  try {
+    const result = await api('/api/gpus/processes/stop', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({gpu_uuid: gpuId, pid: Number(pid), start_ticks: start, force: hard})
+    });
+    show(`PID ${pid} ` + (result.exited ? '已退出' : hard ? '已发送强制结束信号，请刷新确认' :
+      '仍未退出，60 秒内可选择强制结束'), !result.exited);
+  } catch (error) {
+    show(error.message);
+  } finally {
+    if (gpuResourcesRequest) await gpuResourcesRequest;
+    await loadGpuResources();
+    button.disabled = false;
+  }
+}
+
 function fillGpus(items, error = '') {
   const expanded = new Set(Array.from(document.querySelectorAll('#gpuList details[open]'), el => el.dataset.gpu));
   document.getElementById('gpuList').innerHTML = items.map(g => {
@@ -5797,7 +5827,7 @@ function fillGpus(items, error = '') {
       </div>
       <div class="gpu-state">${state}</div>
       ${g.health_issue ? `<div class="bad">${esc(g.health_issue)}</div>` : ''}
-      ${processes.length ? `<details data-gpu="${esc(g.index)}" ${expanded.has(String(g.index)) ? 'open' : ''}><summary>${processes.length} 个进程</summary>${processes.map(p => `<div class="muted">PID ${esc(p.pid)} · ${esc(p.user || 'unknown')} · ${esc(p.name || '-')} · ${esc(p.memory_mib ?? '-')} MiB</div>`).join('')}</details>` : ''}
+      ${processes.length ? `<details data-gpu="${esc(g.index)}" ${expanded.has(String(g.index)) ? 'open' : ''}><summary>${processes.length} 个进程</summary>${processes.map(p => `<div class="muted">PID ${esc(p.pid)} · ${esc(p.user || 'unknown')} · ${esc(p.name || '-')} · ${esc(p.memory_mib ?? '-')} MiB ${error ? '' : gpuStopButton(g, p)}</div>`).join('')}</details>` : ''}
     </article>`;
   }).join('') || '<div class="muted">尚未获取 GPU 数据</div>';
   if (error) document.getElementById('gpuList').insertAdjacentHTML('afterbegin', `<div class="warn">${esc(error)}</div>`);

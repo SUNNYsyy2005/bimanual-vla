@@ -1640,3 +1640,11 @@ bash server_4090/setup_rua.sh 4B
 
 服务处于 stopped 时检查日志。若 18301 已占用，查明进程归属后另行处理。
 部署到已有工作站前，核对线上 app.py 和 templates/index.html，保留其本地改动。
+
+## 本机 GPU 计算进程管理
+
+root1 的 Fast-RUA Dashboard（8092）通过服务环境变量 `BIMANUAL_GPU_PROCESS_CONTROL=1` 启用此功能。默认关闭。需要 Linux pidfd 和 Python 的 `signal.pidfd_send_signal`。
+
+- `GET /api/gpus` 返回本机计算进程。仅服务账号拥有且可操作的行带有字符串 `start_ticks` 和布尔值 `can_force`。
+- `POST /api/gpus/processes/stop` 需要 Bearer 或 X-API-Token 请求头。JSON 参数为列表中的 `gpu_uuid`（取自 GPU 的 `uuid`）、整数 `pid`、字符串 `start_ticks` 和布尔值 `force`（默认 false）。身份或显卡不匹配时返回 409，刷新后重新确认。
+- 正常结束发送 SIGTERM，最多等待 3 秒。若 `exited` 为 false，刷新列表后可在 60 秒内再次确认并发送 SIGKILL。强制结束可能丢失未保存的数据。操作影响整个进程使用的所有显卡，服务管理器可能重新启动进程。受管任务优先使用对应的任务停止按钮。
