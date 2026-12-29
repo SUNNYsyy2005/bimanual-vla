@@ -2932,7 +2932,7 @@ def test_move_j_unconfirmed_arrival_never_resends(monkeypatch, case):
         with pytest.raises(RuntimeError) as err:
             send()
         assert not isinstance(err.value, arm.ArrivalPending)
-        assert samples == {"drift": 61, "missing": 50, "moving": 50, "far": 50, "lost": 0}[case]
+        assert samples == {"drift": 200, "missing": 50, "moving": 200, "far": 200, "lost": 0}[case]
     assert driver.JointCtrl.call_count == int(case != "lost")
     driver.GripperCtrl.assert_not_called()
 
@@ -2991,3 +2991,76 @@ def test_arrival_gate_is_read_only(monkeypatch, case):
             arm.confirm_arrival(obs, expected, stop)
     arm.connect_piper.assert_not_called()
     reader.expect.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["unchanged", "late", "noisy", "missing", "drift", "stop", *range(6)])
+def test_noisy_motor_wait_is_read_only(monkeypatch, case):
+    # Pose and target from motion-1798531827972505125. Pulse train and
+    # subsequent feedback are synthetic. Only the late case has a valid goal.
+    measured = np.array([-1.5253654067, .5549797957, -.602732004, 0., .8617737717, 0., .0006])
+    target = np.array([-1.5248479854, .5557335262, -.6033708913, -.0002170795,
+                       .8623570837, .0036041370, .0006])
+    axis = case if isinstance(case, int) else 5
+    if isinstance(case, int):
+        measured = np.array([-.8 + .1*axis, .5 + .06*axis, -.85, .15, .45, -.12, .0006])
+        target = measured.copy()
+        target[axis] += .005 * (-1 if axis % 2 else 1)
+    if case in ("late", "noisy"):
+        target[5] = .002
+    start = measured.copy()
+    start[2] -= .004
+    reader = mock_motion_feedback(monkeypatch)
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    samples = 0
+
+    def read(name):
+        nonlocal samples
+        if not driver.JointCtrl.called:
+            return start
+        samples += 1
+        q = measured.copy()
+        if case == "drift" and samples >= 70:
+            q[1] += .0005
+        return q
+
+    original = reader.read
+
+    def frames():
+        data = original()
+        if samples < 65:
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    def speeds():
+        if case == "missing" and samples == 70:
+            return None
+        pulse = samples % 5 == 0 and (samples <= 80 or case == "noisy")
+        velocities = [0.] * 6
+        velocities[axis] = -.128 if pulse else 0.
+        return velocities
+
+    reader.read = frames
+    reader.motor_speeds = speeds
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), tuple(start), 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: case == "stop" and samples == 70)
+
+    def send():
+        return arm._send_segment(obs, np.array([start, target]), driver, None, stop, start,
+                                 [(0, target)], SimpleNamespace(hz=100), collision_check=False)
+
+    if case == "late":
+        np.testing.assert_allclose(send(), measured, atol=1e-6)
+        assert 101 <= samples <= 102
+    else:
+        with pytest.raises(RuntimeError) as err:
+            send()
+        assert not isinstance(err.value, (arm.ArrivalPending, arm.SettledTCPMiss))
+        if case in ("unchanged", "noisy") or isinstance(case, int):
+            assert samples == 200 and "extended=True" in str(err.value)
+        else:
+            assert samples == 70
+    driver.JointCtrl.assert_called_once()
+    driver.GripperCtrl.assert_not_called()

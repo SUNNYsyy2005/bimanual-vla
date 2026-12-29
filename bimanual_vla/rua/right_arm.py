@@ -1008,7 +1008,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             deadline = began + RECOVERY_WINDOW_S
             extended = False
             review = not (grip or hold or intermediate or CARRIED_WIDTH.get() is not None)
-            target_xyz = piper_path.tcp(planned)[:3, 3]
+            target_tcp = piper_path.tcp(planned)
             for sample in range(1, 201):
                 if stop.wait(.01):
                     raise RuntimeError("Stopped before feedback verification")
@@ -1018,11 +1018,15 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 status = frames[0x2A1][4]
                 speeds = None if grip else reader.motor_speeds()
                 measured_tcp = piper_path.tcp(final)
-                tcp_mm = float(np.linalg.norm(measured_tcp[:3, 3] - target_xyz) * 1000)
-                settled = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
+                tcp_mm = float(np.linalg.norm(measured_tcp[:3, 3] - target_tcp[:3, 3]) * 1000)
+                angle_deg = math.degrees(Rotation.from_matrix(
+                    measured_tcp[:3, :3] @ target_tcp[:3, :3].T).magnitude())
+                arrived = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
+                settled = arrived and (not review or dwell.still)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
                                   motion_status=status, motor_rad_s=speeds, tcp_error_mm=tcp_mm,
-                                  still=dwell.still, extended=extended,
+                                  still=dwell.still, extended=extended, tcp_error_deg=angle_deg,
+                                  pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms,
                                   torque_nm=_torque(frames), feedback_time=reader.joint_time,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits)
@@ -1041,7 +1045,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
                 expired = sample >= (200 if extended else 50) or time.monotonic() >= deadline
                 if extended:
-                    if not dwell.still or status not in (0, 1):
+                    if status not in (0, 1) or not dwell.pose_stable:
+                        motion_log.record("arrival_rejected", motion_status=status,
+                                          pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms)
                         raise RuntimeError("Lost stationary evidence during arrival review")
                     check_pose(final, review_start, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
                 try:
@@ -1068,20 +1074,48 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     issue = str(exc)
                 else:
                     near.clear()
-                    if _stable_endpoint(stable, final) and settled:
-                        break
-                    issue = "Endpoint not stable for three consecutive readings"
+                    if _stable_endpoint(stable, final):
+                        if settled:
+                            break
+                        issue = "Position stable, waiting for motor and firmware confirmation"
+                    else:
+                        issue = "Endpoint not stable for three consecutive readings"
                 if expired:
-                    if (review and dwell.still and status in (0, 1)
-                            and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
-                            and np.max(abs(final[:6] - planned[:6])) <= REVIEW_RAD
-                            and abs(final[6] - planned[6]) <= .0001):
-                        if not extended and not settled:
+                    errors = abs(final - planned)
+                    can_reobserve = (review and dwell.still and status in (0, 1)
+                                     and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
+                                     and np.max(errors[:6]) <= REVIEW_RAD and errors[6] <= .0001)
+                    if review:
+                        # Observation time depends on feedback continuity, not
+                        # the joint index, zero crossing or target pose.
+                        can_wait = (not extended and status in (0, 1) and dwell.pose_stable
+                                    and not (settled and can_reobserve))
+                        reasons = []
+                        if not dwell.pose_stable:
+                            reasons.append("insufficient stable pose or stale motor data")
+                        if not dwell.still:
+                            reasons.append("motor speed dwell incomplete")
+                        if not arrived:
+                            reasons.append("firmware arrival dwell incomplete")
+                        if np.max(errors[:6]) > REVIEW_RAD:
+                            reasons.append("joint deviation above reobservation limit")
+                        if errors[6] > .0001:
+                            reasons.append("jaw drift above reobservation limit")
+                        if tcp_mm > 1000 * piper_path.TCP_REOBSERVE_M:
+                            reasons.append("TCP error above reobservation limit")
+                        motion_log.record("arrival_review", errors=errors, motion_status=status,
+                                          reasons=reasons, extended=extended,
+                                          tcp_error_mm=tcp_mm, tcp_error_deg=angle_deg,
+                                          quiet_ms=dwell.quiet_ms, pose_stable=dwell.pose_stable,
+                                          can_wait=bool(can_wait), can_reobserve=bool(can_reobserve),
+                                          issue=issue)
+                        if can_wait:
                             review_start = final.copy()
                             extended = True
                             deadline = began + 2.
                             motion_log.record("arrival_wait", actual=final, tcp_error_mm=tcp_mm)
                             continue
+                    if can_reobserve:
                         guard()
                         raise ArrivalPending(final, f"Stationary, endpoint unverified "
                                              f"(motion_status={status}, TCP error {tcp_mm:.3f} mm). "
@@ -1089,6 +1123,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if not settled:
                         issue = (f"Joint/TCP motion or firmware still unsettled "
                                  f"(motion_status={frames[0x2A1][4]}). {issue}")
+                    if review:
+                        issue += (f" {', '.join(reasons)}. TCP {tcp_mm:.3f} mm / {angle_deg:.3f} deg, "
+                                  f"motor quiet {dwell.quiet_ms:.0f}/200 ms, "
+                                  f"extended={extended}, motion_status={status}.")
                     if grip:
                         issue += " " + _jaw_feedback(frames, start[6], planned[6], final[6])
                     raise RuntimeError(issue)

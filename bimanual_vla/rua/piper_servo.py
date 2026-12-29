@@ -32,6 +32,9 @@ class EndpointDwell:
         self.previous = None
         self.since = self.still_since = None
         self.still = False
+        self.pose_since = self.anchor = None
+        self.pose_stable = False
+        self.quiet_ms = 0.
 
     def update(self, stamp, actual, tcp, status, speeds=None):
         stable = False
@@ -41,8 +44,18 @@ class EndpointDwell:
             stable = 0 < dt <= .05 and low_speed(
                 dt, actual[:6] - joints, tcp[:3, 3] - pose[:3, 3],
                 tcp[:3, :3] @ pose[:3, :3].T)
+        # A steady encoder pose allows more observation time only. Motor
+        # pulses must still reset the separate low-speed confirmation window.
+        fresh = speeds is not None and len(speeds) == 6 and np.isfinite(speeds).all()
+        if (not stable or not fresh or self.anchor is None
+                or np.max(abs(actual[:6] - self.anchor[:6])) > .0003
+                or abs(actual[6] - self.anchor[6]) > .0001):
+            self.anchor = actual.copy()
+            self.pose_since = None
+        self.pose_since, self.pose_stable = dwell(self.pose_since, stamp, stable and fresh, .2)
         self.previous = stamp, actual[:6].copy(), tcp.copy()
         self.still_since, self.still = dwell(self.still_since, stamp, stable and motors_quiet(speeds), .2)
+        self.quiet_ms = 0. if self.still_since is None else 1000 * (stamp - self.still_since)
         self.since, ready = dwell(self.since, stamp, stable and status == 0, .2)
         return ready
 

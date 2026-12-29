@@ -817,7 +817,11 @@ class PiperSession(Session):
         self.stop.check()
         if self.arrival_pending is not None:
             self.notify(("Read-only · confirming previous arrival before fresh preflight", None))
-            arm.confirm_arrival(self.obs, self.arrival_pending, self.stop)
+            try:
+                arm.confirm_arrival(self.obs, self.arrival_pending, self.stop)
+            except (RuntimeError, ValueError) as exc:
+                motion_log.record("arrival_rejected", phase="before replan execution", reason=str(exc))
+                raise
             self.stop.arrival_checked = True
         updated = autonomy.capture(self.live, self.identity)
         try:
