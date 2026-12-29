@@ -1,4 +1,5 @@
 """Piper TCP geometry and bounded, continuous point-to-point joint trajectories."""
+from contextvars import ContextVar
 import math
 
 import numpy as np
@@ -12,6 +13,8 @@ from .piper_limits import check_reference, outside_zero
 # RUA points along local X and closes along Y. Piper points along local Z.
 TOOL = np.array([[0., 0., -1., -.0005], [0., 1., 0., 0.],
                  [1., 0., 0., .1727], [0., 0., 0., 1.]])
+# Propagated into EpisodeWriter by copy_context(). No global profile changes.
+TCP_SPEED = ContextVar("piper_tcp_speed", default=None)
 MAX_REACH = .20
 MAX_TURN = math.radians(45)
 TCP_FINAL_M = .0005
@@ -311,6 +314,11 @@ def _joint_profiles(path, speed, gentle, config, segmented):
         distances = np.r_[0., np.cumsum(np.max(abs(np.diff(knots, axis=0)), axis=1))]
         curve = CubicSpline(distances, knots, bc_type="natural")
         scale = _curve_limits(curve, speed, config) * (1.5 if gentle else 1.)
+        cap = TCP_SPEED.get()
+        if cap is not None:
+            xyz = np.array([tcp(q)[:3, 3] for q in path[start:end+1]])
+            slope = np.linalg.norm(np.diff(xyz, axis=0), axis=1) / np.diff(distances)
+            scale = max(scale, 1.15 * speed * slope.max() / cap)
         inputs.max_velocity = [speed / scale]
         inputs.max_acceleration = [config.max_acceleration / scale**2]
         inputs.max_jerk = [config.max_jerk / scale**3]
@@ -387,6 +395,8 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
     arm.check_limits(path[-1], limits, phase="Trajectory target")
     executed = [path[0]]
     fk = arm.PiperContinuousIK()._kinematics
+    cap = TCP_SPEED.get()
+    previous = tcp(path[0])[:3, 3] if cap is not None else None
     for j, point in commands:
         check()
         q = point.copy()
@@ -399,6 +409,11 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
         delta = path[j+1, :6] - a
         u = np.clip((q[:6]-a) @ delta / (delta @ delta), 0., 1.)
         p, r = fk.evaluate(q[:6])
+        if cap is not None:
+            position = p + r @ TOOL[:3, 3]
+            if np.linalg.norm(position - previous) * config.hz > cap:
+                raise ValueError("Quantized reference exceeds requested TCP speed")
+            previous = position
         ref, rot = fk.evaluate(a + u*delta)
         if (np.linalg.norm(p-ref + (r-rot) @ TOOL[:3, 3]) > .0005 or
                 Rotation.from_matrix(r.T @ rot).magnitude() > .003):

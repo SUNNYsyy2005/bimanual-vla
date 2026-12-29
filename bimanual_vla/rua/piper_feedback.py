@@ -1,8 +1,18 @@
 """Segment-local SocketCAN receiver. Only the existing SDK writer transmits."""
 from collections import deque
+from contextvars import ContextVar
 import socket
 import struct
 import time
+
+CARRIED_WIDTH = ContextVar("piper_carried_width", default=None)
+
+
+def check_carry_width(actual):
+    width = CARRIED_WIDTH.get()
+    if width is not None and not abs(actual[6]-width) <= .0006:
+        raise RuntimeError("Possible slip. Gripper opening changed while carrying.")
+
 
 FAST = frozenset((0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8))
 DRIVERS = frozenset(range(0x261, 0x267))

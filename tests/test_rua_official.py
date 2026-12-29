@@ -982,7 +982,7 @@ def test_explicit_home_only_offers_return(sim):
     assert "Return to starting TCP proposed only" in str(sim.notify.call_args_list)
 
 
-@pytest.mark.parametrize("extra", ["grip=.5", "contact=True"])
+@pytest.mark.parametrize("extra", ["contact=True"])
 def test_simulator_motion_overrides_not_executed(sim, extra):
     sim.replies.return_value = reply(f"robot.goto('right',by=[0,0,.01],{extra})")
     with pytest.raises(RuntimeError, match="separate gripper"):
@@ -2315,3 +2315,198 @@ def test_pause_can_recover_despite_initial_aligned_residual(case):
         ready = tracker.ready(actual, last, clock, "Motion", upcoming)
         assert ready == (i == 3)
     assert tracker.catchup == (case == "converging")
+
+def test_piper_skill_tools_in_real_worker(sim, bowl_masks):
+    sim.replies.side_effect = [reply("print('CURRENT',robot.depth().shape, len(robot.instances('bowl')), "
+                                    "robot.pickup_status()['stage'])"), reply(status="stuck")]
+    sim.run()
+    assert "CURRENT (100, 120) 1 idle" in str(sim.notify.call_args_list)
+    sim.execute.assert_not_called()
+
+
+def test_preopen_before_motion(sim):
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008],grip=.5,speed=.05,dry_run=True)"),
+                               reply("robot.goto('right',by=[0,0,.008],grip=.5,speed=.05)"), reply(status="stuck")]
+    sim.run()
+    jaw, move = (call.args[1] for call in sim.execute.call_args_list)
+    assert jaw[-1,6] == pytest.approx(.035)
+    assert np.allclose(jaw[:, :6], Q[:6]) and np.allclose(move[:, 6], .035)
+    assert piper_path.TCP_SPEED.get() is None
+
+
+def test_failed_preopen_never_moves_arm(sim):
+    def stalled(obs, route, *a, **kw):
+        return obs.q
+    sim.execute.side_effect = stalled
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008],grip=.5)")
+    with pytest.raises(RuntimeError, match="Gripper target not verified"):
+        sim.run()
+    sim.execute.assert_called_once()
+
+
+def test_piper_arc_and_speed():
+    from bimanual_vla.rua import piper_operations as ops
+    from bimanual_vla.deployment.servo import ServoConfig
+    plan = ops.arc_plan(Q, [0,0,0], 3, "z", lambda: None, Mock())
+    assert planner.matches_pose(piper_path.tcp(plan.route[-1]), plan.goal)
+    with pytest.raises(ValueError):
+        ops.arc_plan(Q, [0,0,0], 90, "z", lambda: None, Mock())
+    token = piper_path.TCP_SPEED.set(.05)
+    try:
+        cfg = ServoConfig(hz=100, max_velocity=1.2, max_acceleration=8, max_jerk=60)
+        commands = piper_path.checked_commands(plan.route, .6, False, cfg, piper_path.joint_limits(), lambda: None)
+        xyz = np.array([piper_path.tcp(q)[:3,3] for q in [Q]+[q for _,q in commands]])
+        assert np.linalg.norm(np.diff(xyz,axis=0),axis=1).max()*cfg.hz <= .05
+    finally:
+        piper_path.TCP_SPEED.reset(token)
+
+
+def test_guard_wide_bowl_before_descent(monkeypatch):
+    from bimanual_vla.rua import piper_operations as ops, piper_grasp
+    rim = piper_grasp.Rim(np.array([.08,-.37]), .055, .05, np.zeros(3), 0.)
+    rims = [(client.Target("black bowl","pick"), rim)]
+    monkeypatch.setattr(piper_path,"tcp",lambda q: ops.pose(q[:3],(90,0,0)))
+    route = np.tile([.08,-.37,.085,0.,0.,0.,.0006], (2,1))
+    route[1,2] = .031
+    with pytest.raises(ValueError, match="bowl entry"):
+        ops.check_entry(route,rims)
+    route[:,6] = .045
+    with pytest.raises(ValueError, match="bowl entry"):
+        ops.check_entry(route,rims)
+    route[:,0] += .052
+    ops.check_entry(route,rims)
+    ops.check_entry(route[::-1],rims)
+
+
+@pytest.mark.parametrize("follows", [True,False])
+def test_pickup_through_worker(sim, monkeypatch, follows, bowl_masks):
+    from rua_harness.robot import results as rr
+    start = piper_path.tcp(Q)
+    center = start[:3, 3] - [0,0,.06]
+    def measure(self, target, **kwargs):
+        xyz = center
+        if follows and self.q[6] < .012:
+            xyz = piper_path.tcp(self.q)[:3,3]
+        return rr.Thing(1, "test", True, center_xyz=tuple(xyz), size=(.03,.01,.03))
+    monkeypatch.setattr(Vision, "measure", measure)
+    step = "print(robot.pickup_step(p['id']))"
+    cells = ["a=robot.state().right; p=robot.pickup_plan('test',np.array(a.at)-[0,0,.06],a.angles,"
+             "opening=.5,gap=.01); print(p)", step,step,step,step,
+             "print(robot.pickup_verify(True,'visible change'))"]
+    if follows:
+        cells.append(step)
+    sim.replies.side_effect = [reply(code) for code in cells]+[reply(status="stuck")]
+    sim.run()
+    text = str(sim.notify.call_args_list)
+    assert "Traceback" not in text, text[-2100:]
+    assert ("'holding': True" if follows else "Target stayed behind") in text
+    assert sim.execute.call_count == (5 if follows else 4)
+
+
+def test_ambiguity_blocks_until_refined(sim, monkeypatch):
+    from rua_harness.robot import results as rr
+    a = rr.Thing(1,"test",True,center_xyz=(.1,.2,.3))
+    b = rr.Thing(2,"test",True,center_xyz=(.2,.2,.3))
+    monkeypatch.setattr(Vision, "instances", lambda *a_: [a,b])
+    monkeypatch.setattr(Vision, "measure", lambda *args, **kw: b)
+    def locate(views, targets, measure):
+        ambiguity = ["test: multiple matches"] if targets[0].text == "test" else []
+        return SimpleNamespace(issues=ambiguity, hint="test")
+    monkeypatch.setattr(autonomy.segmentation, "locate", locate)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"),
+                               reply("robot.refine_target('test',0,'blue test')"),
+                               reply("robot.refine_target('test',1,'blue test')"),
+                               reply("robot.goto('right',by=[0,0,.008])"),reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert "uniquely match" in str(sim.notify.call_args_list)
+
+
+def test_width_drift_and_release(monkeypatch):
+    from bimanual_vla.rua import piper_pickup, piper_feedback
+    s = Mock()
+    s.obs.q = np.array(Q)
+    pick = piper_pickup.Pickup(s)
+    pick.holding, pick.label, pick.held_width = True, "sample", .02
+    pick.offset = np.zeros(3)
+    obj = s.vision.measure.return_value
+    obj.center_xyz = piper_path.tcp(Q)[:3,3]
+    pick.check_carry()
+    token = piper_feedback.CARRIED_WIDTH.set(.02)
+    try:
+        piper_feedback.check_carry_width(Q)
+        with pytest.raises(RuntimeError,match="slip"):
+            piper_feedback.check_carry_width([*Q[:6],.021])
+    finally:
+        piper_feedback.CARRIED_WIDTH.reset(token)
+    s.obs.q[6] += .02
+    pick.jaw_changed(.02)
+    assert pick.result == "check_release" and pick.holding is None
+    s.obs.q[0] += .10
+    pick.check_release()
+    assert pick.result == "released" and pick.holding is False
+    s.vision.perception.return_value.released.assert_called_once()
+
+
+def test_bowl_alternate_site_and_no_replay(monkeypatch):
+    from bimanual_vla.rua import piper_grasp, piper_pickup
+    from rua_harness.kernel.host import CallFailed
+    s = Mock()
+    rim = piper_grasp.Rim(np.array([.08,-.37]), .055, .05, np.zeros(3), 0., (1.57,))
+    s.det.rims = [(client.Target("bowl","pick"), rim)]
+    pick = piper_pickup.Pickup(s)
+    pick._plan = Mock(side_effect=[planner.NoSolution("IK"), {"id":"ok"}])
+    assert pick.rim("bowl", opening=.65,gap=.005,under=.006,inset=.003,
+                    lift=.06,pitch=90,dry_run=True) == {"id":"ok"}
+    assert pick._plan.call_count == 2
+    a,b = (call.args[1] for call in pick._plan.call_args_list)
+    assert np.linalg.norm(a[:3,3]-b[:3,3]) > .04
+    with pytest.raises(CallFailed):
+        pick.step("invalid")
+    s.goto.assert_not_called()
+
+
+def test_invalid_combined_motion_no_jaw(sim):
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.4],grip=.6)"),reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
+
+def test_pickup_abort_cannot_clear_pending_release():
+    from bimanual_vla.rua import piper_pickup
+    from rua_harness.kernel.host import CallFailed
+    session = Mock()
+    session.obs.q, session.seq = Q, 1
+    pick = piper_pickup.Pickup(session)
+    pick.plan_id, pick.stages = "old", [("open", .03)]
+    assert pick.abort("cancel")["id"] is None
+    with pytest.raises(CallFailed):
+        pick.step("old")
+    pick.result = "check_release"
+    with pytest.raises(CallFailed, match="pending"):
+        pick.abort("cancel")
+    assert pick.result == "check_release"
+    session.gripper.assert_not_called()
+
+
+def test_home_requires_empty_hand_and_explicit_request(sim):
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"),
+                               reply("robot.home('right',dry_run=False)"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_called_once()
+    assert "Confirm the hand is empty" in str(sim.notify.call_args_list)
+
+
+def test_no_blind_carry_or_release(monkeypatch):
+    from bimanual_vla.rua import piper_pickup
+    session = Mock()
+    session.obs.q = Q
+    session.vision.measure.return_value.found = False
+    pick = piper_pickup.Pickup(session)
+    pick.holding, pick.label, pick.held_width = True, "bowl", .020
+    with pytest.raises(RuntimeError, match="carried object"):
+        pick.check_carry()
+    assert pick.holding is None
+    pick.result = "check_release"
+    pick.release_pose = np.eye(4)
+    with pytest.raises(RuntimeError, match="verify release"):
+        pick.check_release()

@@ -21,7 +21,7 @@ from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
-from .piper_feedback import MotionFeedback, FAST, DRIVERS, nearest_pose
+from .piper_feedback import MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -842,6 +842,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                       jaw_time=getattr(reader, "jaw_time", None),
                                       depth=completed, feedback_time=reader.joint_time)
                     check_limits(actual, limits, measured=startup, phase="Motion feedback")
+                    check_carry_width(actual)
                     check_inward(actual, previous_actual, "Motion feedback")
                     previous_actual = actual
                     history.append((time.monotonic(), actual))
@@ -941,6 +942,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                   torque_nm=_torque(frames), feedback_time=reader.joint_time,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits)
+                check_carry_width(final)
                 check_inward(final, previous_actual, "Settling")
                 previous_actual = final
                 if grip:

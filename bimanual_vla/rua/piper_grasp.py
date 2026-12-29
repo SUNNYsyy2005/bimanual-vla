@@ -37,6 +37,7 @@ class Rim:
     top: float
     plane: np.ndarray
     angle: float
+    alternatives: tuple = ()
 
     def hint(self):
         point = self.center + self.radius*np.array([np.cos(self.angle), np.sin(self.angle)])
@@ -106,7 +107,16 @@ def estimate(views, label, mask):
     scores = [np.count_nonzero(np.linalg.norm(band[:, :2]-s, axis=1)<.012) for s in sites]
     if max(scores) < 8:
         return None
-    return Rim(center, radius, top, plane, angles[np.argmax(scores)])
+    # Prefer visible arcs facing the fixed base. Keep separated alternatives
+    # for IK failures rather than guessing an unobserved point on the circle.
+    candidates = sorted((i for i, score in enumerate(scores) if score >= 8),
+                        key=lambda i: (np.linalg.norm(sites[i]), -scores[i]))
+    choices = []
+    for i in candidates:
+        if all(min(abs(i-j), 24-abs(i-j)) >= 3 for j in choices):
+            choices.append(i)
+    return Rim(center, radius, top, plane, angles[choices[0]],
+               tuple(angles[i] for i in choices[1:]))
 
 
 def circle(xy):

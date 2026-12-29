@@ -9,7 +9,7 @@ from rua_harness.runtime.conversation import Conversation
 from rua_harness.runtime.episode import Episode, Settings
 from rua_harness.runtime.llm import Reply
 
-from . import autonomy, client
+from . import autonomy, client, piper_tools
 from .piper_session import MASK_USAGE, PiperSession, SYSTEM
 
 
@@ -149,6 +149,9 @@ class PiperEpisode(Episode):
         if not re.search(r"landlock ABI [1-9]\d*: files limited", note) or not re.search(
                 r"seccomp: [1-9]\d* instructions", note):
             raise RuntimeError("Worker isolation unavailable. No model code was run.")
+        setup = self.kernel.run(piper_tools.BOOTSTRAP)
+        if setup.error or setup.stopped or setup.calls or setup.restarted:
+            raise RuntimeError(f"Piper tool initialization failed: {setup.error}")
         text, self.used = session.card(cfg)
         # Let a fresh camera pair replace the opening images while keeping the task text.
         self.conv.user(text, [self._keep(self.conv.picture(img, name, kind=name))
@@ -215,6 +218,8 @@ class PiperEpisode(Episode):
         s = self.session
         if self.finish and self.finish["status"] == "completed":
             s.stop.check()
+            if s.pickup.stages or s.pickup.result == "check_release" or s.det.issues:
+                raise RuntimeError("Cannot confirm completion with pending pickup or release checks.")
             if s.endpoint_misses:
                 raise RuntimeError("Cannot confirm completion with an unverified goto endpoint.")
             s.observe()

@@ -9,7 +9,7 @@ from rua_harness.vision.rgbd import DepthScene, DepthView, spot
 from rua_harness.vision.sam3_client import Segment
 
 from . import planning, rgbd, segmentation
-from .piper_path import scalar, vector
+from .piper_path import scalar, vector, tcp
 
 CAMS = {"head": "Overhead", "right_wrist": "Right wrist"}
 
@@ -171,13 +171,26 @@ class Vision:
         if self.scene is None:
             self.scene = PiperScene()
             self.scene.aligned = self.views
-            self.scene.bind(self.depth_views)
+            self.scene.bind(self.depth_views, hands={"right": lambda: tcp(self.q)} if self.q is not None else {})
         return self.scene
 
     def close(self):
         if self.scene is not None:
             self.scene.close()
             self.scene = None
+
+    def depth(self, cam):
+        return self.depth_views([_camera_name(cam)])[cam].depth.copy()
+
+    def instances(self, text, cam):
+        scene = self.perception()
+        view = self.depth_views([_camera_name(cam)])[cam]
+        candidates = DepthScene._instances(scene, view, scene.segment(view, text=text))
+        results = []
+        for c in candidates:
+            mask = scene.register(view, c.pixels, text, c.score, {"text": text})
+            results.append(scene._from_candidates([c], text, text=text, masks={cam: mask}))
+        return results
 
     def things(self):
         return rr.ThingList(self.scene.things() if self.scene else [])

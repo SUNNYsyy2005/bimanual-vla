@@ -14,6 +14,9 @@ from rua_harness.runtime.session import Session
 from bimanual_vla.deployment.client import RuntimeHardwareFault
 
 from . import autonomy, client, piper_path as path, rgbd, right_arm as arm, segmentation
+from . import piper_operations as ops, piper_tools
+from .piper_pickup import Pickup
+from .piper_feedback import CARRIED_WIDTH
 from . import motion_log, piper_planner as planner
 from .piper_vision import CAMS, Vision, _robot_pixels
 from .planning import CurrentPoseBlocked
@@ -52,7 +55,7 @@ A checked waypoint is a proposal only. Review any changed orientation before sel
 Use explicit roll to lock finger orientation. With open fingers and near-vertical pitch, a half turn
 can be equivalent. After closing, keep the chosen heading. Alternatives require a new explicit goal.
 robot.wait(n) observes again after n intervals of 40 ms (1..200). No contact overrides. Never command the left arm.
-No automatic homing. robot.home('right') can only propose a return to the starting TCP.
+Home defaults to preview. Never home while carrying.
 Set dry_run=False for real movement. Each leg is limited to 0.20 m and 45 degrees.
 Absolute auto goals may use checked legs to the same pose. robot.gripper('right', opening=value)
 moves separately, 0 closed to 1 open ({arm.GRIPPER_MAX_M*1000:g} mm). Do not assume holding. Never force through resistance.
@@ -60,6 +63,9 @@ For a bowl wider than the jaw, never close over its center. Use a depth-supporte
 straddle one wall with the fingers and inspect both views. A landmark is not a TCP target.
 Use at most one real movement per reply. Inspect new images and feedback before the next action.
 Never repeat ineffective moves. Call finish immediately if already done or unsafe. No prose-only plans."""
+
+
+SYSTEM += piper_tools.GUIDE
 
 
 class PiperSession(Session):
@@ -90,6 +96,7 @@ class PiperSession(Session):
         self.replans = 0
         self.recent = deque(maxlen=8)
         self.perception = True
+        self.pickup = Pickup(self)
 
     @property
     def instruction(self):
@@ -176,6 +183,9 @@ class PiperSession(Session):
         self.det = segmentation.locate(new.scene, self.targets, self.vision.measure)
         self.notify((f"Fast-RUA · {self.count} verified{warning}\n{self.det.hint}", self.det))
         if self.det.issues:
+            if all(i.endswith(": multiple matches") for i in self.det.issues) and not self.moved:
+                self.det.hint += "\nAmbiguous target. Use instances and refine_target before any movement."
+                return
             if getattr(self.det, "retryable", False):
                 raise rgbd.TargetDepthError("; ".join(self.det.issues))
             raise ValueError("; ".join(self.det.issues))
@@ -184,7 +194,7 @@ class PiperSession(Session):
     def card(self, settings):
         depth = ("Live depth monitored per segment." if self.collision_check else
                  "No live environment collision monitoring. Do not assume a clear workspace.")
-        return f"{self.instruction}\n{depth}\n{self.status_text()}\n{self.det.hint}\n{self.joint_hint()}", {}
+        return f"{self.instruction}\n{piper_tools.experience(self.instruction)}\n{depth}\n{self.status_text()}\n{self.det.hint}\n{self.joint_hint()}", {}
 
     def joint_hint(self):
         low, high = path.joint_limits().T
@@ -233,16 +243,18 @@ class PiperSession(Session):
         opening = q[6]/arm.GRIPPER_MAX_M
         state = rr.ArmStatus("right", tuple(pose[:3, 3]), angles_of(pose[:3, :3]), opening,
                              opening if self.memory.grip_goal is None else self.memory.grip_goal,
-                             None, tuple(q[:6]), float(np.linalg.norm(pose[:3, 3]-self.start[:3, 3])),
+                             self.pickup.holding, tuple(q[:6]), float(np.linalg.norm(pose[:3, 3]-self.start[:3, 3])),
                              np.degrees(np.linalg.norm(Rotation.from_matrix(
                                  self.start[:3, :3].T @ pose[:3, :3]).as_rotvec())), point="TCP")
         return rr.Status(self.count, self.step_limit, {"right": state})
 
     def status_text(self):
         state = self.state().right
+        holding = "unknown" if state.holding is None else str(state.holding)
+        pickup = self.pickup.status() if self.pickup.label else ""
         return (f"right TCP (m) {np.round(state.at, 5).tolist()}, absolute pitch/yaw/roll (deg) "
                 f"{state.angles}, measured gripper opening {self.obs.q[6]*1000:.2f} mm "
-                f"({state.gripper:.3f}), holding unknown. {self.last_feedback}")
+                f"({state.gripper:.3f}), holding {holding}. {self.last_feedback} {pickup}")
 
     def track_approach(self, goal):
         """Compare repeated absolute goals across replies using observed TCP positions."""
@@ -318,21 +330,91 @@ class PiperSession(Session):
             raise CallFailed("RobotError", "Fresh frames acquired. Find the target again or measure by name.")
         return self.vision.measure(target, cams=cams)
 
+    def refine_target(self, label, index, description):
+        if (self.moved or self.pickup.stages or self.pickup.holding or
+                f"{label}: multiple matches" not in self.det.issues):
+            raise CallFailed("NotExecuted", "Refine only an ambiguous target before motion.")
+        if not isinstance(description, str) or not 1 <= len(description.strip()) <= 80:
+            raise ValueError("Expected a specific target description")
+        matches = self.vision.instances(label, "head")
+        if type(index) is not int or not 0 <= index < len(matches):
+            raise ValueError("Choose a current head instance by zero-based index")
+        selected = matches[index]
+        unique = self.vision.measure(description, cams="head")
+        if not unique.found or unique.center_xyz is None:
+            raise CallFailed("NotExecuted", "Refined description must identify a single object")
+        distances = np.array([np.linalg.norm(np.subtract(m.center_xyz, unique.center_xyz)) for m in matches])
+        if distances[index] > .008 or np.count_nonzero(distances < .02) != 1:
+            raise CallFailed("NotExecuted", "Description does not uniquely match the selected object")
+        if ("bowl" in label.lower() or "碗" in label) and not (
+                "bowl" in description.lower() or "碗" in description):
+            raise ValueError("Keep the bowl type in the refined description")
+        targets = [replace(t, text=description) if t.text == label else t for t in self.targets]
+        if len({t.text for t in targets}) != len(targets):
+            raise ValueError("Target already assigned")
+        self.refresh_reason = "Target refined. Review the identified object before moving."
+        original = self.targets
+        self.targets = targets
+        try:
+            self._locate(self.obs)
+        except Exception:
+            self.targets = original
+            self.fault = "Could not confirm refined target."
+            raise
+        return selected.center_xyz, self.det.hint
+
     def dispatch(self, name, args, kwargs):
         if self.over:
             raise Stop(self.over_text())
-        if name in ("goto", "gripper", "home"):
+        if name in ("pickup_status", "pickup_abort", "depth", "instances"):
+            calls = {"pickup_status": self.pickup.status, "pickup_abort": self.pickup.abort,
+                     "depth": self.vision.depth, "instances": self.vision.instances}
+            return calls[name](*args, **kwargs)
+        if name == "refine_target":
+            return self.refine_target(*args, **kwargs)
+        if self.pickup.result == "check_release" and name == "gripper":
+            raise CallFailed("NotExecuted", "Verify release by a short withdrawal before another jaw action.")
+        if self.det.issues and name in ("pickup_plan", "rim_pick", "pickup_step", "pickup_verify",
+                                       "goto", "arc", "gripper", "home"):
+            raise CallFailed("NotExecuted", "Resolve ambiguous targets first")
+        if name in ("pickup_plan", "rim_pick"):
+            try:
+                request = self.pickup.plan if name == "pickup_plan" else self.pickup.rim
+                return request(*args, **kwargs)
+            except (RuntimeHardwareFault, CurrentPoseBlocked):
+                raise
+            except (ValueError, CallFailed) as exc:
+                self.rejected_preview = str(exc)
+                raise CallFailed("NotExecuted", str(exc)) from exc
+        if name in ("goto", "gripper", "home", "arc", "pickup_step", "pickup_verify"):
             if self.refresh_reason:
                 raise CallFailed("NotExecuted", "New images arrived. Review them before requesting motion.")
             if self.rejected_preview and not (name == "goto" and kwargs.get("dry_run") is True):
                 raise CallFailed("NotExecuted", "Review the rejected preflight before requesting motion.")
             try:
-                if not args or args[0] != "right":
-                    raise ValueError("Only the configured right arm is available")
                 if self.moved:
                     raise ValueError("Only one motion per reply")
-                if name == "goto":
-                    return self.goto(*args, **kwargs)
+                if name in ("pickup_step", "pickup_verify"):
+                    if self.endpoint_misses:
+                        raise CallFailed("NotExecuted", "Unverified endpoint. Discard plan.")
+                    if name == "pickup_step":
+                        return self.pickup.step(*args, **kwargs)
+                    return self.pickup.verify(*args, **kwargs)
+                if not args or args[0] != "right":
+                    raise ValueError("Only the configured right arm is available")
+                if self.pickup.stages and kwargs.get("dry_run") is not True:
+                    raise CallFailed("NotExecuted", "Use pickup_step or abort the active plan.")
+                if name in ("goto", "arc"):
+                    speed = kwargs.pop("speed", None)
+                    if speed is not None:
+                        speed = ops.bounded(speed, .01, .25, "TCP speed")
+                    token = path.TCP_SPEED.set(speed)
+                    try:
+                        if name == "arc":
+                            return self.arc(*args, **kwargs)
+                        return self.goto(*args, **kwargs)
+                    finally:
+                        path.TCP_SPEED.reset(token)
                 if name == "home":
                     return self.home(*args, **kwargs)
                 if self.endpoint_misses:
@@ -360,7 +442,24 @@ class PiperSession(Session):
             raise CallFailed("RobotError", f"Unavailable on Piper: {name}")
         return methods[name](*args, **kwargs)
 
-    def home(self, side):
+    def arc(self, side, center, angle, *, axis="z", dry_run=True):
+        if type(dry_run) is not bool:
+            raise ValueError("Expected boolean dry_run")
+        try:
+            plan = ops.arc_plan(self.obs.q, center, angle, axis, self.stop.check, self.check_route)
+            ops.check_entry(plan.route, getattr(self.det, "rims", ()), self.pickup.holding)
+        except (ValueError, planner.NoSolution) as exc:
+            self.rejected_preview = str(exc)
+            raise CallFailed("NotExecuted", str(exc)) from exc
+        if not dry_run:
+            self.retimed = self.origin_refreshed = False
+            self.execute(plan.route, True)
+            self.memory.verified(angles_of(plan.goal[:3, :3]), plan)
+        finish = path.tcp(plan.route[-1] if dry_run else self.obs.q)
+        return dict(reached=True, dry_run=dry_run, xyz=finish[:3,3].tolist(),
+                    angles=angles_of(finish[:3,:3]), path="arc")
+
+    def home(self, side, *, dry_run=True):
         """Do not turn a simulator reset into an unreviewed live joint reset."""
         pitch, yaw, roll = angles_of(self.start[:3, :3])
         xyz = self.start[:3, 3].round(6).tolist()
@@ -369,6 +468,10 @@ class PiperSession(Session):
             return rr.Homing({side: (current.home_dist_m*1000, current.home_turn_deg)},
                              steps_left=self.step_limit-self.count, notes=["Already at the starting TCP."])
         move = self.goto(side, xyz, pitch=pitch, yaw=yaw, roll=roll, dry_run=True)
+        if move.reached and dry_run is False:
+            if self.pickup.holding is not False or self.endpoint_misses:
+                raise CallFailed("NotExecuted", "Confirm the hand is empty before homing.")
+            return self.goto(side, xyz, pitch=pitch, yaw=yaw, roll=roll, gentle=True)
         if move.reached:
             self.checked_option = f"xyz={xyz}, pitch={pitch}, yaw={yaw}, roll={roll}"
             self.rejected_preview = "Return to starting TCP proposed only. No automatic homing."
@@ -389,10 +492,21 @@ class PiperSession(Session):
     def goto(self, side, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
              path="auto", dry_run=False, contact=False, gentle=False):
         from . import piper_path as motion
-        if (contact is not False or grip is not None or path not in ("auto", "line", "swing")
+        if (contact is not False or path not in ("auto", "line", "swing")
                 or type(gentle) is not bool or type(dry_run) is not bool):
             raise ValueError("Use auto, line or swing, separate gripper, no contact override")
-        pose = motion.tcp(self.obs.q)
+        q = self.obs.q
+        opening = None
+        if grip is not None:
+            fraction = 1. if grip == "open" else ops.bounded(grip, 0, 1, "opening")
+            width = fraction * arm.GRIPPER_MAX_M
+            if width < q[6] - .0001 or self.pickup.holding or self.endpoint_misses:
+                raise CallFailed("NotExecuted", "Only pre-opening is supported. Use a separate gripper command.")
+            if width > q[6] + .0001:
+                opening = motion.grip(q, fraction)
+                self.check_route(opening)
+                q = opening[-1]
+        pose = motion.tcp(q)
         if xyz is not None:
             pose[:3, 3] = motion.vector(xyz)
         if by is not None:
@@ -402,8 +516,10 @@ class PiperSession(Session):
         allow_flip = roll is None and (yaw is not None or pitch is not None)
         try:
             # Live depth monitoring is an execution setting, independent of IK and path selection.
-            legs = planner.plan_goal(self.obs.q, pose, path, self.stop.check, self.check_route,
+            legs = planner.plan_goal(q, pose, path, self.stop.check, self.check_route,
                                      self.start_q, absolute=by is None, allow_flip=allow_flip)
+            for leg in legs:
+                ops.check_entry(leg.route, getattr(self.det, "rims", ()), self.pickup.holding)
             result = legs[-1]
             route = result.route
             if len(legs) > 1:
@@ -416,7 +532,7 @@ class PiperSession(Session):
             raise
         except (ValueError, RuntimeError) as exc:
             recoverable = isinstance(exc, (motion.GoalLimit, planner.NoSolution, planner.ClearanceError))
-            if (dry_run or recoverable) and not self.stop.is_set():
+            if (dry_run or recoverable or isinstance(exc, ops.UnsafeEntry)) and not self.stop.is_set():
                 reason = str(exc)
                 alternatives = []
                 # A cell can preview approach, grasp and placement in one batch.
@@ -455,6 +571,12 @@ class PiperSession(Session):
                                actual.at, actual.angles, path=path, dry_run=True, notes=[reason], alternatives=alternatives,
                                steps_left=self.step_limit-self.count)
             raise
+        if not dry_run and opening is not None:
+            self.gripper(side, fraction)
+            if self.over or self.refresh_reason or self.obs.q[6] < width-arm.JAW_TOLERANCE_M:
+                raise CallFailed("NotExecuted", "Opening changed the observation. Replan remaining motion.")
+            # Rebuild from the measured opening. The first preview used a hypothetical jaw.
+            return self.goto(side, xyz, by=by, pitch=pitch, yaw=yaw, roll=roll, path=path, gentle=gentle)
         if not dry_run:
             waypoint = (path == "auto" and not self.endpoint_misses
                         and np.array_equal(route, self.waypoint_route)
@@ -501,12 +623,13 @@ class PiperSession(Session):
             raise path.BelowResolution("Small closing reversal within tolerance. Holding unknown.")
         self.check_route(route)
         self.execute(route, False)
+        self.pickup.jaw_changed(travel)
         self.last_jaw_direction = np.sign(travel)
         self.memory.grip_goal = float(route[-1, 6]/arm.GRIPPER_MAX_M)
         self.last_feedback = (f"Jaw target {route[-1,6]*1000:.2f} mm, measured {self.obs.q[6]*1000:.2f} mm, "
                               f"error {abs(route[-1,6]-self.obs.q[6])*1000:.2f} mm. "
                               "Holding unknown. Verify grasp or release in both views.")
-        return rr.Grip(side, self.state().right.gripper, self.obs.q[6], None, steps=1,
+        return rr.Grip(side, self.state().right.gripper, self.obs.q[6], self.pickup.holding, steps=1,
                        goal=self.memory.grip_goal, steps_left=self.step_limit-self.count,
                        notes=[self.last_feedback])
 
@@ -534,10 +657,48 @@ class PiperSession(Session):
             previous = current
         raise RuntimeError(f"Scene still changing after {SCENE_WAIT_S:g} s. {reason}")
 
+    def _review_entry(self, route, updated, rims):
+        bowls = [t for t in self.targets if t.role != "place"
+                 and ("bowl" in t.text.lower() or "碗" in t.text)]
+        if not bowls:
+            return
+        poses = [path.tcp(q) for q in route]
+        vertices = planner.finger_vertices(route[0, 6])
+        bottoms = [p[2, 3] + (vertices @ p[2, :3]).min() for p in poses]
+        if min(bottoms) >= bottoms[0] - .0001:
+            return
+        for target in bowls:
+            rim = dict(rims).get(target)
+            if rim is None:
+                raise CallFailed("NotExecuted", "Uncertain bowl rim. Reobserve before descending.")
+            if rim.radius*2 <= arm.GRIPPER_MAX_M or not any(
+                    z <= rim.top+.006 and np.linalg.norm(p[:2, 3]-rim.center) <= rim.radius+.02
+                    for p, z in zip(poses, bottoms)):
+                continue
+            vision = Vision(updated.scene, self.seq+1, self.attach, updated.q)
+            try:
+                fresh = segmentation.locate(updated.scene, [target], vision.measure)
+            finally:
+                vision.close()
+            new = dict(fresh.rims).get(target)
+            if fresh.issues or new is None or max(abs(new.top-rim.top), abs(new.radius-rim.radius),
+                                                 np.linalg.norm(new.center-rim.center)) > .008:
+                self.refresh_reason = "Bowl rim changed before descent. Replan from fresh views."
+                self._install_observation(updated, looking=True)
+                raise CallFailed("NotExecuted", self.refresh_reason)
+            try:
+                ops.check_entry(route, fresh.rims)
+            except ValueError as exc:
+                raise CallFailed("NotExecuted", str(exc)) from exc
+
     def _review_close(self, updated):
         bowls = [t for t in self.targets if t.role != "place" and
                  ("bowl" in t.text.lower() or "碗" in t.text)]
-        if len(bowls) != 1 or any(t.role == "pick" and t not in bowls for t in self.targets):
+        if self.pickup.stages:
+            bowls = [t for t in bowls if t.text == self.pickup.label]
+        elif bowls and (len(bowls) != 1 or any(t.role == "pick" and t not in bowls for t in self.targets)):
+            raise CallFailed("NotExecuted", "Use a named pickup plan to select the intended object.")
+        if not bowls:
             return
         old = dict(getattr(self.det, "rims", ())).get(bowls[0])
         vision = Vision(updated.scene, self.seq+1, self.attach, updated.q)
@@ -597,6 +758,22 @@ class PiperSession(Session):
         self.notify((f"Executing goal {self.count+1} · {len(route)-1} path segments · {monitor}{warning}", None))
         checked = updated if np.array_equal(updated.q, self.obs.q) else replace(self.obs, scene=updated.scene)
         grip = route[-1, 6] != route[0, 6]
+        if self.pickup.holding and not grip:
+            self.pickup.check_carry()
+            gentle = True
+        if self.pickup.holding and grip and route[-1, 6]-route[0, 6] <= .002:
+            raise CallFailed("NotExecuted", "Do not squeeze a held object. Release by opening over 2 mm.")
+        if self.pickup.result == "check_release":
+            gentle = True
+            start = self.pickup.release_pose
+            delta = np.array([path.tcp(q)[:3, 3]-start[:3, 3] for q in route])
+            if grip or np.max(np.linalg.norm(delta, axis=1)) > .04 or delta[:,2].min() < -.001:
+                raise CallFailed("NotExecuted", "Withdraw gently 15-40 mm to verify release first.")
+        if not grip:
+            rims = getattr(self.det, "rims", ())
+            ops.check_entry(route, rims, self.pickup.holding)
+            if not self.pickup.holding and self.pickup.result != "check_release":
+                self._review_entry(route, updated, rims)
         if grip:
             motion_log.pictures(updated.scene, "before")
             if route[-1, 6] < route[0, 6]:
@@ -605,7 +782,12 @@ class PiperSession(Session):
         settled_miss = False
         held = None
         try:
-            final = arm.execute_route(checked, route, self.live, self.stop, gentle, **options)
+            width = self.pickup.held_width if self.pickup.holding and not grip else None
+            token = CARRIED_WIDTH.set(width)
+            try:
+                final = arm.execute_route(checked, route, self.live, self.stop, gentle, **options)
+            finally:
+                CARRIED_WIDTH.reset(token)
         except arm.StartDrift as exc:
             if grip or self.origin_refreshed or self.refresh_reason:
                 raise
@@ -687,6 +869,9 @@ class PiperSession(Session):
                 waypoint = False
             if not waypoint:
                 self._unverified_endpoint(exc)
+        if not grip:
+            self.pickup.check_carry()
+            self.pickup.check_release()
         if intermediate:
             self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
             motion_log.record("leg_verified", actual=actual)
