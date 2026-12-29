@@ -243,6 +243,7 @@ class JointTracking:
 
     def __init__(self, start):
         self.history = deque(maxlen=8)
+        self.adaptive = None
         self.previous = np.asarray(start[:6]).copy()
         self.last_stamp = None
         self.blocked = 0
@@ -312,7 +313,11 @@ class JointTracking:
         residual = abs(aligned[:6] - actual[:6])
         # A plausible older pose must not authorize movement in the wrong direction.
         reversing = ((abs(error) > TRACKING_RAD) & (progress < -MIN_PROGRESS_RAD)).any()
-        too_far = upcoming is not None and np.max(abs(upcoming[:6]-actual[:6])) > MAX_LEAD_RAD
+        lead = np.max(abs(upcoming[:6]-actual[:6])) if upcoming is not None else 0.
+        too_far = lead > MAX_LEAD_RAD
+        if self.adaptive is not None and upcoming is not None and not self.blocked:
+            self.adaptive.observe(stamp - aligned_at, float(lead),
+                                  float(np.max(abs(upcoming[:6] - last[:6]))))
         if self.blocked:
             # Track each initially lagging axis against the unchanged last command.
             axes = self.initial_error > TRACKING_RAD
@@ -642,11 +647,17 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         check_limits(point, limits, phase=f"Waypoint {i}")
     grip = path[-1, 6] != path[0, 6]
     config = None if grip else piper_path.servo_settings()
-    speed = None if grip else effective_speed({"right": driver}, config.max_velocity,
-                                               speed_pct=DEFAULT_INFERENCE_SPEED_PCT)
     if not grip:
-        speed = piper_servo.tracking_speed(speed, config, MAX_LEAD_RAD, MAX_LAG_S, gentle=gentle)
-        motion_log.record("profile", speed=speed, hz=config.hz, gentle=gentle)
+        requested = effective_speed({"right": driver}, config.max_velocity,
+                                    speed_pct=DEFAULT_INFERENCE_SPEED_PCT)
+        adaptive = getattr(vars(stop).get("writer"), "adaptive", None)
+        select_speed = (adaptive.select if isinstance(adaptive, piper_servo.AdaptiveSpeed)
+                        else piper_servo.tracking_speed)
+
+        def next_speed():
+            selected = select_speed(requested, config, MAX_LEAD_RAD, MAX_LAG_S, gentle=gentle)
+            motion_log.record("profile", speed=selected, hz=config.hz, gentle=gentle)
+            return selected
     # SDK startup/limit queries can increment tx. From here through a drift
     # refresh no other transmissions are expected.
     origin_tx = tx_count(name) if not grip and vars(stop).get("writer") is not None else None
@@ -681,12 +692,14 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
             piper_path.preview(path, stop.check)
     # Check the full duration before sending. Monitored segments are retimed
     # from actual feedback at each subsequent boundary.
+    speed = None if grip else next_speed()
     if not collision_check:
         commands = piper_path.checked_commands(path, speed, gentle, config, limits, stop.check,
                                               driver_limits=driver_limits)
         return _send_segment(obs, path, driver, live, stop, start, commands, config,
                              collision_check=False, origin_tx=origin_tx)
     piper_path.check_duration(path, speed, gentle, config)
+    ticks = 0
     for i in range(1, len(path)):
         stop.check()
         if binding() != obs.binding or driver.GetCanName() != name:
@@ -696,8 +709,14 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         fixed = slice(0, 6) if grip else slice(6, 7)
         segment[1, fixed] = start[fixed]
         try:
+            if not grip and i > 1:
+                speed = next_speed()
             commands = piper_path.checked_commands(segment, speed, gentle, config, limits, stop.check,
                                                   driver_limits=driver_limits if i == 1 else None)
+            if not grip:
+                ticks += len(commands)
+                if ticks > 60 * config.hz:
+                    raise ValueError("Retimed trajectory duration exceeds 60 s")
             start = _send_segment(obs, segment, driver, live, stop, start,
                                   commands, config, first=i == 1, planned=path[i],
                                   intermediate=i < len(path)-1, origin_tx=origin_tx if i == 1 else None)
@@ -933,6 +952,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             clock = piper_servo.ServoClock(period, time.monotonic)
             tracking = None if grip else JointTracking(start)
             writer = vars(stop).get("writer")
+            adaptive = getattr(writer, "adaptive", None)
+            if not grip and isinstance(adaptive, piper_servo.AdaptiveSpeed):
+                tracking.adaptive = adaptive
             # Never infer a grasp command from encoder position or reapply
             # force across a gap. Only maintain an exactly verified opening.
             jaw_hold = (writer.jaw if writer is not None and not grip else None)

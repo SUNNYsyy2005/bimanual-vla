@@ -1997,6 +1997,9 @@ def test_episode_writer_reuse_and_stationary_grip(monkeypatch, tmp_path):
     assert log.with_suffix(".0.jpg").stat().st_mode & 0o777 == 0o600
     records = list(map(json.loads, log.read_text().splitlines()))
     assert sum(r["stage"] == "tick" for r in records) > 64
+    profiles = [r for r in records if r["stage"] == "adaptive_speed"]
+    assert len(profiles) == 1 and profiles[0]["selected"] == .3
+    assert writer.adaptive.peak_lead > 0
     summary = motion_log.replay(records)
     assert summary["published"] == driver.JointCtrl.call_count
     assert summary["segments"] == 2 and summary["holds"] == 0
@@ -2023,6 +2026,62 @@ def test_rua_profile_avoids_stop_start_with_delayed_feedback(lag):
             assert tracking.ready(actual, issued[-1], clock, "test", ref)
         issued.append(ref)
     np.testing.assert_allclose(issued[-1], end)
+
+
+@pytest.mark.parametrize("lag", [2, 4, 5, 6])
+def test_episode_speed_uses_feedback_between_checked_profiles(lag):
+    from bimanual_vla.deployment.servo import ServoConfig
+    from bimanual_vla.rua.piper_servo import AdaptiveSpeed
+    cfg = ServoConfig()
+    adaptive = AdaptiveSpeed()
+    args = cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S
+    start = np.array(Q)
+    end = start.copy()
+    end[1] += .6
+    speeds = []
+    for _ in range(8):
+        speed = adaptive.select(1.2, *args, gentle=False)
+        speeds.append(speed)
+        tracking = arm.JointTracking(start)
+        tracking.adaptive = adaptive
+        issued = [start]
+        route = np.linspace(start, end, 17)
+        for tick, (_, ref) in enumerate(piper_path.samples(route, speed, False, config=cfg)):
+            actual = issued[max(0, len(issued)-lag)]
+            if tick:
+                clock = SimpleNamespace(joint_time=tick*.01-.005, command_time=(tick-1)*.01)
+                assert tracking.ready(actual, issued[-1], clock, "test", ref)
+            issued.append(ref)
+        np.testing.assert_allclose(issued[-1], end)
+        start, end = end, start
+    assert speeds[0] == pytest.approx(.54)
+    assert np.all(np.array(speeds[1:]) <= np.array(speeds[:-1])*1.15 + 1e-9)
+    if lag == 2:
+        assert speeds[-1] == pytest.approx(1.2)
+    elif lag == 4:
+        assert speeds[-1] == pytest.approx(.72, abs=.001)
+    elif lag == 5:
+        assert speeds[-1] == pytest.approx(.0324 / .055)
+    else:
+        assert speeds[-1] == pytest.approx(.54, abs=.001)
+    assert adaptive.select(1.2, *args, gentle=True) <= .6
+    assert adaptive.select(.04, *args, gentle=False) == .04
+
+
+def test_episode_speed_reduces_on_excess_lead_even_with_few_samples():
+    from bimanual_vla.deployment.servo import ServoConfig
+    from bimanual_vla.rua.piper_servo import AdaptiveSpeed
+    adaptive = AdaptiveSpeed()
+    args = 1.2, ServoConfig(), arm.MAX_LEAD_RAD, arm.MAX_LAG_S
+    initial = adaptive.select(*args, gentle=False)
+    for _ in range(7):
+        adaptive.observe(.01, .01, .005)
+    assert adaptive.select(*args, gentle=False) == initial
+    adaptive.observe(.047, .038, .005)
+    reduced = adaptive.select(*args, gentle=False)
+    assert reduced < initial
+    assert adaptive.select(*args, gentle=False) == reduced
+    assert AdaptiveSpeed().select(*args, gentle=False) == initial
 
 
 def test_rim_support_and_local_review():

@@ -168,10 +168,61 @@ class ArrivalReview:
         return True
 
 
+class AdaptiveSpeed:
+    """Episode-local feedback. Only change speed between checked profiles."""
+
+    def __init__(self):
+        self.cap = self.hz = self.previous = None
+        self._reset()
+
+    def _reset(self):
+        self.ages = []
+        self.peak_lead = self.peak_rate = 0.
+
+    def observe(self, age, lead, step):
+        # Record once per fresh motion tick, never during dwell or catch-up.
+        self.peak_lead = max(self.peak_lead, lead)
+        rate = step * self.hz
+        self.peak_rate = max(self.peak_rate, rate)
+        # Near rest identical references make the matched age ambiguous.
+        if rate >= .2:
+            self.ages.append(age)
+
+    def select(self, requested, config, lead, lag, *, gentle):
+        limit = tracking_speed(requested, config, lead, lag, gentle=gentle)
+        period = 1 / config.hz
+        budget = .9 * lead
+        initial = budget / (lag + period)
+        if self.cap is None or self.hz != config.hz:
+            self.cap = initial
+            self._reset()
+        self.hz = config.hz
+        age = None
+        # Leave 10% of the lead budget for jitter and residual tracking error.
+        # A slow sample set can reduce speed but cannot authorize a speedup.
+        if len(self.ages) >= 8:
+            age = float(np.percentile(self.ages, 90))
+            predicted = budget / (age + period)
+            if self.peak_lead:
+                predicted = min(predicted, self.peak_rate * budget / self.peak_lead)
+            self.cap = min(self.cap * 1.15, predicted)
+        if self.peak_lead > budget:
+            self.cap = min(self.cap, self.previous * budget / self.peak_lead)
+        self.cap = min(self.cap, config.max_velocity)
+        speed = min(limit, self.cap)
+        motion_log.record("adaptive_speed", samples=len(self.ages), age_s=age,
+                          peak_lead_rad=self.peak_lead, peak_rate=self.peak_rate,
+                          requested=requested, selected=speed, gentle=gentle)
+        self.previous = speed
+        self._reset()
+        return speed
+
+
 class EpisodeWriter:
     """Keep SDK ownership across goals. No queued goals or idle heartbeat on CAN."""
     def __init__(self, identity):
         self.identity = identity
+        self.adaptive = AdaptiveSpeed()
         self.busy = Lock()
         self.driver = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rua-servo")
