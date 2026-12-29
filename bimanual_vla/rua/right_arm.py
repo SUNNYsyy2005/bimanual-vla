@@ -136,6 +136,8 @@ MAX_CATCHUP_S = .080
 MIN_PROGRESS_RAD = .0001
 STARTUP_OVERSHOOT_RAD = .015
 STARTUP_TICKS = 10
+STARTUP_COAST_S = .030
+STARTUP_REBOUND_RAD = .0005
 RECOVERY_WINDOW_S = .5
 
 
@@ -200,7 +202,8 @@ class StartupOvershoot:
 
     def __init__(self, axis, error, stamp):
         self.axis = axis
-        self.best = abs(error)
+        self.best = self.initial = self.last_error = abs(error)
+        self.coasting = True
         self.sign = np.sign(error)
         self.since = self.previous = stamp
 
@@ -213,9 +216,23 @@ class StartupOvershoot:
         if np.any(abs(np.delete(error, self.axis)) > TRACKING_RAD):
             raise RuntimeError("Multiple tracking errors during startup pause")
         signed = self.sign*error[self.axis]
-        if signed < -.003 or signed > self.best + .0005:
-            raise RuntimeError(f"J{self.axis+1} diverged during startup pause")
-        self.best = min(self.best, abs(signed))
+        elapsed = stamp - self.since
+        # Only the initial same-direction run-on can move the baseline.
+        # Once the axis starts returning, never reopen this window.
+        if (stamp > self.since + STARTUP_COAST_S or signed <= 0
+                or signed < self.best - STARTUP_REBOUND_RAD):
+            self.coasting = False
+        if self.coasting:
+            self.best = max(self.best, signed)
+        else:
+            still_outward = (signed > self.initial + STARTUP_REBOUND_RAD
+                             and signed >= self.last_error)
+            if signed < -.003 or signed > self.best + STARTUP_REBOUND_RAD or still_outward:
+                raise RuntimeError(f"J{self.axis+1} diverged during startup pause "
+                                   f"at {elapsed*1000:.1f} ms, error {signed:.5f} rad "
+                                   f"(previous {self.last_error:.5f} rad)")
+            self.best = min(self.best, abs(signed))
+        self.last_error = signed
 
 
 class JointTracking:

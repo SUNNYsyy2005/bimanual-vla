@@ -2178,7 +2178,7 @@ def test_gripper_keyword_correction_does_not_mix_previous_traceback(sim):
     sim.execute.assert_called_once()
 
 
-@pytest.mark.parametrize("case", ["recover", "persistent", "diverge", "stop", "sibling"])
+@pytest.mark.parametrize("case", ["recover", "coast", "persistent", "diverge", "stop", "sibling"])
 def test_j5_startup_pauses_without_publishing(monkeypatch, case):
     mock_motion_feedback(monkeypatch)
     start = np.r_[np.array([-87381, 396, -156, 504, 19242, 437])/arm.RAD_FACTOR, .0006]
@@ -2198,6 +2198,8 @@ def test_j5_startup_pauses_without_publishing(monkeypatch, case):
         pose = last.copy()
         if reads < 19 or case == "persistent":
             pose[4] = (19993 if reads == 8 else 20001)/arm.RAD_FACTOR
+        if case == "coast" and reads in (9, 10):
+            pose[4] = 20098/arm.RAD_FACTOR
         if reads > 9 and case == "diverge":
             pose[4] = 20050/arm.RAD_FACTOR
         if reads > 9 and case == "sibling":
@@ -2209,12 +2211,12 @@ def test_j5_startup_pauses_without_publishing(monkeypatch, case):
     stop = SimpleNamespace(writer=SimpleNamespace(jaw=None), check=lambda: None,
                            wait=lambda t: case == "stop" and reads >= 9)
     obs = arm.Observation(ID, time.monotonic(), tuple(start), 1, scene())
-    expected = {"recover": "startup overshoot", "persistent": "tracking error|timed out",
+    expected = {"recover": "startup overshoot", "coast": "startup overshoot", "persistent": "tracking error|timed out",
                 "diverge": "diverged", "stop": "Stopped", "sibling": "Multiple tracking"}
     with pytest.raises(RuntimeError, match=expected[case]) as caught:
         arm._send_segment(obs, route, driver, None, stop, start, commands,
                           SimpleNamespace(hz=100), collision_check=False)
-    if case == "recover":
+    if case in ("recover", "coast"):
         assert isinstance(caught.value, arm.SettledHold)
         assert caught.value.next_knot == 1
         assert reads >= 28
@@ -2238,6 +2240,48 @@ def test_startup_observer_rejects_reverse_large_late_and_stale():
     for stamp in [1., 1.501]:
         with pytest.raises(RuntimeError, match="stale or timed out"):
             observe(start, last, overshoot, last, 7, 1.).observe(last, last, stamp)
+
+
+@pytest.mark.parametrize("axis", range(6))
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_startup_coast_then_convergence(axis, direction):
+    # First two errors and feedback interval from motion-1798533376141581235.
+    # The remaining samples simulate convergence. The log stops after one read.
+    last = np.array([0., .2, -.2, 0., .3, 0., .001])
+
+    def offset(error):
+        q = last.copy()
+        q[axis] += direction * error
+        return q
+
+    pause = arm.StartupOvershoot.detect(offset(-.000524), last, offset(.012339478), offset(.0003), 7, 1.)
+    assert pause is not None
+    pause.observe(offset(.013962634), last, 1.00998354)
+    pause.observe(offset(.0141), last, 1.020)
+    pause.observe(offset(.0135), last, 1.031)
+    pause.observe(offset(.009), last, 1.041)
+    pause.observe(last, last, 1.051)
+
+
+@pytest.mark.parametrize("samples", [
+    [(10, .0151)],  # hard cap, even on the first fresh sample
+    [(10, -.0031)],
+    [(10, .014), (20, .012), (25, .013)],  # rebound after convergence
+    [(10, .014), (30, .0141), (31, .0142)],
+    [(10, .014), (31, .014)],
+    [(31, .014)],  # no new baseline from a late first sample
+])
+def test_startup_coast_stops_on_divergence(samples):
+    last = np.array(Q)
+    pause = arm.StartupOvershoot(4, .01234, 1.)
+    for i, (ms, error) in enumerate(samples):
+        actual = last.copy()
+        actual[4] += error
+        if i < len(samples)-1:
+            pause.observe(actual, last, 1. + ms/1000)
+        else:
+            with pytest.raises(RuntimeError, match="diverged|tracking error"):
+                pause.observe(actual, last, 1. + ms/1000)
 
 
 def test_reobserved_pause_has_intermediate_tolerance_only(sim):
