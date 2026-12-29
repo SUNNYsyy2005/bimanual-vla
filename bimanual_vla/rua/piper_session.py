@@ -17,7 +17,7 @@ from bimanual_vla.deployment.piper_execution import measured_anchor
 from . import autonomy, client, piper_path as path, rgbd, right_arm as arm, segmentation
 from . import piper_operations as ops, piper_tools
 from .piper_pickup import Pickup
-from .piper_feedback import CARRIED_WIDTH
+from .piper_feedback import CARRIED_WIDTH, PAUSE_REVIEW
 from . import motion_log, piper_planner as planner
 from .piper_vision import CAMS, Vision, _robot_pixels
 from .planning import CurrentPoseBlocked
@@ -532,6 +532,9 @@ class PiperSession(Session):
                 or type(gentle) is not bool or type(dry_run) is not bool):
             raise ValueError("Use auto, line or swing, separate gripper, no contact override")
         q = self.obs.q
+        free = (ordinary and grip is None and not self.pickup.holding
+                and not self.pickup.stages and self.last_jaw_direction >= 0
+                and self.pickup.result in ("idle", "released"))
         opening = None
         if grip is not None:
             fraction = 1. if grip == "open" else ops.bounded(grip, 0, 1, "opening")
@@ -587,9 +590,6 @@ class PiperSession(Session):
                         turn_only_limit = (isinstance(exc, motion.GoalLimit)
                                            and np.linalg.norm(pose[:3, 3]-motion.tcp(self.obs.q)[:3, 3])
                                            <= motion.MAX_REACH)
-                        free = (ordinary and grip is None and not self.pickup.holding
-                                and not self.pickup.stages and self.last_jaw_direction >= 0
-                                and self.pickup.result in ("idle", "released"))
                         if path == "auto" and free and (xyz is not None or turn_only_limit
                                                        or not isinstance(exc, motion.GoalLimit)):
                             self.checked_option, hint = planner.full_approach(
@@ -641,9 +641,13 @@ class PiperSession(Session):
                     current = motion.rebase(current, self.obs.q)
                     self.check_route(current)
                 motion_log.record("leg", index=index+1, total=len(legs), goal=leg.goal)
-                self.execute(current, gentle, waypoint=waypoint and len(legs) == 1,
-                             intermediate=index+1 < len(legs),
-                             allow_refresh=ordinary and grip is None and index == 0)
+                token = PAUSE_REVIEW.set(free)
+                try:
+                    self.execute(current, gentle, waypoint=waypoint and len(legs) == 1,
+                                 intermediate=index+1 < len(legs),
+                                 allow_refresh=ordinary and grip is None and index == 0)
+                finally:
+                    PAUSE_REVIEW.reset(token)
             if self.retimed:
                 orientation_notes.append("Resumed once with a slower profile from settled feedback.")
             if waypoint and len(legs) == 1:
@@ -968,7 +972,9 @@ class PiperSession(Session):
             motion_log.pictures(self.obs.scene, "after")
             arm.verify_opening(route[0, 6], route[-1, 6], actual[6])
         reference = held.reference if held else route[-1]
-        if pending is not None:
+        if isinstance(held, arm.PauseReplan):
+            arm.check_pause_replan(actual, reference)
+        elif pending is not None:
             arm.check_pose(actual, reference, phase="Pending arrival",
                            joint_limit=arm.REVIEW_RAD, grip_limit=.0001)
             path.verify_tcp(actual, reference, reobserve=True)
@@ -994,7 +1000,8 @@ class PiperSession(Session):
             self.checked_option = self.waypoint_route = self.preview_route = None
             self._unverified_endpoint(pending)
         if held:
-            path.verify_tcp(actual, reference, intermediate=True)
+            if not isinstance(held, arm.PauseReplan):
+                path.verify_tcp(actual, reference, intermediate=True)
             progressing = self._record_pause(route, actual, held)
             if (progressing and held.next_knot is not None and not self.retimed and not self.refresh_reason
                     and not self.endpoint_misses and not self.stop.is_set()):

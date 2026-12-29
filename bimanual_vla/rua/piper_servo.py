@@ -228,6 +228,10 @@ class ServoClock:
         self.period = period
         self.due = self.now() + period
 
+    def after_feedback_wait(self):
+        # Do not compress the next tick to make up for a late CAN frame.
+        self.due = max(self.due, self.now() + self.period)
+
     def wait(self, stop):
         if stop.wait(max(0., self.due - self.now())):
             raise RuntimeError("Stopped sending trajectory")

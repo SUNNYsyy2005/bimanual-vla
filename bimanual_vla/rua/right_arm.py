@@ -23,7 +23,7 @@ from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
 from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
-from .piper_feedback import CARRIED_WIDTH, check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
+from .piper_feedback import PAUSE_REVIEW, CARRIED_WIDTH, check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -772,6 +772,22 @@ class SettledHold(RuntimeError):
         self.reference = reference.copy()
 
 
+class PauseReplan(SettledHold):
+    """Stationary but outside the resume tolerance. Discard the entire route."""
+
+
+PAUSE_REVIEW_RAD = .006
+
+
+def check_pause_replan(actual, reference):
+    from . import piper_path
+    check_pose(actual, reference, phase="Pause review", joint_limit=PAUSE_REVIEW_RAD, grip_limit=.0001)
+    piper_path.verify_tcp(actual, reference, reobserve=True)
+    rotation = piper_path.tcp(actual)[:3, :3] @ piper_path.tcp(reference)[:3, :3].T
+    if not Rotation.from_matrix(rotation).magnitude() <= math.radians(.25):
+        raise RuntimeError("Pause orientation outside reobservation range")
+
+
 def _stable_endpoint(samples, actual):
     samples.append(actual.copy())
     if len(samples) < 3:
@@ -930,6 +946,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     clock.wait(stop)
                     guard()
                     frames = reader.read()
+                    if getattr(reader, "waited", False) is True:
+                        guard()
+                        clock.after_feedback_wait()
                     actual = _decode(frames)
                     motion_log.record("tick", actual=actual, reference=last, tick=tick,
                                       torque_nm=_torque(frames), command_time=reader.command_time,
@@ -1024,14 +1043,19 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             began = time.monotonic()
             deadline = began + RECOVERY_WINDOW_S
             extended = False
-            review = not (grip or hold or intermediate or CARRIED_WIDTH.get() is not None)
-            window = piper_servo.MotorWindow() if review else None
+            empty = not grip and CARRIED_WIDTH.get() is None
+            pause_review = empty and hold is not None and recovery is None and PAUSE_REVIEW.get()
+            final_review = empty and hold is None and not intermediate
+            review = final_review or pause_review
+            window = piper_servo.MotorWindow() if final_review else None
             target_tcp = piper_path.tcp(planned)
             for sample in range(1, 201):
                 if stop.wait(.01):
                     raise RuntimeError("Stopped before feedback verification")
                 guard()
                 frames = reader.read()
+                if getattr(reader, "waited", False) is True:
+                    guard()
                 final = _decode(frames)
                 status = frames[0x2A1][4]
                 speeds = None if grip else reader.motor_speeds()
@@ -1040,7 +1064,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 angle_deg = math.degrees(Rotation.from_matrix(
                     measured_tcp[:3, :3] @ target_tcp[:3, :3].T).magnitude())
                 arrived = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
-                settled = arrived and (not review or dwell.still)
+                settled = (arrived and (not review or dwell.still)
+                           and (not pause_review or dwell.pose_stable))
                 if window is not None:
                     window.update(reader.joint_time, final, status, speeds, dwell)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
@@ -1074,7 +1099,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             # Discard every pre-correction sample, including firmware arrival.
                             stable.clear()
                             near.clear()
-                            window = piper_servo.MotorWindow()
+                            if window is not None:
+                                window = piper_servo.MotorWindow()
                             dwell = piper_servo.EndpointDwell()
                             dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
                             arrived = settled = False
@@ -1089,7 +1115,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if grip:
                         verify_opening(start[6], planned[6], final[6])
                     check_pose(final, last if hold else path[-1],
-                               phase="Intermediate endpoint" if intermediate else "Final endpoint")
+                               phase="Pause point" if hold else (
+                                   "Intermediate endpoint" if intermediate else "Final endpoint"))
                     if not hold and not np.array_equal(planned, path[-1]):
                         check_pose(final, planned, phase="Planned endpoint")
                         piper_path.verify_tcp(final, path[-1], intermediate=intermediate)
@@ -1126,7 +1153,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         issue = "Endpoint not stable for three consecutive readings"
                 if expired:
                     errors = abs(final - planned)
-                    can_reobserve = (review and dwell.still and status in (0, 1)
+                    can_reobserve = (final_review and dwell.still and status in (0, 1)
                                      and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
                                      and np.max(errors[:6]) <= REVIEW_RAD and errors[6] <= .0001)
                     if review:
@@ -1139,6 +1166,17 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         can_wait = (not extended and status in (0, 1)
                                     and (dwell.pose_stable or pending_dwell)
                                     and not (settled and can_reobserve))
+                        if pause_review:
+                            # A near miss can only request a new plan, never resume this curve.
+                            if settled and dwell.pose_stable:
+                                guard()
+                                check_pause_replan(final, planned)
+                                motion_log.record("pause_replan", actual=final, target=planned,
+                                                  tcp_error_mm=tcp_mm, tcp_error_deg=angle_deg)
+                                raise PauseReplan(hold, final, planned)
+                            can_wait = (can_wait and np.max(errors[:6]) <= PAUSE_REVIEW_RAD
+                                        and errors[6] <= .0001 and angle_deg <= .25
+                                        and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M)
                         reasons = []
                         if not dwell.pose_stable:
                             reasons.append("pose dwell incomplete" if dwell.continuous
@@ -1147,7 +1185,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             reasons.append(motor_issue or "motor speed dwell incomplete")
                         if not arrived:
                             reasons.append("firmware arrival dwell incomplete")
-                        if np.max(errors[:6]) > REVIEW_RAD:
+                        if np.max(errors[:6]) > (PAUSE_REVIEW_RAD if pause_review else REVIEW_RAD):
                             reasons.append("joint deviation above reobservation limit")
                         if errors[6] > .0001:
                             reasons.append("jaw drift above reobservation limit")

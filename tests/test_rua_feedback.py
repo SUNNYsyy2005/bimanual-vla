@@ -152,3 +152,69 @@ def test_motor_window_requires_independent_stationary_evidence(case):
         assert not reason
     else:
         assert reason
+
+
+@pytest.mark.parametrize("case", ["recover", "timeout", "late", "fault", "stale", "echo"])
+def test_feedback_wait_only_for_valid_pending_frames(monkeypatch, case):
+    import select
+    from types import SimpleNamespace
+    from bimanual_vla.rua import piper_feedback as fb
+    rx = MotionFeedback("fake")
+    rx.bus = object()
+    feed(rx, 1., FAST | DRIVERS)
+    rx.snapshot(1.)
+    feed(rx, 1.007, FAST - {0x2A8})
+    now = 1.016 if case == "stale" else 1.008
+    if case == "echo":
+        rx.echoes.append((0x157, b""))
+    waits = []
+    events = []
+    monkeypatch.setattr(fb.motion_log, "record", lambda stage, **kw: events.append((stage, kw)))
+    monkeypatch.setattr(fb, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    monkeypatch.setattr(rx, "_drain", lambda: None)
+
+    def wait(read, write, error, timeout):
+        nonlocal now
+        waits.append(timeout)
+        assert 0 < timeout <= .006001 and len(waits) <= 2
+        if case == "timeout":
+            now += timeout
+            return [], [], []
+        now += .0065 if case == "late" else .002
+        if case == "fault":
+            rx.accept(0x261, bytes(8), 0, now)
+        feed(rx, now, {0x2A1 if len(waits) == 1 else 0x2A8})
+        return read, [], []
+
+    monkeypatch.setattr(select, "select", wait)
+    if case == "recover":
+        assert rx.read() is rx.frames and rx.waited
+        assert len(waits) == 2 and waits[1] < waits[0]
+        assert events[0][1]["ages_ms"]["0x2A8"] == 8
+        assert events[-1][1]["recovered"]
+        feed(rx, now + .001, FAST)
+        now += .001
+        rx.read()
+        assert not rx.waited
+    else:
+        with pytest.raises(RuntimeError, match={"fault": "fault", "echo": "loopback",
+                                               "stale": "Stale"}.get(case, "0x2A8")):
+            rx.read()
+        assert rx.previous == 1. and not rx.waited
+        assert bool(waits) == (case not in ("stale", "echo"))
+        assert any(stage == "can_error" for stage, _ in events)
+
+
+def test_late_feedback_does_not_compress_next_tick():
+    from bimanual_vla.rua.piper_servo import ServoClock
+    from unittest.mock import Mock
+    now = 1.
+    clock = ServoClock(.01, lambda: now)
+    stop = Mock()
+    stop.wait.return_value = False
+    now += .01
+    clock.wait(stop)
+    now += .005
+    clock.after_feedback_wait()
+    clock.wait(stop)
+    stop.wait.assert_called_with(pytest.approx(.01))

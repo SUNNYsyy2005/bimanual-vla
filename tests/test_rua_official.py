@@ -1863,9 +1863,14 @@ def test_converging_timeout_discards_remaining_commands(monkeypatch):
     driver.JointCtrl.assert_called_once()
 
 
-def test_partial_hold_reobserves_and_blocks_gripper(sim):
+@pytest.mark.parametrize("near", [False, True])
+def test_partial_hold_reobserves_and_blocks_gripper(sim, near):
     def held(obs, route, *args):
         sim.q = route[1].copy()
+        if near:
+            assert arm.PAUSE_REVIEW.get()
+            sim.q[5] += .0038
+            raise arm.PauseReplan("near miss", sim.q, route[1])
         raise arm.SettledHold("converging timeout", sim.q, sim.q)
     sim.execute.side_effect = held
     sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"),
@@ -2047,8 +2052,20 @@ def test_moved_rim_requires_new_observation(sim, monkeypatch):
     assert "Rim estimate changed" in str(sim.replies.call_args_list[-1])
 
 
-def test_writer_discards_remainder_after_feedback_pause(monkeypatch):
-    mock_motion_feedback(monkeypatch)
+@pytest.mark.parametrize("case", ["ordinary", "late", "busy", "near", "loaded", "stale", "stop"])
+def test_writer_discards_remainder_after_feedback_pause(monkeypatch, case):
+    reader = mock_motion_feedback(monkeypatch)
+    original = reader.read
+
+    def frames():
+        data = original()
+        if reads == 62 and case == "stale":
+            raise RuntimeError("Stale CAN feedback")
+        if case == "busy" or (case != "ordinary" and reads < 60):
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    reader.read = frames
     start = np.array(Q)
     route = np.tile(start, (4, 1))
     route[:, 0] += np.arange(4)*.003
@@ -2062,15 +2079,31 @@ def test_writer_discards_remainder_after_feedback_pause(monkeypatch):
         pose = route[1].copy() if driver.JointCtrl.called else start.copy()
         if reads in (3, 4):
             pose[5] -= .018
+        if reads > 4 and case == "near":
+            pose[5] += .0038
         return pose
 
     monkeypatch.setattr(arm, "feedback", feedback)
     monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
     stop = SimpleNamespace(writer=SimpleNamespace(jaw=None), wait=lambda t: False, check=lambda: None)
     obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
-    with pytest.raises(arm.SettledHold, match="Tracking pause"):
-        arm._send_segment(obs, route, driver, None, stop, start, list(enumerate(route[1:])),
-                          SimpleNamespace(hz=100), collision_check=False)
+    token = arm.PAUSE_REVIEW.set(case not in ("ordinary", "loaded"))
+    stop.wait = lambda t: reads == 62 and case == "stop"
+    try:
+        failure = {"busy": "still unsettled", "loaded": "still unsettled",
+                   "stale": "Stale CAN", "stop": "Stopped before"}.get(case)
+        with pytest.raises(RuntimeError if failure else arm.SettledHold,
+                           match=failure or "Tracking pause") as result:
+            arm._send_segment(obs, route, driver, None, stop, start, list(enumerate(route[1:])),
+                              SimpleNamespace(hz=100), collision_check=False)
+        if case == "near":
+            assert isinstance(result.value, arm.PauseReplan) and result.value.next_knot is None
+        if case in ("late", "near"):
+            assert reads >= 79
+        if case == "loaded":
+            assert reads < 60
+    finally:
+        arm.PAUSE_REVIEW.reset(token)
     driver.JointCtrl.assert_called_once()
 
 

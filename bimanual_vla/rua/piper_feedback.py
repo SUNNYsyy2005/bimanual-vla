@@ -7,6 +7,15 @@ import time
 
 from bimanual_vla.deployment.piper_execution import firmware_fault
 
+from . import motion_log
+
+PAUSE_REVIEW = ContextVar("piper_pause_review", default=False)
+
+
+class _PendingFeedback(RuntimeError):
+    """All frames valid, but a fast ID has not advanced since the last read."""
+
+
 CARRIED_WIDTH = ContextVar("piper_carried_width", default=None)
 
 
@@ -238,13 +247,15 @@ class MotionFeedback:
                 raise RuntimeError(f"Stale CAN feedback 0x{key:03X}")
         if self.echoes:
             raise RuntimeError(f"Missing CAN loopback 0x{self.echoes[0][0]:03X}")
-        if any(self.stamps[k] <= self.previous for k in FAST):
-            raise RuntimeError("Missing fresh joint or gripper feedback")
+        pending = [f"0x{k:03X}" for k in sorted(FAST) if self.stamps[k] <= self.previous]
+        if pending:
+            raise _PendingFeedback("Missing fresh joint or gripper feedback: " + ", ".join(pending))
         self.previous = max(self.stamps[k] for k in FAST)
         return self.frames
 
     def read(self):
         import select
+        self.waited = False
         if not self.previous:
             deadline = time.monotonic() + .060
             while self.frames.keys() != FAST | DRIVERS:
@@ -252,8 +263,42 @@ class MotionFeedback:
                 if remaining <= 0 or not select.select([self.bus], [], [], remaining)[0]:
                     raise RuntimeError("Incomplete initial CAN feedback")
                 self._drain()
-        self._drain()
-        return self.snapshot(time.time())
+        began = None
+        reason = None
+        try:
+            while True:
+                self._drain()
+                now = time.time()
+                if began is not None and time.monotonic() >= deadline:
+                    raise RuntimeError(f"{reason} (wait expired)")
+                try:
+                    frames = self.snapshot(now)
+                except _PendingFeedback as exc:
+                    reason = str(exc)
+                    if began is None:
+                        began = time.monotonic()
+                        deadline = began + .006
+                        motion_log.record("can_wait", reason=reason, ages_ms=self._ages(now))
+                    remaining = min(deadline - time.monotonic(),
+                                    min(self.stamps[k] + (.060 if k in DRIVERS else .015)
+                                        for k in FAST | DRIVERS) - time.time())
+                    if remaining <= 0 or not select.select([self.bus], [], [], remaining)[0]:
+                        raise RuntimeError(f"{reason} (wait expired)") from exc
+                    continue
+                self.waited = began is not None
+                return frames
+        except RuntimeError as exc:
+            motion_log.record("can_error", reason=str(exc), ages_ms=self._ages(time.time()))
+            raise
+        finally:
+            if began is not None:
+                motion_log.record("can_wait_end", recovered=self.waited,
+                                  elapsed_ms=1000 * (time.monotonic() - began),
+                                  ages_ms=self._ages(time.time()))
+
+    def _ages(self, now):
+        return {f"0x{k:03X}": round(1000 * (now - self.stamps[k]), 3)
+                if k in self.stamps else None for k in sorted(FAST | DRIVERS)}
 
 
 def nearest_pose(samples, stamp, *, max_skew=.100):
