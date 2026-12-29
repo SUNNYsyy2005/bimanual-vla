@@ -28,7 +28,14 @@ ACT 优先使用 `BIMANUAL_VLA_ACT_PYTHON` 指定的解释器。采集环境名�
 - 右臂模式同时校验取帧前后的机械臂反馈。实时模式下可勾选 **Auto propose next**。只有本次动作成功且最终反馈通过检查后，才会复用指令自动取新帧、再请求一次建议。每一步仍需单独确认。若指令只需执行一次，请关闭该选项。
 - 点击 **Stop live** 释放相机并撤销待确认的建议。打开文件或退出 RUA 页面也会关闭实时采集。需要单次采集时点 **Snapshot**。
 
-离开 Remote RUA 页面或正常关闭客户端时，自动将 Instruction 和手动 SAM3 目标保存到本机 `~/.config/bimanual-vla/rua/prompts.json`。清空后退出会保存空值。重新打开只恢复文字，不恢复运动模式或启动任务。
+离开 Remote RUA 页面或正常关闭客户端时，将 Dashboard 地址与用户名、Instruction、SAM3 模式与手动目标、Tool proposals、Right arm · single step、Collision check 和是否选中 Remote RUA 保存到本机 `~/.config/bimanual-vla/rua/prompts.json`。兼容旧版提示词文件。密码和 token 不写入该文件。重开后不会自动连接、启动相机、重复发送或执行动作。**关闭的 Collision check 也会保持关闭**，开始前请核对开关和确认框。
+
+### 手动返回已保存的初始位
+
+1. 选择 **Remote RUA**，停止当前任务，确认夹爪空载。点击 **Return right arm to saved home…**，无需连接 Dashboard。
+2. 核对右臂 CAN 标识、目标夹爪开度和碰撞检测状态。确认路径无人、无障碍并备好物理急停后再确认。目标取自 VLA 的 `~/.config/bimanual-vla/return_pose.json`，要求单右臂、序列号一致且 `safe_to_return` 为真。不会使用最近一次推理的起点覆盖它。
+3. 客户端通过共用的 MOVE_J 和 Ruckig 执行链回到六关节目标，复测通过后再恢复保存的夹爪开度。开启 Collision check 时复用已标定的双相机 RGB-D 流，未打开实时画面时临时启动并在回位结束后关闭。关闭该选项时没有环境深度保护，仍检查机械臂几何、限位和反馈。
+4. **STOP** 取消后续指令。回位中断或验收失败时检查实际状态，客户端不会自动重试。
 
 ### SAM3 多目标感知
 

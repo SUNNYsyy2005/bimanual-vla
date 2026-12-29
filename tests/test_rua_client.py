@@ -103,8 +103,13 @@ def test_unified_gui(tmp_path, monkeypatch):
         assert not panel.busy
 
     try:
+        prefs = tmp_path / ".config/bimanual-vla/rua/prompts.json"
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        prefs.write_text(json.dumps({"selected": True, "tools": True}))
         gui = CollectorGUI(root)
+        assert gui.model_kind == "Remote RUA" and gui.rua_panel.tools.get()
         gui.set_app_mode("inference")
+        switch("Remote VLA")
         gui.inference_async_enabled_var.set(True)
         gui.inference_rtc_enabled_var.set(True)
         gui.inference_allow_execution_var.set(True)
@@ -114,6 +119,20 @@ def test_unified_gui(tmp_path, monkeypatch):
         gui.inference_allow_execution_var.set(True)
         switch("Remote RUA")
         panel = gui.rua_panel
+        from bimanual_vla.rua import return_home
+        import numpy as np
+        with patch.object(return_home.arm, "binding", return_value=("serial:test", "can0", 1)), \
+                patch.object(return_home, "saved_target", return_value=np.zeros(7)), \
+                patch.object(return_home, "run", return_value="home verified") as run, \
+                patch("tkinter.messagebox.askyesno", side_effect=[False, True]) as confirm:
+            panel.home_button.invoke()
+            confirm.assert_called_once()
+            run.assert_not_called()
+            panel.home_button.invoke()
+            assert panel.busy and panel.stop.cget("state") == "normal"
+            wait()
+            run.assert_called_once()
+            assert panel.output.get("1.0", "end-1c") == "home verified"
         panel.calibrate_button.invoke()
         window = gui._camera_calibration
         assert window.winfo_exists() and window.devices["right"] == gui.right_can_var.get()
@@ -253,15 +272,24 @@ def test_rua_prompts_survive_leave_and_clear(tmp_path):
         prompt = "把黑碗放到盘子上。\nKeep it upright.\n"
         panel.instruction.insert("end", prompt)
         panel.target.set("black bowl, plate")
+        panel.url.set("http://gpu:8092")
+        panel.user.set("alice")
+        panel.sam_mode.set("Manual")
+        panel.collision_check.set(False)
         panel.secret.set("never save this")
         panel.right_mode.set(True)
         panel.leave()
-        assert json.loads(path.read_text()) == {"instruction": prompt, "target": "black bowl, plate"}
+        assert "never save this" not in path.read_text()
+        assert "secret" not in json.loads(path.read_text())
         assert path.stat().st_mode & 0o777 == 0o600
         restored = reopen()
         assert restored.instruction.get("1.0", "end-1c") == prompt
         assert restored.target.get() == "black bowl, plate"
-        assert not restored.right_mode.get() and not restored.busy and restored.stop_event is None
+        assert restored.right_mode.get() and restored.tools.get()
+        assert restored.url.get() == "http://gpu:8092" and restored.user.get() == "alice"
+        assert restored.sam_mode.get() == "Manual" and not restored.collision_check.get()
+        assert not restored.busy and restored.stop_event is None and not restored.follow.get()
+        assert not restored.secret.get() and not restored.token and not restored.live
         restored.instruction.delete("1.0", "end")
         restored.target.set("")
         restored.leave()

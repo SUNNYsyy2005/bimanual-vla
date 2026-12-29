@@ -16,7 +16,8 @@ AUTONOMOUS_LABEL = "Start autonomous right arm…  ·  Fast-RUA + RGB-D"
 
 
 class RuaPanel:
-    def __init__(self, container, sidebar, cameras, on_busy, calibrate=None, *, prompt_path=None):
+    def __init__(self, container, sidebar, cameras, on_busy, calibrate=None, *, prompt_path=None,
+                 home_path=None):
         self.task = episode.Episode()
         self.cameras = cameras
         self.on_busy = on_busy
@@ -138,8 +139,8 @@ class RuaPanel:
         self.hint = ttk.Label(self.side, text="Preview only. Send uploads images.",
                               foreground="#51687c", wraplength=475)
         self.hint.grid(row=5, column=0, sticky="w", pady=6)
+        self.selected = False
         self.prompt_path = prompt_path
-        self._load_prompts()
         self.target.trace_add("write", self._invalidate)
         self.instruction.bind("<<Modified>>", self._edited)
         self.instruction.edit_modified(False)
@@ -151,6 +152,13 @@ class RuaPanel:
         self.autorun.grid(row=7, column=0, sticky="ew", pady=(6, 0))
         self.controls.extend((login, files, camera, clear, self.instruction, tools, collision, right,
                               self.live_button, target, *switches))
+        self.home_path = home_path
+        if home_path is not None:
+            self.home_button = ttk.Button(self.side, text="Return right arm to saved home…",
+                                          command=self._return_home)
+            self.home_button.grid(row=8, column=0, sticky="ew", pady=(6, 0))
+            self.controls.append(self.home_button)
+        self._load_prompts()
 
     def _cancel_repeat(self):
         if self.repeat_timer is not None:
@@ -195,6 +203,16 @@ class RuaPanel:
     def _prompts(self):
         return {"instruction": self.instruction.get("1.0", "end-1c"), "target": self.target.get()}
 
+    def _preferences(self):
+        data = dict(self._prompts(), selected=self.selected, user=self.user.get(), sam_mode=self.sam_mode.get(),
+                    tools=self.tools.get(), right_mode=self.right_mode.get(),
+                    collision_check=self.collision_check.get())
+        try:
+            data["url"] = client.dashboard_url(self.url.get())
+        except ValueError:
+            pass  # Never persist embedded credentials or query strings.
+        return data
+
     def _load_prompts(self):
         if self.prompt_path is None:
             return
@@ -207,14 +225,26 @@ class RuaPanel:
                 self.instruction.insert("1.0", data["instruction"])
                 if data["target"]:
                     self.target.set(data["target"])
+                self.selected = data.get("selected") is True
+                if isinstance(data.get("url"), str):
+                    self.url.set(client.dashboard_url(data["url"]))
+                if isinstance(data.get("user"), str) and "\x00" not in data["user"]:
+                    self.user.set(data["user"])
+                if data.get("sam_mode") in ("Auto", "Manual", "Off"):
+                    self.sam_mode.set(data["sam_mode"])
+                self.collision_check.set(data.get("collision_check") is not False)
+                self.tools.set(data.get("tools") is True)
+                if data.get("right_mode") is True:
+                    self.right_mode.set(True)
+                    self._mode()
         except (OSError, ValueError):
             pass
-        self.saved_prompts = self._prompts()
+        self.saved_prompts = self._preferences()
 
     def _save_prompts(self):
         if self.prompt_path is None:
             return
-        data = self._prompts()
+        data = self._preferences()
         if data == self.saved_prompts:
             return
         folder = self.prompt_path.parent
@@ -229,11 +259,11 @@ class RuaPanel:
         except OSError as exc:
             if temp is not None:
                 temp.unlink(missing_ok=True)
-            messagebox.showwarning("Remote RUA", f"Could not save prompts: {exc}", parent=self.side)
+            messagebox.showwarning("Remote RUA", f"Could not save settings: {exc}", parent=self.side)
 
     def leave(self):
         self._stop_live()
-        self.disarm()
+        self._show({})
         self.sam.close()
         self._save_prompts()
 
@@ -319,6 +349,7 @@ class RuaPanel:
             self._invalidate()
 
     def visible(self, show):
+        self.selected = show
         if show:
             self.display.grid(row=0, column=0, sticky="nsew")
             self.side.grid(row=1, column=0, rowspan=2, sticky="nsew")
@@ -435,7 +466,7 @@ class RuaPanel:
         self.review.configure(state="normal" if self.pending and not self.busy else "disabled")
         self.tool_button.configure(state="disabled" if self.busy or self.right_mode.get() else "normal")
 
-    def _run(self, message, work, done, progress=None, *, guard=None):
+    def _run(self, message, work, done, progress=None, *, guard=None, operation="Autonomous task"):
         if self.busy:
             return
         self.busy = True
@@ -469,15 +500,19 @@ class RuaPanel:
             event = self.stop_event
             executing = event is not None
             if guard is not None:
-                self.actions.grid_remove()
+                if not self.right_mode.get():
+                    self.actions.grid_remove()
                 self.review.grid()
                 self.stop.grid_configure(column=1, columnspan=1)
                 self.autorun.configure(text=AUTONOMOUS_LABEL)
-                self.hint.configure(text="Preview only. Send uploads images.", foreground="#51687c")
+                if self.right_mode.get():
+                    self.hint.configure(text="Live or snapshot · 5 mm max · confirm each step", foreground="#9d301f")
+                else:
+                    self.hint.configure(text="Preview only. Send uploads images.", foreground="#51687c")
                 self.task.reset()
                 if event.is_set() or error:
                     details = list(dict.fromkeys(filter(None, (event.reason, error, guard.last_error))))
-                    error = "Autonomous task stopped · " + "\n\n".join(details)
+                    error = operation + " stopped · " + "\n\n".join(details)
                     if getattr(guard, "motion_log", ""):
                         error += "\nMotion log: " + guard.motion_log
                 elif guard.last_error:
@@ -657,6 +692,54 @@ class RuaPanel:
             message = "Identifying task objects with Fast-RUA, then running SAM3…"
         self._run(message, propose, display, show_mask)
 
+    def _start_motion(self, label):
+        from . import autonomy
+        self._cancel_repeat()
+        self.follow.set(False)
+        self.task.reset()
+        self._show({})
+        self.actions.grid()
+        self.review.grid_remove()
+        self.stop.grid_configure(column=0, columnspan=2, sticky="ew")
+        self.stop.configure(state="normal")
+        self.autorun.configure(text=label)
+        self.hint.configure(text="LIVE MOTION · STOP cancels further commands", foreground="#ac2637")
+        self.stop_event = autonomy.RunGuard()
+        return self.stop_event
+
+    def _return_home(self):
+        from . import return_home, right_arm
+        if self.busy or self.home_path is None:
+            return
+        self._cancel_repeat()
+        self.follow.set(False)
+        live, depth = self.live, self.collision_check.get()
+        try:
+            path = self.home_path()
+            identity = right_arm.binding()
+            target = return_home.saved_target(path, identity)
+            cameras = self.cameras()
+            note = ("Live depth will be checked per segment." if depth else
+                    "WARNING · Live depth collision check is OFF.")
+            if not messagebox.askyesno(
+                    "Return right arm to saved home?",
+                    f"{identity[0]} · {identity[1]}\n{note}\n\n"
+                    f"Move the right arm, then set the gripper to {target[6]*1000:.2f} mm. "
+                    "Confirm the gripper is empty, the path is clear and the emergency stop is ready. "
+                    "STOP cancels further commands. Return now?", parent=self.side, default="no"):
+                return
+            if (self.busy or self.live is not live or depth != self.collision_check.get()
+                    or self.home_path() != path or self.cameras() != cameras):
+                return
+        except Exception as exc:
+            self._write(f"Cannot return · {exc}")
+            return
+        event = self._start_motion("Returning right arm…")
+        self._run("Checking saved home and right arm…",
+                  lambda report: return_home.run(identity, target, live, cameras, event, report,
+                                                 collision_check=depth),
+                  self._write, self._write, guard=event, operation="Return")
+
     def _autonomous(self):
         from . import autonomy, right_arm
         live = self.live
@@ -693,14 +776,7 @@ class RuaPanel:
         if (self.live is not live or self.busy or self.right_mode.get() or self.sam_mode.get() != "Auto"
                 or args != (self.url.get(), self.token, self.model, self.instruction.get("1.0", "end-1c").strip())):
             return
-        self._show({})
-        self.actions.grid()
-        self.review.grid_remove()
-        self.stop.grid_configure(column=0, columnspan=2, sticky="ew")
-        self.stop.configure(state="normal")
-        self.autorun.configure(text="Autonomous task running")
-        self.hint.configure(text="LIVE MOTION · STOP cancels further commands", foreground="#ac2637")
-        event = self.stop_event = autonomy.RunGuard()
+        event = self._start_motion("Autonomous task running")
 
         def progress(item):
             if event.is_set():

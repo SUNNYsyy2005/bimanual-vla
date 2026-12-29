@@ -1515,6 +1515,9 @@ class CollectorGUI:
         )
         self.task_settings_window: tk.Toplevel | None = None
         self._build_ui()
+        if self.rua_panel.selected:
+            self.model_selector.set("Remote RUA")
+            self.model_selector.event_generate("<<ComboboxSelected>>")
         self._disable_button_focus(self.root)
         self._configure_mode_ui()
         self.refresh_files()
@@ -2730,8 +2733,15 @@ class CollectorGUI:
                     "cam_left_wrist": self.left_wrist_var.get().strip(),
                     "cam_right_wrist": self.right_wrist_var.get().strip()}, self.camera_fps
 
+        def home_path():
+            if (not self._rua_active() or self._model_locked() or self._device_dirty
+                    or self.session is not None or self._idle_quest_locks_panel()):
+                raise ValueError("Apply device changes and stop other controllers before returning.")
+            return RETURN_POSE_PATH
+
         self.rua_panel = RuaPanel(
             container, frame, cameras, self._update_mode_controls, self.open_camera_calibration,
+            home_path=home_path,
             prompt_path=pathlib.Path.home() / ".config/bimanual-vla/rua/prompts.json",
         )
         remote_fields = [*config.grid_slaves(row=0), *config.grid_slaves(row=1),
