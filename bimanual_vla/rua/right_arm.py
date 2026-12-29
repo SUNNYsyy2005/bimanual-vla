@@ -22,7 +22,7 @@ from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
-from bimanual_vla.deployment.piper_execution import anchor_drift, match_joints
+from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
 from .piper_feedback import check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
@@ -535,6 +535,10 @@ def _stream(step, arm, stop, *, collision_check=True):
         raise RuntimeError("Driver speed too low.")
     if time.monotonic() - obs.taken + ticks * .04 + .3 >= MAX_AGE:
         raise RuntimeError("Not enough time left for this step. Capture again.")
+    def check_stop():
+        if stop.is_set():
+            raise RuntimeError("Stopped.")
+
     last = start
     for i in range(1, ticks + 1):
         if stop.wait(.02):
@@ -547,16 +551,12 @@ def _stream(step, arm, stop, *, collision_check=True):
             raise RuntimeError("Stopped or CAN changed.")
         last = start + smootherstep(i / ticks) * delta
         check_limits(last, limits)
-        if not grip:
-            last[:6] = np.rint(last[:6]*RAD_FACTOR)/RAD_FACTOR
+        joints = None if grip else joint_units(last[:6])
+        if joints is not None:
+            last[:6] = np.asarray(joints) / RAD_FACTOR
             check_limits(last, limits, phase="Quantized single-step command")
-        if grip:
-            arm.GripperCtrl(round(last[6]*GRIPPER_FACTOR), 200, 0x01, 0)
-        else:
-            arm.ModeCtrl(0x01, 0x01, SPEED_PERCENT, 0x00)
-            if stop.is_set():
-                raise RuntimeError("Stopped.")
-            arm.JointCtrl(*map(int, np.rint(last[:6]*RAD_FACTOR)))
+        piper_servo.publish_right(arm, joints, jaw_units(last[6]) if grip else None,
+                                  SPEED_PERCENT, check_stop)
     if stop.wait(.2):
         raise RuntimeError("Stopped. Verify final position.")
     final = feedback(name)
@@ -855,7 +855,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             # Never infer a grasp command from encoder position or reapply
             # force across a gap. Only maintain an exactly verified opening.
             jaw_hold = (writer.jaw if writer is not None and not grip else None)
-            if jaw_hold is not None and jaw_hold != round(start[6]*GRIPPER_FACTOR):
+            if jaw_hold is not None and jaw_hold != jaw_units(start[6]):
                 jaw_hold = writer.jaw = None
             pauses = 0
             next_knot = None
@@ -923,27 +923,19 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         raise RuntimeError("Joint hold reference changed during jaw motion")
                     check_pose(actual, start, phase="Joint hold", joint_limit=.001,
                                grip_limit=GRIPPER_MAX_M)
+                joints = None
                 if not grip or hold_arm:
-                    joints = tuple(map(int, np.rint(command[:6]*RAD_FACTOR)))
+                    joints = joint_units(command[:6])
                     quantized = command.copy()
                     quantized[:6] = np.asarray(joints) / RAD_FACTOR
                     check_limits(quantized, limits, phase="CAN command")
                     check_reference(quantized, NOMINAL_JOINT_LIMITS_RAD, last,
                                     limits, "CAN command", actual=actual)
-                    guard()
-                    reader.expect(0x151, bytes([1, 1, DEFAULT_INFERENCE_SPEED_PCT, 0, 0, 0, 0, 0]))
-                    driver.ModeCtrl(0x01, 0x01, DEFAULT_INFERENCE_SPEED_PCT, 0x00)
-                    guard()
-                    for k in range(3):
-                        reader.expect(0x155+k, struct.pack(">ii", *joints[2*k:2*k+2]))
-                    driver.JointCtrl(*joints)
-                if jaw_hold is not None and round(actual[6]*GRIPPER_FACTOR) != jaw_hold:
+                if jaw_hold is not None and jaw_units(actual[6]) != jaw_hold:
                     jaw_hold = writer.jaw = None
-                if grip or jaw_hold is not None:
-                    guard()
-                    opening = round(command[6]*GRIPPER_FACTOR) if grip else jaw_hold
-                    reader.expect(0x159, struct.pack(">iHBB", opening, 200, 1, 0))
-                    driver.GripperCtrl(opening, 200, 0x01, 0)
+                opening = jaw_units(command[6]) if grip else jaw_hold
+                piper_servo.publish_right(driver, joints, opening, DEFAULT_INFERENCE_SPEED_PCT,
+                                          guard, reader)
                 last = command.copy()
                 if not grip or hold_arm:
                     last[:6] = np.asarray(joints) / RAD_FACTOR
@@ -953,8 +945,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                   joint_hold=hold_arm, jaw_hold=jaw_hold)
             if not tick:
                 raise RuntimeError("Empty command stream")
-            # No commands during settling. Require three stable in-tolerance
-            # readings, extending the original 200 ms only when necessary.
+            # Settling is read-only. Joint motion also requires the TCP dwell.
             motion_log.record("sent", elapsed_s=time.monotonic()-segment_started,
                               ticks=tick-1 if hold else tick, held=hold is not None)
             if hold:

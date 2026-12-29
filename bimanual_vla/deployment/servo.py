@@ -309,6 +309,22 @@ class RuckigJointPlanner:
         self.target = target.copy()
         self.braking = False
 
+    @classmethod
+    def path_clock(cls, length: float, config: ServoConfig) -> RuckigJointPlanner:
+        """Plan rest-to-rest progress along a separately checked joint curve."""
+        if not math.isfinite(length) or length <= 0:
+            raise ServoError("Invalid path length")
+        # Progress has no motor stops. Do not apply the physical joint margin
+        # to its endpoint, even for paths shorter than that margin.
+        clock = cls(np.zeros(1), np.array([-np.inf]), np.array([np.inf]), config)
+        clock.lower[0], clock.upper[0] = 0., length
+        clock.retarget(np.array([length]))
+        return clock
+
+    @property
+    def duration(self) -> float:
+        return self._checked_trajectory.duration
+
     def sample_checked(self, ticks: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample a just-checked trajectory without solving it again per tick.
 

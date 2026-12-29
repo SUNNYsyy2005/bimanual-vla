@@ -61,7 +61,10 @@ from bimanual_vla.deployment.execution_defaults import (
     DEFAULT_TRAJECTORY_MAX_JERK_RAD_S3, DEFAULT_TRAJECTORY_MAX_TRACKING_ERROR_RAD,
     DEFAULT_GRIPPER_SPEED_M_S,
 )
-from bimanual_vla.deployment.piper_execution import anchor_drift, match_joints, measured_anchor
+from bimanual_vla.deployment.piper_execution import (
+    GRIPPER_FACTOR, RAD_FACTOR, PIPER_CTRL_MODE_CAN, PIPER_MOVE_MODE_J,
+    MoveJCommand, anchor_drift, jaw_units, joint_units, match_joints, measured_anchor, publish_move_j,
+)
 from bimanual_vla.deployment.hardware_safety import (
     query_limits, effective_limits, effective_speed, recover_return_faults,
     install_can_send_guard, require_can_send_healthy,
@@ -103,8 +106,6 @@ from bimanual_vla.deployment.trajectory import (
 )
 
 
-RAD_FACTOR = 57295.7795  # Piper unit: 0.001 degree -> rad
-GRIPPER_FACTOR = 1_000_000.0  # Piper unit: 0.001 mm -> metre
 JOINT_LIMITS_RAD = NOMINAL_JOINT_LIMITS_RAD.copy()
 JOINT_ACTION_SEMANTICS = frozenset(
     {"absolute_joint_position", "absolute_next_joint_position", WIRE_JOINT_ACTION_SEMANTICS}
@@ -235,8 +236,6 @@ DEFAULT_IK_FALLBACK_POSITION_TOLERANCE_M = 0.010
 DEFAULT_IK_FALLBACK_ROTATION_TOLERANCE_RAD = 0.12
 DEFAULT_IK_MAX_NFEV = 100
 DEFAULT_MONITORING_DIR = "monitoring_data"
-PIPER_CTRL_MODE_CAN = 0x01
-PIPER_MOVE_MODE_J = 0x01
 PIPER_ARM_STATUS_NORMAL = 0x00
 PIPER_ARM_STATUS_JOINT_BRAKE_NOT_RELEASED = 0x06
 PIPER_ENABLE_CONFIRM_CYCLES = 3
@@ -3843,26 +3842,14 @@ class ExecutionController:
                     ))) for side in sides])
 
             def publish(command: np.ndarray) -> dict[str, Any]:
-                traces: dict[str, dict[str, Any]] = {side: {} for side in sides}
-                for side in sides:
-                    self.pipers[side].ModeCtrl(
-                        PIPER_CTRL_MODE_CAN,
-                        PIPER_MOVE_MODE_J,
-                        int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)),
-                        0xAD if self.mit_mode_enabled else 0x00,
-                    )
-                    traces[side]["mode_ctrl_monotonic"] = time.monotonic()
-                for index, side in enumerate(sides):
-                    raw = np.rint(command[index * 7:index * 7 + 6] * RAD_FACTOR).astype(np.int64)
-                    self.pipers[side].JointCtrl(*map(int, raw))
-                    traces[side].update(piper_jointctrl_units=raw.tolist(),
-                                        joint_ctrl_at=time.time(), joint_ctrl_monotonic=time.monotonic())
-                for index, side in enumerate(sides):
-                    raw = round(float(command[index * 7 + 6]) * GRIPPER_FACTOR)
-                    self.pipers[side].GripperCtrl(raw, int(getattr(self.args, "gripper_effort", 1000)), 0x01, 0)
-                    traces[side].update(piper_gripperctrl_units=raw,
-                                        gripper_ctrl_at=time.time(), gripper_ctrl_monotonic=time.monotonic())
-                return traces
+                commands = {
+                    side: MoveJCommand(joint_units(command[i*7:i*7+6]), jaw_units(command[i*7+6]))
+                    for i, side in enumerate(sides)
+                }
+                return publish_move_j(
+                    self.pipers, commands,
+                    speed_pct=int(getattr(self.args, "speed_pct", DEFAULT_INFERENCE_SPEED_PCT)),
+                    effort=int(getattr(self.args, "gripper_effort", 1000)), mit=self.mit_mode_enabled)
 
             initial = np.asarray(qpos, dtype=np.float64).copy()
             for index, side in enumerate(sides):

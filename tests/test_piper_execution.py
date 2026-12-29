@@ -63,3 +63,69 @@ def test_dual_arm_anchor_keeps_each_opening_and_copies_joints():
     assert anchor[[5, 6, 12, 13]].tolist() == [.05, .015, .11, .026]
     with pytest.raises(ValueError):
         ex.measured_anchor(q, [.015])
+
+
+def test_shared_move_j_keeps_vla_two_arm_order_and_telemetry():
+    from unittest.mock import Mock, call
+
+    bus = Mock()
+    drivers = {"left": bus.left, "right": bus.right}
+    q = (0, 1, -2, 3, -4, 5)
+    commands = {"left": ex.MoveJCommand(q, 31000), "right": ex.MoveJCommand(q, 70000)}
+    traces = ex.publish_move_j(drivers, commands, speed_pct=62, effort=900, mit=True)
+    assert bus.mock_calls == [
+        call.left.ModeCtrl(1, 1, 62, 0xAD), call.right.ModeCtrl(1, 1, 62, 0xAD),
+        call.left.JointCtrl(*q), call.right.JointCtrl(*q),
+        call.left.GripperCtrl(31000, 900, 1, 0), call.right.GripperCtrl(70000, 900, 1, 0)]
+    for side, row in traces.items():
+        assert row["piper_jointctrl_units"] == list(q)
+        assert row["piper_gripperctrl_units"] == commands[side].opening
+        assert row["mode_ctrl_monotonic"] <= row["joint_ctrl_monotonic"] <= row["gripper_ctrl_monotonic"]
+
+
+@pytest.mark.parametrize("abort_at", [1, 2, 3, None])
+def test_rua_guards_every_send_and_registers_only_its_echoes(abort_at):
+    import struct
+    from unittest.mock import Mock, call
+    from bimanual_vla.rua.piper_servo import publish_right
+
+    bus = Mock()
+    q = ex.joint_units(np.array([1, 2, -3, 4, -5, 6]) / ex.RAD_FACTOR)
+    checks = 0
+
+    def guard():
+        nonlocal checks
+        checks += 1
+        if checks == abort_at:
+            raise RuntimeError("stop")
+
+    def send():
+        publish_right(bus.driver, q, ex.jaw_units(.04135), 100, guard, bus.reader)
+
+    if abort_at:
+        with pytest.raises(RuntimeError, match="stop"):
+            send()
+    else:
+        send()
+    calls = [
+        call.reader.expect(0x151, bytes([1, 1, 100, 0, 0, 0, 0, 0])),
+        call.driver.ModeCtrl(1, 1, 100, 0),
+        call.reader.expect(0x155, struct.pack(">ii", 1, 2)),
+        call.reader.expect(0x156, struct.pack(">ii", -3, 4)),
+        call.reader.expect(0x157, struct.pack(">ii", -5, 6)),
+        call.driver.JointCtrl(*q),
+        call.reader.expect(0x159, struct.pack(">iHBB", 41350, 200, 1, 0)),
+        call.driver.GripperCtrl(41350, 200, 1, 0)]
+    assert bus.mock_calls == calls[:{1: 0, 2: 2, 3: 6, None: 8}[abort_at]]
+
+
+def test_path_clock_reaches_short_endpoint_without_motor_margin():
+    from bimanual_vla.deployment.servo import RuckigJointPlanner, ServoConfig
+
+    config = ServoConfig()
+    planner = RuckigJointPlanner.path_clock(.0002, config)
+    positions, speeds, accelerations = planner.sample_checked(round(planner.duration * config.hz))
+    assert np.all(np.diff(positions[:, 0]) >= 0)
+    assert positions[-1, 0] == pytest.approx(.0002)
+    assert abs(speeds[-1, 0]) < 1e-9
+    assert abs(accelerations[-1, 0]) < 1e-9

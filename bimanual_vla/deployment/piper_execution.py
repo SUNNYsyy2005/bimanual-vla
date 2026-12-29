@@ -1,10 +1,89 @@
 """Piper feedback decisions shared by native, policy and RUA controllers.
 
-No SDK, transport, or command publishing here. Each caller owns its clock,
-mode, safety limits and authority to resume.
+The caller owns the SDK connection, publishing clock and safety checks.
+The synchronous MOVE_J publisher never starts a thread or queues a target.
 """
+from dataclasses import dataclass
+import struct
+import time
+
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+
+RAD_FACTOR = 57295.7795
+GRIPPER_FACTOR = 1_000_000.0
+PIPER_CTRL_MODE_CAN = 0x01
+PIPER_MOVE_MODE_J = 0x01
+
+
+def joint_units(joints):
+    """Round radians once to the six signed Piper millidegree values."""
+    raw = np.rint(np.asarray(joints, dtype=float) * RAD_FACTOR)
+    if raw.shape != (6,) or not np.all((raw >= -2**31) & (raw < 2**31)):
+        raise ValueError("Invalid Piper joint command")
+    return tuple(map(int, raw))
+
+
+def jaw_units(opening):
+    return round(float(opening) * GRIPPER_FACTOR)
+
+
+@dataclass(frozen=True)
+class MoveJCommand:
+    """Validated wire units. None omits that actuator from this tick."""
+    joints: tuple[int, ...] | None
+    opening: int | None
+
+    def __post_init__(self):
+        if self.joints is None and self.opening is None:
+            raise ValueError("Empty Piper command")
+        if self.joints is not None:
+            struct.pack(">6i", *self.joints)
+        if self.opening is not None:
+            struct.pack(">i", self.opening)
+
+
+def publish_move_j(drivers, commands, *, speed_pct, effort, mit=False,
+                   guard=None, expect=None):
+    """Publish one tick in VLA order. Stop on the first guard or SDK error."""
+    if not commands or any(side not in drivers for side in commands):
+        raise ValueError("Missing Piper command or driver")
+    mode = (PIPER_CTRL_MODE_CAN, PIPER_MOVE_MODE_J, speed_pct, 0xAD if mit else 0)
+    mode_frame = bytes((*mode, 0, 0, 0, 0))
+    jaw_frames = {side: struct.pack(">iHBB", cmd.opening, effort, 1, 0)
+                  for side, cmd in commands.items() if cmd.opening is not None}
+    traces = {side: {} for side in commands}
+    for side, cmd in commands.items():
+        if cmd.joints is None:
+            continue
+        if guard is not None:
+            guard()
+        if expect is not None:
+            expect(side, 0x151, mode_frame)
+        drivers[side].ModeCtrl(*mode)
+        traces[side]["mode_ctrl_monotonic"] = time.monotonic()
+    for side, cmd in commands.items():
+        if cmd.joints is None:
+            continue
+        if guard is not None:
+            guard()
+        if expect is not None:
+            for k in range(3):
+                expect(side, 0x155+k, struct.pack(">ii", *cmd.joints[2*k:2*k+2]))
+        drivers[side].JointCtrl(*cmd.joints)
+        traces[side].update(piper_jointctrl_units=list(cmd.joints),
+                            joint_ctrl_at=time.time(), joint_ctrl_monotonic=time.monotonic())
+    for side, frame in jaw_frames.items():
+        if guard is not None:
+            guard()
+        if expect is not None:
+            expect(side, 0x159, frame)
+        opening = commands[side].opening
+        drivers[side].GripperCtrl(opening, effort, 0x01, 0)
+        traces[side].update(piper_gripperctrl_units=opening,
+                            gripper_ctrl_at=time.time(), gripper_ctrl_monotonic=time.monotonic())
+    return traces
 
 
 def firmware_fault(status, code):

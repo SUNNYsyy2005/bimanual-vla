@@ -7,8 +7,18 @@ import time
 import numpy as np
 
 from bimanual_vla.deployment.hardware_safety import query_limits
-from bimanual_vla.deployment.piper_execution import dwell, stationary
+from bimanual_vla.deployment.piper_execution import MoveJCommand, dwell, jaw_units, publish_move_j, stationary
 from . import motion_log
+
+
+def publish_right(driver, joints, opening, speed_pct, guard, reader=None):
+    """RUA keeps its 200 effort setting and optional segment-local echo checks."""
+    def expect(side, key, payload):
+        reader.expect(key, payload)
+
+    return publish_move_j({"right": driver}, {"right": MoveJCommand(joints, opening)},
+                          speed_pct=speed_pct, effort=200, guard=guard,
+                          expect=expect if reader is not None else None)
 
 
 class EndpointDwell:
@@ -65,7 +75,7 @@ class EpisodeWriter:
             result = arm._follow_route(obs, route, self.driver, live, stop, gentle,
                                        collision_check=collision_check)
             if route[0, 6] != route[-1, 6]:
-                self.jaw = round(route[-1, 6] * arm.GRIPPER_FACTOR)
+                self.jaw = jaw_units(route[-1, 6])
             return result
 
         if not self.busy.acquire(blocking=False):

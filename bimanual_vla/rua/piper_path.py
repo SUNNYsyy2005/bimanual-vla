@@ -6,6 +6,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from bimanual_vla.deployment.client import ExecutionBlocked
+from bimanual_vla.deployment.piper_execution import joint_units
+from bimanual_vla.deployment.servo import RuckigJointPlanner, ServoConfig, ServoError
 from . import planning, right_arm as arm
 from .piper_limits import check_reference, outside_zero
 
@@ -250,7 +252,6 @@ def preflight(path, views, check, *, collision_check=True):
 def servo_settings():
     """Snapshot the saved inference limits once per goal, capped at the approved profile."""
     from bimanual_vla.collection.gui import load_gui_preferences
-    from bimanual_vla.deployment.servo import ServoConfig
 
     prefs = load_gui_preferences()
     defaults = ServoConfig()
@@ -300,14 +301,10 @@ def _curve_limits(curve, speed, config):
 
 def _joint_profiles(path, speed, gentle, config, segmented):
     """A synchronized scalar clock follows the IK knots without stopping at each one."""
-    import ruckig
     from scipy.interpolate import CubicSpline
 
     if not 0 < speed <= config.max_velocity:
         raise ValueError("Invalid driver speed")
-    generator = ruckig.Ruckig(1, 1 / config.hz)
-    inputs = ruckig.InputParameter(1)
-    inputs.duration_discretization = ruckig.DurationDiscretization.Discrete
     elapsed = 0.
     for start, end in _runs(path, segmented):
         knots = path[start:end+1, :6]
@@ -319,16 +316,17 @@ def _joint_profiles(path, speed, gentle, config, segmented):
             xyz = np.array([tcp(q)[:3, 3] for q in path[start:end+1]])
             slope = np.linalg.norm(np.diff(xyz, axis=0), axis=1) / np.diff(distances)
             scale = max(scale, 1.15 * speed * slope.max() / cap)
-        inputs.max_velocity = [speed / scale]
-        inputs.max_acceleration = [config.max_acceleration / scale**2]
-        inputs.max_jerk = [config.max_jerk / scale**3]
-        inputs.target_position = [distances[-1]]
-        trajectory = ruckig.Trajectory(1)
-        result = generator.calculate(inputs, trajectory)
-        elapsed += trajectory.duration
-        if int(result) < 0 or not 0 < trajectory.duration <= elapsed <= 60:
+        timing = ServoConfig(hz=config.hz, max_velocity=speed / scale,
+                             max_acceleration=config.max_acceleration / scale**2,
+                             max_jerk=config.max_jerk / scale**3)
+        try:
+            clock = RuckigJointPlanner.path_clock(distances[-1], timing)
+        except ServoError as exc:
+            raise ValueError(f"Invalid Ruckig trajectory: {exc}") from exc
+        elapsed += clock.duration
+        if not 0 < clock.duration <= elapsed <= 60:
             raise ValueError("Invalid Ruckig trajectory or duration exceeds 60 s")
-        yield start, end, curve, trajectory
+        yield start, end, curve, clock
     if not elapsed:
         raise ValueError("Empty joint trajectory")
 
@@ -370,10 +368,18 @@ def samples(path, speed, gentle, *, config=None, segmented=False):
         yield from _grip_samples(path, gentle)
         return
     config = config or servo_settings()
-    for start, end, curve, trajectory in _joint_profiles(path, speed, gentle, config, segmented):
-        ticks = round(trajectory.duration * config.hz)
-        for i in range(1, ticks):
-            distance = trajectory.at_time(i / config.hz)[0][0]
+    for start, end, curve, clock in _joint_profiles(path, speed, gentle, config, segmented):
+        ticks = round(clock.duration * config.hz)
+        if ticks < 1:
+            raise ValueError("Ruckig path shorter than one tick")
+        try:
+            distances = clock.sample_checked(ticks)[0][:, 0]
+        except ServoError as exc:
+            raise ValueError(f"Invalid Ruckig samples: {exc}") from exc
+        if (np.any(np.diff(distances) < 0) or not np.isfinite(distances).all()
+                or abs(distances[-1] - curve.x[-1]) > 1e-9):
+            raise ValueError("Invalid Ruckig path progress")
+        for distance in distances[:-1]:
             if not 0 <= distance <= curve.x[-1]:
                 raise ValueError("Ruckig left the checked path")
             j = min(end - 1, start + np.searchsorted(curve.x, distance, side="right") - 1)
@@ -400,7 +406,7 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
     for j, point in commands:
         check()
         q = point.copy()
-        q[:6] = np.rint(q[:6] * arm.RAD_FACTOR) / arm.RAD_FACTOR
+        q[:6] = np.asarray(joint_units(q[:6])) / arm.RAD_FACTOR
         check_reference(q, limits, executed[-1], driver_limits,
                         f"Quantized reference {len(executed)}")
         # Compare to the nearest point on this source segment. Bound TCP
