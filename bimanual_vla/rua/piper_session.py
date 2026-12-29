@@ -183,6 +183,10 @@ class PiperSession(Session):
         else:
             self.vision.update(new.scene, self.seq, new.q)
         self.det = segmentation.locate(new.scene, self.targets, self.vision.measure)
+        for index, target in enumerate(self.targets):
+            note = getattr(self.det, "rim_notes", {}).get(target.text)
+            if note:
+                motion_log.record("rim_fit", seq=self.seq, target_index=index, result=note)
         self.notify((f"Fast-RUA · {self.count} verified{warning}\n{self.det.hint}", self.det))
         if self.det.issues:
             if all(i.endswith(": multiple matches") for i in self.det.issues) and not self.moved:

@@ -11,23 +11,32 @@ def sectors(xy):
     return len(np.unique(np.floor((np.arctan2(xy[:, 1], xy[:, 0]) + np.pi)*4/np.pi) % 8))
 
 
-def support(cloud, center, radius):
+def support(cloud, center, radius, *, diagnostics=None):
     """Robust local z = ax + by + c, centered at the object."""
     xy = cloud[:, :2] - center
     distance = np.linalg.norm(xy, axis=1)
     use = (distance > radius+.015) & (distance < radius+.085) & (abs(cloud[:, 2]) < .08)
     xy, z = xy[use], cloud[use, 2]
     if len(z) < 100:
+        if diagnostics is not None:
+            diagnostics.append(f"support points {len(z)} < 100")
         return None
     plane = np.array([0., 0., np.median(z)])
     design = np.column_stack((xy, np.ones(len(z))))
     for band in (.015, .008, .005):
         good = abs(design @ plane-z) < band
-        if good.sum() < max(80, .5*len(z)) or sectors(xy[good]) < 5:
+        coverage = sectors(xy[good])
+        if good.sum() < max(80, .5*len(z)) or coverage < 5:
+            if diagnostics is not None:
+                diagnostics.append(f"support inliers {good.sum()}/{len(z)}, sectors {coverage}/8 "
+                                   f"at {band*1000:.0f} mm (need 80, 50%, 5 sectors)")
             return None
         plane = np.linalg.lstsq(design[good], z[good], rcond=None)[0]
-    if np.linalg.norm(plane[:2]) <= .15:
+    slope = np.linalg.norm(plane[:2])
+    if slope <= .15:
         return plane
+    if diagnostics is not None:
+        diagnostics.append(f"support slope {slope:.3f} > 0.15")
 
 
 @dataclass(frozen=True)
@@ -72,16 +81,21 @@ class Rim:
                                 (abs(np.linalg.norm(local[:, :2]-self.center, axis=1)-self.radius)<.012)) >= 8
 
 
-def estimate(views, label, mask):
+def estimate(views, label, mask, *, diagnostics=None):
     """Project the mask outline to the upper surface and reject partial/poor fits."""
+    def reject(reason):
+        if diagnostics is not None:
+            diagnostics.append(reason)
+        return None
+
     mask = np.asarray(mask) > 0
     if mask[[0, -1]].any() or mask[:, [0, -1]].any():
-        return None
+        return reject("mask touches image edge")
     frame = views.frames[label]
     raw = frame.points_xyz_m
     selected = mask & rgbd.valid(raw)
     if selected.sum() < max(120, .6*mask.sum()):
-        return None
+        return reject(f"valid depth {selected.sum()}/{mask.sum()} pixels (need 120 and 60%)")
     matrix = views.matrices[label]
     points = rgbd.transform(raw[selected], matrix)
     top = np.percentile(points[:, 2], 95)
@@ -89,24 +103,29 @@ def estimate(views, label, mask):
     fx, fy, cx, cy = frame.intrinsics
     rays = np.column_stack(((x-cx)/fx, (y-cy)/fy, np.ones(len(x)))) @ matrix[:3,:3].T
     if np.any(rays[:, 2] > -.2) or matrix[2, 3] <= top:
-        return None
+        return reject(f"view too shallow (ray z {rays[:, 2].max():.2f}, "
+                      f"height over rim {(matrix[2, 3]-top)*1000:.0f} mm)")
     outline = matrix[:2, 3]+rays[:, :2]*((top-matrix[2,3])/rays[:, 2:3])
     center, radius, residual = circle(outline)
     if not .02 <= radius <= .13 or residual > .15*radius:
-        return None
+        return reject(f"radius {radius*1000:.1f} mm (20-130), contour error P90 "
+                      f"{residual*1000:.1f} mm (limit {150*radius:.1f})")
     band = points[(abs(points[:, 2]-top)<.009) &
                   (abs(np.linalg.norm(points[:, :2]-center, axis=1)-radius)<.012)]
-    if len(band) < 25 or sectors(band[:, :2]-center) < 4:
+    coverage = sectors(band[:, :2]-center)
+    if len(band) < 25 or coverage < 4:
+        return reject(f"rim points {len(band)}, sectors {coverage}/8 (need 25 and 4)")
+    plane = support(views.cloud(label), center, radius, diagnostics=diagnostics)
+    if plane is None:
         return None
-    plane = support(views.cloud(label), center, radius)
-    if plane is None or not .015 < top-plane[2] < .18:
-        return None
+    if not .015 < top-plane[2] < .18:
+        return reject(f"rim height {(top-plane[2])*1000:.1f} mm outside 15-180")
     # Pick an observed arc with radial support, never the center of the bowl.
     angles = np.arange(24)*np.pi/12
     sites = center + radius*np.column_stack((np.cos(angles), np.sin(angles)))
     scores = [np.count_nonzero(np.linalg.norm(band[:, :2]-s, axis=1)<.012) for s in sites]
     if max(scores) < 8:
-        return None
+        return reject(f"best grasp arc has {max(scores)} points (need 8)")
     # Prefer visible arcs facing the fixed base. Keep separated alternatives
     # for IK failures rather than guessing an unobserved point on the circle.
     candidates = sorted((i for i, score in enumerate(scores) if score >= 8),

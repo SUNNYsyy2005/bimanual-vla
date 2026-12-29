@@ -57,7 +57,11 @@ class Pickup:
             refuse("rim_pick plans only. Inspect the plan before pickup_step(id).")
         rim = self._rim(target)
         if rim is None:
-            refuse("No current depth-supported pick rim. Reobserve the named target.")
+            labels = [t.text for t in self.s.targets if t.role != "place"]
+            if target not in labels:
+                refuse(f"Pick target name does not match. Use the exact pick label from {labels!r}.")
+            detail = getattr(self.s.det, "rim_notes", {}).get(target, "No bowl rim measurement")
+            refuse(f"No current depth-supported pick rim. {detail}. Reobserve the named target.")
         reason = "No alternative supported arc. Reobserve the bowl."
         for angle in (rim.angle, *rim.alternatives)[:4]:
             self.s.stop.check()

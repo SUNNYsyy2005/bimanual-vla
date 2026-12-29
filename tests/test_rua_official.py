@@ -2782,3 +2782,93 @@ def test_idle_j4_rejects_late_status_change():
     assert watch.settled
     with pytest.raises(RuntimeError, match="J4 status"):
         _j4_cycle(watch, 46, 304, status=1)
+
+
+@pytest.mark.parametrize("case", ["initial", "pulse", "missing", "persistent"])
+def test_idle_j4_rechecks_transient_evidence(case):
+    watch = arm.IdleJ4()
+
+    def run():
+        for i in range(65):
+            raw = 0 if i < 4 else 304
+            speed = ([-74, 63, -53][i-2] if case == "pulse" and 2 <= i <= 4
+                     else 80 if case == "persistent" else 0)
+            motor = case != "missing" and (case != "initial" or i >= 2)
+            _j4_cycle(watch, i, raw, speed=speed, motor=motor)
+            if i < 44:
+                assert not watch.settled
+
+    if case in ("missing", "persistent"):
+        with pytest.raises(RuntimeError, match="Missing initial|Sustained J4"):
+            run()
+        assert not watch.settled
+    else:
+        run()
+        assert watch.settled and watch.zeros == 4
+        assert watch.first_motor_pending == (case == "initial")
+
+
+@pytest.mark.parametrize("case", ["agree", "different", "ambiguous", "both_sparse", "head_ok"])
+def test_rim_only_wrist_fallback(monkeypatch, case):
+    from PIL import Image
+    seg = autonomy.segmentation
+    y, x = np.indices((180, 180))
+    radius = np.hypot(x-90, y-90)
+    mask = radius <= 45
+    z = np.where(mask, np.where(radius > 39, .04, .01), -.02)
+    depth = .8-z
+    raw = np.stack(((x-90)*depth/600, (y-90)*depth/600, depth), axis=-1)
+    frames, matrices = {}, {}
+    for label in ("Overhead", "Right wrist"):
+        points = raw.copy()
+        if (label == "Overhead" and case != "head_ok") or case == "both_sparse":
+            points[mask & (x % 2 == 0)] = np.nan
+        frames[label] = SimpleNamespace(points_xyz_m=points, intrinsics=(600, 600, 90, 90),
+                                        color_rgb=np.zeros((180, 180, 3), np.uint8))
+        matrix = np.diag([1., -1., -1., 1.])
+        matrix[2, 3] = .8
+        if label == "Right wrist" and case == "different":
+            matrix[0, 3] = .045
+        matrices[label] = matrix
+    views = rgbd.Views(frames, matrices)
+    monkeypatch.setattr(seg, "request", lambda *a: {"image_id": 1, "masks": [{}]})
+    monkeypatch.setattr(seg, "_mask", lambda *a: (Image.fromarray(mask).convert("L"), [45, 45, 135, 135]))
+    wrist = Mock(return_value=SimpleNamespace(found=True, masks={"right_wrist": SimpleNamespace(pixels=mask)}))
+    if case == "ambiguous":
+        wrist.side_effect = ValueError("Ambiguous object in right_wrist")
+    det = seg.locate(views, [client.Target("black bowl", "pick")], wrist)
+    assert not det.issues
+    if case == "head_ok":
+        wrist.assert_not_called()
+        assert len(det.rims) == 1
+        return
+    wrist.assert_called_once_with("black bowl", cams="right_wrist")
+    assert "Overhead valid depth" in det.hint and "60%" in det.hint
+    note = det.rim_notes["black bowl"]
+    if case == "agree":
+        assert len(det.rims) == 1 and "Right wrist rim confirmed" in note
+        assert det.rims[0][1].radius == pytest.approx(.057, abs=.002)
+    else:
+        assert not det.rims
+        assert {"different": "differs by", "ambiguous": "Ambiguous",
+                "both_sparse": "Right wrist valid depth"}[case] in note
+
+
+@pytest.mark.parametrize("target", ["black bowl", "other bowl"])
+def test_rim_pick_reports_name_or_depth_issue(sim, monkeypatch, target):
+    monkeypatch.setattr(client, "extract_targets", lambda *a: [client.Target("black bowl", "pick")])
+    monkeypatch.setattr(autonomy.segmentation, "locate", lambda *a: SimpleNamespace(
+        issues=[], hint="uncertain", rims=(), rim_notes={"black bowl": "Overhead rim points 12"}))
+    sim.replies.side_effect = [reply(f"robot.rim_pick({target!r})"), reply(status="stuck")]
+    assert "0 verified" in sim.run()
+    sim.execute.assert_not_called()
+    expected = "Overhead rim points 12" if target == "black bowl" else "Pick target name does not match"
+    assert expected in str(sim.replies.call_args_list[-1])
+
+
+def test_idle_j4_rejects_speed_outside_passive_capture():
+    watch = arm.IdleJ4()
+    _j4_cycle(watch, 0, 304)
+    _j4_cycle(watch, 1, 0)
+    with pytest.raises(RuntimeError, match="outside observed idle range"):
+        _j4_cycle(watch, 2, 304, speed=-200)

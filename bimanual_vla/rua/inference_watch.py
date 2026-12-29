@@ -68,6 +68,11 @@ class WaitTrace:
             raise RuntimeError("Joint excursion reversed during inference")
 
     def log(self):
+        if self.j4 is not None and self.j4.zeros:
+            motion_log.record("idle_j4", peak_speed_raw=self.j4.peak_speed,
+                              first_motor_pending=self.j4.first_motor_pending,
+                              motor=self.j4.motor, invalid=self.j4.invalid,
+                              fast_samples=self.j4.fast_samples)
         motion_log.record("inference_wait", samples=self.samples, elapsed_s=time.monotonic()-self.started,
                           peak=self.peak, largest_step=self.step, max_gap_s=self.max_gap,
                           j4_zero_frames=self.j4.zeros if self.j4 is not None else 0,
@@ -119,6 +124,10 @@ def request(obs, guard, deadline, stop, url, token, payload, report):
                             f"\nPeak drift J{joint+1}: {np.degrees(trace.peak[joint]):.3f} deg"
                             f" · gripper {trace.last[6]*1000:.2f} mm", None))
                     next_report = trace.last_t + 2.
+        except RuntimeError as exc:
+            if trace.j4 is not None and trace.j4.zeros and "J4" in str(exc):
+                motion_log.record("idle_j4_stop", reason=str(exc))
+            raise
         finally:
             trace.log()
     check()

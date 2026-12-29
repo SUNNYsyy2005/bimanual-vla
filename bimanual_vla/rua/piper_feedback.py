@@ -41,32 +41,48 @@ class IdleJ4:
 
     def __init__(self):
         self.pending = self.motor = self.stable = self.started = None
-        self.invalid = False
+        self.invalid = ""
+        self.first_stamp = None
+        self.first_motor_pending = False
+        self.fast_samples = self.peak_speed = 0
         self.previous_pair = None
         self.zeros = 0
         self.settled = False
 
     def accept(self, key, data, stamp):
+        if self.first_stamp is None:
+            self.first_stamp = stamp
         if key == 0x254:
             speed, _, position = struct.unpack(">hhi", data)
+            self.peak_speed = max(self.peak_speed, abs(speed))
+            self.fast_samples = self.fast_samples + 1 if abs(speed) > 50 else 0
             if self.zeros:
-                self.invalid |= not 0 < stamp - self.motor[0] <= .015
-            if self.started is not None:
-                self.invalid |= position not in (4, 5) or abs(speed) > 50
+                if self.motor is None:
+                    if stamp - self.first_stamp > .015:
+                        raise RuntimeError("Missing initial J4 motor feedback")
+                elif not 0 < stamp - self.motor[0] <= .015:
+                    raise RuntimeError("J4 motor feedback gap")
+                if position not in (4, 5):
+                    raise RuntimeError(f"J4 motor position changed to {position}")
+                # A short pulse invalidates the dwell, never authorizes a move.
+                if abs(speed) > 151:  # Largest isolated pulse in the passive capture.
+                    raise RuntimeError(f"J4 speed outside observed idle range, raw {speed}")
+                if self.fast_samples >= 4:
+                    raise RuntimeError(f"Sustained J4 motor speed, raw {speed}")
                 if position != 5 or abs(speed) >= 10:
+                    if self.started is None:
+                        self.started = stamp
+                    self.settled = False
                     self.stable = None
-            elif self.settled and (position != 5 or abs(speed) >= 10):
-                # A later speed transient requires a new uninterrupted dwell.
-                self.invalid |= position not in (4, 5)
-                self.started = stamp
-                self.settled = False
-                self.stable = None
             self.motor = stamp, position, abs(speed)
         elif key == 0x2A6:
             raw = struct.unpack_from(">i", data, 4)[0]
-            self.invalid |= self.pending is not None or raw not in (0, 304)
-            if self.previous_pair is not None:
-                self.invalid |= not 0 < stamp - self.previous_pair <= .0075
+            if self.pending is not None:
+                self.invalid = "missing paired status"
+            if raw not in (0, 304):
+                self.invalid = f"unexpected angle raw {raw}"
+            if self.previous_pair is not None and not 0 < stamp - self.previous_pair <= .0075:
+                self.invalid = "joint feedback gap"
             self.previous_pair = stamp
             self.pending = stamp, raw
             if raw == 0:
@@ -75,17 +91,28 @@ class IdleJ4:
                 self.stable = None
                 if self.started is None:
                     self.started = stamp
-                    self.invalid |= (self.motor is None or self.motor[1] != 5
-                                     or self.motor[2] >= 10 or not 0 <= stamp-self.motor[0] <= .015)
+                    if self.motor is None:
+                        self.first_motor_pending = True
+                        if stamp - self.first_stamp > .015:
+                            raise RuntimeError("Missing initial J4 motor feedback")
+                    elif not 0 <= stamp - self.motor[0] <= .015:
+                        self.invalid = "stale motor feedback"
+                    elif self.motor[1] not in (4, 5) or self.motor[2] > 151 or self.fast_samples >= 4:
+                        self.invalid = f"motor position {self.motor[1]}, speed {self.motor[2]}"
         elif key == 0x2A1 and self.pending is not None:
             # The status preceding 2A6 describes the previous cycle.
             when, raw = self.pending
             self.pending = None
-            self.invalid |= not 0 < stamp - when <= .006 or data[4] != int(raw == 0)
+            if not 0 < stamp - when <= .006 or data[4] != int(raw == 0):
+                self.invalid = f"angle {raw}, status {data[4]}, delay {(stamp-when)*1000:.2f} ms"
             if self.zeros:
                 if self.invalid:
-                    raise RuntimeError("Inconsistent idle J4 status")
-                if self.motor is None or not 0 <= stamp - self.motor[0] <= .015:
+                    raise RuntimeError(f"Inconsistent idle J4 status: {self.invalid}")
+                if self.motor is None:
+                    if stamp - self.first_stamp <= .015:
+                        return
+                    raise RuntimeError("Missing initial J4 motor feedback")
+                if not 0 <= stamp - self.motor[0] <= .015:
                     raise RuntimeError("Missing recent J4 motor feedback")
             if self.started is None:
                 return
@@ -100,7 +127,7 @@ class IdleJ4:
                 self.settled = True
                 self.started = None
         if self.zeros and self.invalid:
-            raise RuntimeError("Inconsistent idle J4 feedback")
+            raise RuntimeError(f"Inconsistent idle J4 feedback: {self.invalid}")
 
 
 class MotionFeedback:
