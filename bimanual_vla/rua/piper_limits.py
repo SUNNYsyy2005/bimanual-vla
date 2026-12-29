@@ -24,3 +24,21 @@ def check_limits(q, limits, *, measured=False, phase="Command"):
         raise ValueError(f"{phase}: J{i+1} {math.degrees(q[i]):.4f} deg outside "
                          f"[{math.degrees(low):.4f}, {math.degrees(high):.4f}] deg "
                          f"by {math.degrees(offset):.4f} deg")
+
+
+def inward_j2(previous, value):
+    """Only the negative prefix may stay level or advance toward zero."""
+    return -J2_ZERO_OFFSET <= previous <= value < 0
+
+
+def check_reference(q, limits, previous, driver_limits, phase):
+    """Allow only inward, driver-legal quantized references during startup."""
+    if q[1] >= 0:
+        check_limits(q, limits, phase=phase)
+        return
+    if not inward_j2(previous, q[1]):
+        raise ValueError(f"{phase}: J2 moved outward or returned below zero")
+    check_limits(q, limits, measured=True, phase=phase)
+    if driver_limits is None:
+        raise ValueError(f"{phase}: missing driver limits for J2 startup")
+    check_limits(q, driver_limits, phase=f"{phase} still below zero, driver limits")

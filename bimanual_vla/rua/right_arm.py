@@ -14,7 +14,7 @@ from bimanual_vla.collection.can_identity import resolve_can_selector
 from bimanual_vla.collection.home import competing_controller_processes
 from bimanual_vla.collection.output import require_can_interface_up
 from bimanual_vla.deployment.client import PiperContinuousIK, RAD_FACTOR, GRIPPER_FACTOR, connect_piper
-from .piper_limits import GRIPPER_MAX_M, check_limits
+from .piper_limits import GRIPPER_MAX_M, check_limits, check_reference
 from bimanual_vla.deployment.execution_defaults import DEFAULT_INFERENCE_SPEED_PCT
 from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD, effective_speed
 from bimanual_vla.deployment.trajectory import smootherstep
@@ -494,8 +494,10 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
     name = obs.binding[1]
     if binding() != obs.binding or driver.GetCanName() != name:
         raise RuntimeError("Right CAN binding changed")
-    limits = piper_path.joint_limits(driver._vla_joint_limits)
-    motion_log.record("route", actual=path[0], target=path[-1], limits=limits, depth=collision_check)
+    driver_limits = np.array(driver._vla_joint_limits, dtype=float, copy=True)
+    limits = piper_path.joint_limits(driver_limits)
+    motion_log.record("route", actual=path[0], target=path[-1], limits=limits,
+                      driver_limits=driver_limits, depth=collision_check)
     check_limits(path[0], limits, measured=True, phase="Route start")
     for i, point in enumerate(path[1:], 1):
         check_limits(point, limits, phase=f"Waypoint {i}")
@@ -513,13 +515,19 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         current = feedback(name)
         check_limits(current, limits, measured=True, phase="Initial stability")
         check_pose(current, start, phase="Initial stability", joint_limit=.0003, grip_limit=.0001)
-    if start[1] < 0 or path[0, 1] < 0:
+    if min(start[1], current[1], path[0, 1]) < 0:
+        start = current.copy()
         if grip or path[1, 1] <= start[1]:
             raise RuntimeError("J2 below zero. Require an inward joint path before gripping.")
+        path = path.copy()
+        path[0] = start
+        path[:, 6] = start[6]
+        piper_path.check_segments(path)
     # Check the full duration before sending. Monitored segments are retimed
     # from actual feedback at each subsequent boundary.
     if not collision_check:
-        commands = piper_path.checked_commands(path, speed, gentle, config, limits, stop.check)
+        commands = piper_path.checked_commands(path, speed, gentle, config, limits, stop.check,
+                                              driver_limits=driver_limits)
         return _send_segment(obs, path, driver, live, stop, start, commands, config,
                              collision_check=False)
     piper_path.check_duration(path, speed, gentle, config)
@@ -532,7 +540,8 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         fixed = slice(0, 6) if grip else slice(6, 7)
         segment[1, fixed] = start[fixed]
         try:
-            commands = piper_path.checked_commands(segment, speed, gentle, config, limits, stop.check)
+            commands = piper_path.checked_commands(segment, speed, gentle, config, limits, stop.check,
+                                                  driver_limits=driver_limits if i == 1 else None)
             start = _send_segment(obs, segment, driver, live, stop, start,
                                   commands, config, first=i == 1, planned=path[i],
                                   intermediate=i < len(path)-1)
@@ -609,6 +618,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
     jaw_history = deque(maxlen=6)
     _, name, index = obs.binding
     limits = driver._vla_joint_limits
+    startup = first and not grip and start[1] < 0
+    j2_floor = start[1] if startup else 0.
     history = deque(maxlen=80)
     done, ready = threading.Event(), threading.Event()
     failure = []
@@ -705,9 +716,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     actual = _decode(frames)
                     motion_log.record("tick", actual=actual, reference=last, tick=tick,
                                       depth=completed, feedback_time=reader.joint_time)
-                    check_limits(actual, limits, measured=start[1] < 0, phase="Motion feedback")
-                    if actual[1] < min(start[1], 0.) - 1e-9:
+                    check_limits(actual, limits, measured=startup, phase="Motion feedback")
+                    if actual[1] < j2_floor:
                         raise RuntimeError("J2 moved farther outside its lower limit")
+                    j2_floor = min(actual[1], 0.)
                     history.append((time.monotonic(), actual))
                     motion_phase = f"Motion tick {tick}/{len(commands)}"
                     if last is start:
@@ -731,6 +743,13 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if hold is not None:
                     break
                 check_limits(command, limits)
+                if not grip:
+                    joints = tuple(map(int, np.rint(command[:6]*RAD_FACTOR)))
+                    quantized = command.copy()
+                    quantized[:6] = np.asarray(joints) / RAD_FACTOR
+                    check_limits(quantized, limits, phase="CAN command")
+                    check_reference(quantized, NOMINAL_JOINT_LIMITS_RAD, max(last[1], j2_floor),
+                                    limits, "CAN command")
                 guard()
                 if grip:
                     opening = round(command[6]*GRIPPER_FACTOR)
@@ -740,7 +759,6 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     reader.expect(0x151, bytes([1, 1, DEFAULT_INFERENCE_SPEED_PCT, 0, 0, 0, 0, 0]))
                     driver.ModeCtrl(0x01, 0x01, DEFAULT_INFERENCE_SPEED_PCT, 0x00)
                     guard()
-                    joints = tuple(map(int, np.rint(command[:6]*RAD_FACTOR)))
                     for k in range(3):
                         reader.expect(0x155+k, struct.pack(">ii", *joints[2*k:2*k+2]))
                     driver.JointCtrl(*joints)
@@ -768,6 +786,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 final = _decode(frames)
                 motion_log.record("settle", actual=final, target=planned, sample=sample)
                 check_limits(final, limits)
+                if final[1] < j2_floor:
+                    raise RuntimeError("J2 moved farther outside its lower limit while settling")
+                j2_floor = min(final[1], 0.)
                 if grip:
                     _check_jaw_tracking(final, last, frames, start[6], planned[6], "Gripper settling")
                 else:
@@ -775,6 +796,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 history.append((time.monotonic(), final))
                 if sample < 18:
                     continue
+                check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
                 expired = sample == 50 or time.monotonic() >= deadline
                 try:
                     if grip:

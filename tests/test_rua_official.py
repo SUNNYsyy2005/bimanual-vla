@@ -1657,7 +1657,7 @@ def test_tcp_waypoint_requires_checked_route_and_same_observation(sim, case):
     assert ("1 verified" if case == "waypoint" else "0 verified") in result
 
 
-def test_j2_zero_offset_is_only_a_measurement(monkeypatch):
+def test_j2_zero_offset_cannot_override_driver_limits(monkeypatch):
     q = np.r_[np.deg2rad([-87.901, -.113, -6.496, .797, 25.76, 3.009]), .0006]
     limits = arm.NOMINAL_JOINT_LIMITS_RAD
     arm.check_limits(q, limits, measured=True)
@@ -1686,6 +1686,67 @@ def test_j2_zero_offset_is_only_a_measurement(monkeypatch):
                               False, collision_check=depth)
     driver.JointCtrl.assert_not_called()
     driver.ModeCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("offset", [-97, -113])
+@pytest.mark.parametrize("depth", [True, False])
+def test_j2_inward_startup(monkeypatch, offset, depth):
+    mock_motion_feedback(monkeypatch)
+    q = np.r_[np.array([-87901, offset, -6496, 797, 25760, 3009])/arm.RAD_FACTOR, .0006]
+    goal = q.copy()
+    goal[1] = .01
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
+    driver._vla_joint_limits[1, 0] = np.deg2rad(-.5)  # synthetic hardware range
+    driver.GetCanName.return_value = ID[1]
+
+    def send(*raw):
+        q[:6] = np.asarray(raw)/arm.RAD_FACTOR
+
+    def fresh():
+        time.sleep(.01)
+        views = scene()
+        views.arm = ID[0]
+        return views
+
+    driver.JointCtrl.side_effect = send
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "feedback", lambda _: q.copy())
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda _: ID[2])
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .04)
+    monkeypatch.setattr(arm, "scene_cloud", lambda _: None)
+    stop = autonomy.RunGuard()
+    monkeypatch.setattr(stop, "wait", lambda _: False)
+    obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+    result = arm._follow_route(obs, np.array([q, goal]), driver, SimpleNamespace(fresh=fresh),
+                               stop, False, collision_check=depth)
+    refs = [call.args[1] for call in driver.JointCtrl.call_args_list]
+    assert offset <= refs[0] < 0 < refs[-1]
+    assert np.all(np.diff(refs) >= 0)
+    np.testing.assert_allclose(result, goal, atol=.00002)
+
+
+def test_j2_startup_no_reentry_or_negative_goal():
+    from bimanual_vla.rua.piper_limits import check_reference
+    limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    driver = limits.copy()
+    driver[1, 0] = np.deg2rad(-.5)
+    start = np.r_[np.deg2rad([-87.901, -.113, -6.496, .797, 25.76, 3.009]), .0006]
+    mid = start.copy()
+    mid[1] *= .5
+    goal = start.copy()
+    goal[1] = .01
+    for previous in (mid, goal):
+        with pytest.raises(ValueError, match="J2"):
+            check_reference(start, limits, previous[1], driver, "test")
+        with pytest.raises(ValueError, match="joint2"):
+            arm.planning.check_route([previous, start, goal], None, startup=True)
+    with pytest.raises(ValueError, match="missing driver"):
+        check_reference(mid, limits, start[1], None, "test")
+    with pytest.raises(ValueError, match="joint2"):
+        arm.planning.check_route([start, mid], None, startup=True)
+    with pytest.raises(ValueError, match="joint2"):
+        arm.planning.check_route([start, mid, goal], None)
 
 
 def test_actual_gripper_limits_and_timing():

@@ -6,6 +6,7 @@ from scipy.spatial.transform import Rotation
 
 from bimanual_vla.deployment.client import ExecutionBlocked
 from . import planning, right_arm as arm
+from .piper_limits import check_reference
 
 # Midpoint of the inner pad contact surfaces in the pinned Pika URDF, link6 frame.
 # RUA points along local X and closes along Y. Piper points along local Z.
@@ -340,7 +341,7 @@ def samples(path, speed, gentle, *, config=None, segmented=False):
         yield end - 1, path[end].copy()
 
 
-def checked_commands(path, speed, gentle, config, limits, check):
+def checked_commands(path, speed, gentle, config, limits, check, *, driver_limits=None):
     """Compile and recheck the actual 100 Hz polyline, including CAN quantization."""
     commands = list(samples(path, speed, gentle, config=config))
     if not commands:
@@ -350,17 +351,16 @@ def checked_commands(path, speed, gentle, config, limits, check):
             check()
             arm.check_limits(point, limits, phase="Jaw trajectory")
         return commands
+    arm.check_limits(path[0], limits, measured=True, phase="Trajectory start")
+    arm.check_limits(path[-1], limits, phase="Trajectory target")
     executed = [path[0]]
     fk = arm.PiperContinuousIK()._kinematics
     for j, point in commands:
         check()
         q = point.copy()
         q[:6] = np.rint(q[:6] * arm.RAD_FACTOR) / arm.RAD_FACTOR
-        if path[0, 1] < 0 and q[1] < 0:
-            raise ValueError(f"Measured J2 {math.degrees(path[0,1]):.4f} deg. "
-                             f"Reference {len(executed)} still below zero after quantization. "
-                             "No command sent for this segment. Check encoder zero and driver limits.")
-        arm.check_limits(q, limits, phase=f"Quantized reference {len(executed)}")
+        check_reference(q, limits, executed[-1][1], driver_limits,
+                        f"Quantized reference {len(executed)}")
         # Compare to the nearest point on this source segment. Bound TCP
         # deviation even if a spline overshoots near a short IK interval.
         a = path[j, :6]
@@ -372,5 +372,9 @@ def checked_commands(path, speed, gentle, config, limits, check):
                 Rotation.from_matrix(r.T @ rot).magnitude() > .003):
             raise ValueError("Smoothed reference deviates from the checked IK path")
         executed.append(q)
-    preview(np.asarray(executed), check)
+    if path[0, 1] < 0:
+        check_segments(np.asarray(executed))
+        planning.check_route(executed, None, check, startup=True)
+    else:
+        preview(np.asarray(executed), check)
     return commands

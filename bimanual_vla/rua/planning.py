@@ -257,17 +257,18 @@ def check_path(start, goal, cloud=None):
     return check_route([start, goal], cloud)
 
 
-def check_route(joints, cloud, check=None):
+def check_route(joints, cloud, check=None, *, startup=False):
     """Build the scene once at the actual pose, then sample every joint-space segment."""
     import pinocchio as pin
     model, geometry = robot()
     data, scene = model.createData(), geometry.createData()
-    from .piper_limits import J2_ZERO_OFFSET
+    from .piper_limits import inward_j2
     path = [configuration(q) for q in joints]
     for index, point in enumerate(path):
         low, high = model.lowerPositionLimit, model.upperPositionLimit
-        if (index == 0 and len(path) > 1 and low[1] == 0 and
-                -J2_ZERO_OFFSET <= point[1] < 0 <= path[1][1]):
+        previous = path[index-1][1] if index else point[1]
+        if (low[1] == 0 and inward_j2(previous, point[1]) and
+                (path[-1][1] >= 0 if startup else index == 0 and len(path) > 1 and path[1][1] >= 0)):
             # Evaluate actual start geometry, never change the robot model.
             low = low.copy()
             low[1] = point[1]
