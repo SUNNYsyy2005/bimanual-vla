@@ -407,6 +407,35 @@ def test_background_does_not_hide_local_change(sim, before, after):
         autonomy.recheck(old, new)
 
 
+@pytest.mark.parametrize("before,after,ignore", [
+    (2., 3., True), (1.8, 2.1, True), (2.1, 1.8, True),
+    (.5, 2.1, False), (2.1, .5, False), (2.1, 0., False),
+    (np.nan, 2.1, False), (2.1, np.inf, False),
+])
+def test_wrist_distant_color_requires_two_background_measurements(sim, before, after, ignore):
+    old, new = (autonomy.capture(None, ID) for _ in range(2))
+    for obs, z in ((old, before), (new, after)):
+        frame = obs.scene.frames["Right wrist"]
+        frame.points_xyz_m[75:99, 4:28, 2] = z
+    frame.color_rgb[76:97, 5:26] = 255
+    if ignore:
+        assert "background change" in autonomy.recheck(old, new)
+    else:
+        with pytest.raises(autonomy.SceneChanged, match="Right wrist"):
+            autonomy.recheck(old, new)
+
+
+def test_wrist_far_depth_loss_and_near_change(sim):
+    old, new = (autonomy.capture(None, ID) for _ in range(2))
+    for obs, z in ((old, 1.8), (new, 2.2)):
+        frame = obs.scene.frames["Right wrist"]
+        frame.points_xyz_m[:50, :50, 2] = z
+    assert "background change" in autonomy.recheck(old, new)
+    frame.color_rgb[60:81, 60:81] = 255
+    with pytest.raises(autonomy.SceneChanged, match="local color change"):
+        autonomy.recheck(old, new)
+
+
 def test_wrist_change_uses_both_transforms(sim):
     old, new = (autonomy.capture(None, ID) for _ in range(2))
     old.scene.matrices["Right wrist"][0, 3] = 1.6

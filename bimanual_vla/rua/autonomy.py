@@ -102,7 +102,14 @@ def compare_views(obs, updated):
             continue
         # Both observations must locate a changed pixel beyond the workspace.
         # Use each frame's own extrinsics, especially for the moving wrist.
-        candidates = valid_a & valid_b & (changed | color)
+        located = valid_a & valid_b
+        if key == "Right wrist":
+            # The target-depth ceiling is not a visibility cutoff. Measured
+            # distant points can establish background, but holes cannot.
+            far_a = np.isfinite(a).all(axis=-1) & (a[..., 2] >= rgbd.MAX_DEPTH_M)
+            far_b = np.isfinite(b).all(axis=-1) & (b[..., 2] >= rgbd.MAX_DEPTH_M)
+            located = (valid_a | far_a) & (valid_b | far_b)
+        candidates = located & (changed | lost | color)
         outside = np.zeros_like(candidates)
         if candidates.any():
             before = rgbd.transform(a[candidates], rgbd.rigid(obs.scene.matrices[key]))
@@ -110,12 +117,15 @@ def compare_views(obs, updated):
             outside[candidates] = ((np.linalg.norm(before, axis=1) > WORKSPACE_RADIUS_M)
                                    & (np.linalg.norm(after, axis=1) > WORKSPACE_RADIUS_M))
         if outside.any():
-            remaining = _change_reason(changed & ~outside, lost, color & ~outside)
+            remaining = _change_reason(changed & ~outside, lost & ~outside, color & ~outside)
             if not remaining:
                 warnings.append(f"{key}: background change beyond {WORKSPACE_RADIUS_M} m "
                                 f"from arm base ({outside.sum()} pixels)")
                 continue
             reason = remaining
+        motion_log.record("scene_change", camera=key, reason=reason,
+                          ignored_background=int(outside.sum()),
+                          unknown_depth=int(((changed | lost | color) & ~located).sum()))
         raise SceneChanged(f"{key}: {reason}. Frame totals: depth shift {changed.mean():.1%}, "
                            f"depth loss {lost.mean():.1%}, color {color.mean():.1%}.")
     return "\nWarning: " + " / ".join(warnings) if warnings else ""
