@@ -12,6 +12,7 @@ from rua_harness.robot import results as rr
 from rua_harness.runtime.session import Session
 
 from bimanual_vla.deployment.client import RuntimeHardwareFault
+from bimanual_vla.deployment.piper_execution import measured_anchor
 
 from . import autonomy, client, piper_path as path, rgbd, right_arm as arm, segmentation
 from . import piper_operations as ops, piper_tools
@@ -924,7 +925,10 @@ class PiperSession(Session):
             if (held.next_knot is not None and not self.retimed and not self.refresh_reason
                     and not self.endpoint_misses and not self.stop.is_set()):
                 try:
-                    remaining = path.rebase(route, actual, held.next_knot)
+                    # The latest observed jaw width is carried through as metadata.
+                    # Never replay a gripper command to resume a joint path.
+                    anchor = measured_anchor(actual[:6], actual[6:])
+                    remaining = path.rebase(route, anchor, held.next_knot)
                 except ValueError:
                     self._unverified_endpoint(held)
                 self.check_route(remaining)

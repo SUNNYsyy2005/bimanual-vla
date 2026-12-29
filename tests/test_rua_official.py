@@ -1556,9 +1556,18 @@ def test_jaw_settling_in_sender(monkeypatch, case):
     driver.JointCtrl.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["intermediate", "late", "final", "unstable"])
+@pytest.mark.parametrize("case", ["intermediate", "late", "final", "unstable", "moving"])
 def test_tcp_settling_keeps_final_precision(monkeypatch, case):
-    mock_motion_feedback(monkeypatch)
+    reader = mock_motion_feedback(monkeypatch)
+    if case == "moving":
+        original = reader.read
+
+        def moving():
+            frames = original()
+            frames[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+            return frames
+
+        reader.read = moving
     q = np.array(Q)
     route = np.tile(q, (2, 1))
     route[1, 2] += .004
@@ -1581,7 +1590,10 @@ def test_tcp_settling_keeps_final_precision(monkeypatch, case):
     obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
     stop = SimpleNamespace(check=lambda: None, wait=lambda t: False)
     args = (obs, route, driver, None, stop, q.copy(), [(0, route[1])], SimpleNamespace(hz=100))
-    if case == "unstable":
+    if case == "moving":
+        with pytest.raises(RuntimeError, match="motion_status=1"):
+            arm._send_segment(*args, collision_check=False, intermediate=True)
+    elif case == "unstable":
         with pytest.raises(RuntimeError) as exc:
             arm._send_segment(*args, collision_check=False)
         assert not isinstance(exc.value, arm.SettledTCPMiss)
@@ -1590,7 +1602,7 @@ def test_tcp_settling_keeps_final_precision(monkeypatch, case):
             arm._send_segment(*args, collision_check=False)
     else:
         arm._send_segment(*args, collision_check=False, intermediate=case == "intermediate")
-        assert ticks == (20 if case == "intermediate" else 26)
+        assert ticks in ((22, 23) if case == "intermediate" else (45, 46))
     driver.JointCtrl.assert_called_once()
 
 

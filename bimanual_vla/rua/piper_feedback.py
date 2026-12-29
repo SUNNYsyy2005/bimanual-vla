@@ -5,6 +5,8 @@ import socket
 import struct
 import time
 
+from bimanual_vla.deployment.piper_execution import firmware_fault
+
 CARRIED_WIDTH = ContextVar("piper_carried_width", default=None)
 
 
@@ -24,8 +26,12 @@ OVERFLOW = getattr(socket, "SO_RXQ_OVFL", 40)
 
 
 def check_status(key, data):
-    if key == 0x2A1 and (data[:4] != bytes([1, 0, 1, 0]) or data[6:] != bytes(2)):
-        raise RuntimeError("Right arm requires healthy CAN MOVE_J mode.")
+    if key == 0x2A1:
+        fault = firmware_fault(data[1], int.from_bytes(data[6:], "big"))
+        if fault:
+            raise RuntimeError(f"Right arm {fault}")
+        if data[0] != 1 or data[2:4] != bytes([1, 0]):
+            raise RuntimeError("Right arm requires healthy CAN MOVE_J mode.")
     if (key in DRIVERS and data[5] != 0x40) or (key == 0x2A8 and data[6] & 0x7f != 0x40):
         raise RuntimeError(f"Right driver or gripper fault at 0x{key:03X}")
 

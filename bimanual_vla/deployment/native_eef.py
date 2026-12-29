@@ -11,6 +11,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from bimanual_vla.deployment.piper_execution import dwell, firmware_fault, stationary
 from bimanual_vla.deployment.pose_trajectory import _rotation, _vector
 from bimanual_vla.deployment.gripper_limits import GRIPPER_MAX_M
 
@@ -121,10 +122,9 @@ class NativeEEFLoop:
             if (not np.isfinite(stamp) or not 0 < stamp or not -1 <= now-stamp <= self.max_feedback_age_s
                     or status.get("feedback_fresh") is not True):
                 self._feedback_fault(side, frame, "feedback stale")
-            if status.get("arm_status") != 0 or status.get("err_code") != 0:
-                labels = {2: "IK has no solution", 3: "singularity", 4: "target joint limit exceeded"}
-                label = labels.get(status.get("arm_status"), "arm/controller fault")
-                self._feedback_fault(side, frame, f"firmware rejected target: {label}")
+            fault = firmware_fault(status.get("arm_status"), status.get("err_code"))
+            if fault:
+                self._feedback_fault(side, frame, fault)
             if require_mode and (status.get("ctrl_mode") != 1 or status.get("mode_feed") != 0):
                 self._feedback_fault(side, frame, "lost acknowledged CAN/MOVE_P mode")
         return frames
@@ -268,16 +268,15 @@ class NativeEEFLoop:
             frames[s]["stamp"] > self._previous[s]["stamp"] for s in frames)
         if self._hold:
             stable = fresh and all(
-                np.max(np.abs(f["qpos"][:6]-self._previous[s]["qpos"][:6])) / (f["stamp"]-self._previous[s]["stamp"]) < .01
-                and np.linalg.norm(f["reference"].xyz-self._previous[s]["reference"].xyz) / (f["stamp"]-self._previous[s]["stamp"]) < .002
-                and Rotation.from_matrix(f["reference"].rotation @ self._previous[s]["reference"].rotation.T).magnitude() / (f["stamp"]-self._previous[s]["stamp"]) < .02
+                stationary(f["stamp"] - self._previous[s]["stamp"],
+                           f["qpos"][:6] - self._previous[s]["qpos"][:6],
+                           f["reference"].xyz - self._previous[s]["reference"].xyz,
+                           f["reference"].rotation @ self._previous[s]["reference"].rotation.T,
+                           f["status"].get("motion_status"))
                 and self._errors[s]["position_m"] < .005
                 and self._errors[s]["rotation_rad"] < .05
-                and f["status"].get("motion_status") == 0
                 for s, f in frames.items())
-            if fresh:
-                self._stable_since = (self._stable_since if self._stable_since is not None else now) if stable else None
-                self._settled = bool(self._stable_since is not None and now-self._stable_since >= self.settle_s)
+            self._stable_since, self._settled = dwell(self._stable_since, now, stable, self.settle_s)
             if not self._settled and now-self._hold_started_at > self.hold_timeout_s:
                 raise NativeEEFError("native measured hold did not settle before deadline")
         values = {}

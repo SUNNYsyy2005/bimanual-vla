@@ -22,7 +22,8 @@ from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
-from .piper_feedback import IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
+from bimanual_vla.deployment.piper_execution import anchor_drift, match_joints
+from .piper_feedback import check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -113,9 +114,7 @@ def feedback(name):
 
 
 def _decode(frames):
-    status = frames[0x2A1]
-    if status[:4] != bytes([1, 0, 1, 0]) or status[6:] != bytes(2):
-        raise RuntimeError("Right arm requires healthy CAN MOVE_J mode.")
+    check_status(0x2A1, frames[0x2A1])
     if any(frames[i][5] != 0x40 for i in range(0x261, 0x267)) or frames[0x2A8][6] & 0x7f != 0x40:
         raise RuntimeError("Right drivers and gripper must be enabled and fault-free.")
     joints = struct.unpack(">6i", b"".join(frames[i] for i in range(0x2A5, 0x2A8)))
@@ -163,8 +162,8 @@ def check_pose(q, reference, *, tracking=False, phase="Snapshot", joint_limit=No
         joint_limit = TRACKING_RAD if tracking else .003
     if grip_limit is None:
         grip_limit = .0015 if tracking else .0006
-    index = int(np.argmax(error[:6]))
-    if error[index] > joint_limit:
+    if anchor_drift(np.asarray(q)[:6], np.asarray(reference)[:6]) > joint_limit:
+        index = int(np.argmax(error[:6]))
         message = _joint_error(phase, q, reference, index, joint_limit)
         if not tracking and phase == "Snapshot" and joint_limit == .003:
             raise SnapshotDrift(message, q)
@@ -285,13 +284,11 @@ class JointTracking:
                                 self.stalled + 1, 0)
         # The latest target remains valid after settling. Older targets expire
         # against feedback time, never model time or the number of loop ticks.
-        candidates = [(t, q) for t, q in self.history
-                      if t <= stamp and (stamp-t <= MAX_LAG_S or t == sent)]
-        if not candidates:
+        match = match_joints(actual[:6], ((t, q[:6], ()) for t, q in self.history),
+                             stamp, MAX_LAG_S, held_at=sent)
+        if match is None:
             raise RuntimeError(f"{phase}: feedback predates the first joint command")
-        def worst(entry):
-            return np.max(abs(entry[1][:6] - actual[:6]))
-        aligned_at, aligned = min(reversed(candidates), key=worst)
+        _, aligned_at, aligned = match
         residual = abs(aligned[:6] - actual[:6])
         # A plausible older pose must not authorize movement in the wrong direction.
         reversing = ((abs(error) > TRACKING_RAD) & (progress < -MIN_PROGRESS_RAD)).any()
@@ -963,6 +960,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             if hold:
                 planned = last
                 tracking = JointTracking(actual)
+            dwell = piper_servo.EndpointDwell()
             stable = deque(maxlen=3)
             near = deque(maxlen=3)
             miss = None
@@ -974,6 +972,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 frames = reader.read()
                 final = _decode(frames)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
+                                  motion_status=frames[0x2A1][4],
                                   torque_nm=_torque(frames), feedback_time=reader.joint_time,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits)
@@ -987,6 +986,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 elif not tracking.ready(final, last, reader, "Settling"):
                     next_knot = None
                 history.append((time.monotonic(), final))
+                # Gripper-only commands have an independent opening/torque check.
+                settled = grip or dwell.update(reader.joint_time, final, piper_path.tcp(final),
+                                               frames[0x2A1][4])
                 if sample < 18:
                     continue
                 check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
@@ -1006,7 +1008,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if not grip and not intermediate and not hold:
                         piper_path.verify_tcp(final, path[-1], reobserve=True)
                         piper_path.verify_tcp(final, planned, reobserve=True)
-                        if _stable_endpoint(near, final) and expired:
+                        if _stable_endpoint(near, final) and expired and settled:
                             miss = SettledTCPMiss(issue, final)
                             break
                 except RuntimeError as exc:
@@ -1015,10 +1017,13 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     issue = str(exc)
                 else:
                     near.clear()
-                    if _stable_endpoint(stable, final):
+                    if _stable_endpoint(stable, final) and settled:
                         break
                     issue = "Endpoint not stable for three consecutive readings"
                 if expired:
+                    if not settled:
+                        issue = (f"Joint/TCP motion or firmware still unsettled "
+                                 f"(motion_status={frames[0x2A1][4]}). {issue}")
                     if grip:
                         issue += " " + _jaw_feedback(frames, start[6], planned[6], final[6])
                     raise RuntimeError(issue)

@@ -7,7 +7,28 @@ import time
 import numpy as np
 
 from bimanual_vla.deployment.hardware_safety import query_limits
+from bimanual_vla.deployment.piper_execution import dwell, stationary
 from . import motion_log
+
+
+class EndpointDwell:
+    """Read-only MOVE_J counterpart of the VLA native hold check."""
+
+    def __init__(self):
+        self.previous = None
+        self.since = None
+
+    def update(self, stamp, actual, tcp, status):
+        stable = False
+        if self.previous is not None:
+            at, joints, pose = self.previous
+            dt = stamp - at
+            stable = 0 < dt <= .05 and stationary(
+                dt, actual[:6] - joints, tcp[:3, 3] - pose[:3, 3],
+                tcp[:3, :3] @ pose[:3, :3].T, status)
+        self.previous = stamp, actual[:6].copy(), tcp.copy()
+        self.since, ready = dwell(self.since, stamp, stable, .2)
+        return ready
 
 
 class EpisodeWriter:

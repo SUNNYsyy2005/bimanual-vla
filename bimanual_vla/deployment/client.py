@@ -61,6 +61,7 @@ from bimanual_vla.deployment.execution_defaults import (
     DEFAULT_TRAJECTORY_MAX_JERK_RAD_S3, DEFAULT_TRAJECTORY_MAX_TRACKING_ERROR_RAD,
     DEFAULT_GRIPPER_SPEED_M_S,
 )
+from bimanual_vla.deployment.piper_execution import anchor_drift, match_joints, measured_anchor
 from bimanual_vla.deployment.hardware_safety import (
     query_limits, effective_limits, effective_speed, recover_return_faults,
     install_can_send_guard, require_can_send_healthy,
@@ -6088,7 +6089,7 @@ class ExecutionController:
             measured_joints = qpos[index * 7:index * 7 + 6]
             measured_delivery = delivery[index * 10:(index + 1) * 10] if protocol.schema == "delivery" else None
             measured_rotation = None
-            joint_candidates: list[float] = []
+            joint_candidates = []
             pose_candidates: list[tuple[float, float]] = []
             for issued_at, entry in history:
                 age = command_monotonic - issued_at
@@ -6098,12 +6099,8 @@ class ExecutionController:
                     projected = frozenset()
                 else:
                     joints, target, projected = values
-                if joints is not None and age <= self.tracking_joint_lag_window_s + 1e-9:
-                    errors = np.abs(measured_joints - joints)
-                    if projected:
-                        errors = np.delete(errors, sorted(projected))
-                    if errors.size:
-                        joint_candidates.append(float(np.max(errors)))
+                if joints is not None:
+                    joint_candidates.append((issued_at, joints, projected))
                 if (target is not None and side not in exempt
                         and age <= self.tracking_reference_lag_window_s + 1e-9):
                     if measured_rotation is None:
@@ -6112,8 +6109,10 @@ class ExecutionController:
                         float(np.linalg.norm(target[:3] - measured_delivery[:3])),
                         float(Rotation.from_matrix(rotation_from_state(target.copy())
                                                    @ measured_rotation.T).magnitude())))
-            if joint_candidates:
-                joint_errors.append(min(joint_candidates))
+            match = match_joints(measured_joints, joint_candidates, command_monotonic,
+                                 self.tracking_joint_lag_window_s + 1e-9)
+            if match is not None:
+                joint_errors.append(match[0])
             if pose_candidates:
                 position_errors.append(min(item[0] for item in pose_candidates))
                 rotation_errors.append(min(item[1] for item in pose_candidates))
@@ -6211,8 +6210,7 @@ class ExecutionController:
                           for value in (position, velocity, acceleration))
                       and np.max(np.abs(velocity)) < 1e-4
                       and np.max(np.abs(acceleration)) < 1e-3
-                      and self.tracking_lag_settle_joints is not None
-                      and np.max(np.abs(joints-self.tracking_lag_settle_joints)) < .001)
+                      and anchor_drift(joints, self.tracking_lag_settle_joints) < .001)
         offset = float(np.max(np.abs(position-joints))) if stationary else 0.
         stable = stationary and offset < .01
         if stationary and not stable:
@@ -6225,7 +6223,7 @@ class ExecutionController:
             elif feedback_at - self.tracking_lag_offset_since >= TRACKING_LAG_REANCHOR_S:
                 command = self.servo_loop.last_published_command()
                 if command is not None and command.shape == np.asarray(qpos).shape:
-                    command[[i for i in range(len(command)) if i % 7 != 6]] = joints
+                    command = measured_anchor(joints, command[6::7])
                     try:
                         self.servo_loop.submit(command, hold=True)
                     except ServoError as exc:
