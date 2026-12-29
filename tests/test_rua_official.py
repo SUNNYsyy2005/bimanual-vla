@@ -2510,3 +2510,67 @@ def test_no_blind_carry_or_release(monkeypatch):
     pick.release_pose = np.eye(4)
     with pytest.raises(RuntimeError, match="verify release"):
         pick.check_release()
+
+# Last settled feedback in motion-1798527526461501218. Only the later J4
+# reading was reported, so keep the other axes unchanged in this replay.
+J4_SETTLED = (-1.4596014, .6769085, -.723055, .005305800927, .6450388, .0074351, .0006)
+
+
+@pytest.mark.parametrize("case", ["stable", "expired", "large", "unstable", "repeat", "jaw",
+                                  "tx", "camera", "scene", "capture_jump", "gripper", "unknown", "transient"])
+def test_snapshot_drift_before_goto(sim, monkeypatch, case):
+    sim.q = J4_SETTLED if case != "unknown" else (*J4_SETTLED[:6], .02)
+    first = sim.q
+    captures = []
+    def capture(live, identity):
+        n = len(captures)
+        q = np.array(sim.q)
+        if n == 1:
+            q[3] = -.001 if case == "large" else 0.
+            if case == "jaw":
+                q[6] += .0002
+        if n == 2 and case == "unstable":
+            q[3] = .0004
+        if n == 4 and case == "repeat":
+            q[3] = first[3]
+        sim.q = tuple(q)
+        views = scene()
+        if n == 2 and case == "camera":
+            views.frames["Right wrist"] = captures[-1].scene.frames["Right wrist"]
+        if n == 2 and case == "scene":
+            views.frames["Overhead"].color_rgb[:] = 255
+        after = np.array(sim.q)
+        if case == "transient" and n == 2:
+            after[3] += .001
+        obs = arm.Observation(ID, time.monotonic(), sim.q, 2 if n == 2 and case == "tx" else 1,
+                              views, tuple(after))
+        captures.append(obs)
+        if case == "capture_jump" and n == 1:
+            arm.check_pose(q, first)
+        return obs
+
+    def verify(obs):
+        if case == "expired" and obs is captures[0]:
+            raise arm.SnapshotExpired("expired")
+        arm.check_pose(np.array(sim.q), obs.q)
+        return np.array(sim.q)
+
+    monkeypatch.setattr(autonomy, "capture", capture)
+    monkeypatch.setattr(arm, "verify", verify)
+    command = "robot.gripper('right', .3)" if case == "gripper" else "robot.goto('right',by=[0,0,.008])"
+    sim.replies.side_effect = [reply(command), reply("robot.goto('right',by=[0,0,.004])"), reply(status="stuck")]
+    if case in ("stable", "expired"):
+        assert "1 verified" in sim.run()
+        sim.execute.assert_called_once()
+        start, route = sim.execute.call_args.args[:2]
+        assert start is captures[4] and start.q[3] == 0
+        assert "Previous route discarded" in str(sim.replies.call_args_list[1])
+        assert (piper_path.tcp(route[-1])-piper_path.tcp(start.q))[2,3] == pytest.approx(.004, abs=.0005)
+        return
+    reason = {"large": "Snapshot recovery", "unstable": "Unstable joint", "repeat": "Repeated snapshot",
+              "jaw": "gripper tracking", "tx": "CAN changed", "camera": "fresh camera",
+              "transient": "Unstable joint",
+              "scene": "Overhead"}.get(case, "Snapshot tracking error")
+    with pytest.raises(RuntimeError, match=reason):
+        sim.run()
+    sim.execute.assert_not_called()

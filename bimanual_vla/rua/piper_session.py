@@ -91,6 +91,7 @@ class PiperSession(Session):
         self.last_jaw_direction = 0
         self.retimed = False
         self.origin_refreshed = False
+        self.snapshot_replanned = False
         self.memory = PoseMemory()
         self.last_feedback = ""
         self.replans = 0
@@ -412,7 +413,7 @@ class PiperSession(Session):
                     try:
                         if name == "arc":
                             return self.arc(*args, **kwargs)
-                        return self.goto(*args, **kwargs)
+                        return self.goto(*args, ordinary=True, **kwargs)
                     finally:
                         path.TCP_SPEED.reset(token)
                 if name == "home":
@@ -490,7 +491,7 @@ class PiperSession(Session):
         return n
 
     def goto(self, side, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
-             path="auto", dry_run=False, contact=False, gentle=False):
+             path="auto", dry_run=False, contact=False, gentle=False, ordinary=False):
         from . import piper_path as motion
         if (contact is not False or path not in ("auto", "line", "swing")
                 or type(gentle) is not bool or type(dry_run) is not bool):
@@ -591,12 +592,15 @@ class PiperSession(Session):
                     self.check_route(current)
                 motion_log.record("leg", index=index+1, total=len(legs), goal=leg.goal)
                 self.execute(current, gentle, waypoint=waypoint and len(legs) == 1,
-                             intermediate=index+1 < len(legs))
+                             intermediate=index+1 < len(legs),
+                             allow_refresh=ordinary and grip is None and index == 0)
             if self.retimed:
                 orientation_notes.append("Resumed once with a slower profile from settled feedback.")
             if waypoint and len(legs) == 1:
                 orientation_notes.append("Verified approach waypoint only (1 mm). Reassess the final goal.")
             self.memory.verified(want, result)
+            if ordinary:
+                self.snapshot_replanned = False
         reached = motion.tcp(route[-1] if dry_run else self.obs.q)
         pose = result.goal
         distance = np.linalg.norm(reached[:3, 3] - pose[:3, 3])
@@ -733,16 +737,45 @@ class PiperSession(Session):
             self.refresh_reason = issue + ". No jaw command. Inspect fresh views and reposition."
             raise CallFailed("NotExecuted", self.refresh_reason)
 
-    def execute(self, route, gentle, *, waypoint=False, intermediate=False):
+    def _refresh_drift(self, updated, drift):
+        motion_log.record("snapshot_drift", actual=drift.actual, expected=self.obs.q,
+                          observed=updated.q, age_s=updated.taken-self.obs.taken)
+        arm.check_pose(drift.actual, self.obs.q, phase="Snapshot recovery", joint_limit=.006,
+                       grip_limit=.0001)
+        arm.check_limits(self.obs.q, path.joint_limits(), phase="Previous snapshot")
+        if self.snapshot_replanned:
+            raise RuntimeError(f"Repeated snapshot drift before verified goto. {drift}") from drift
+        self.snapshot_replanned = True
+        self.notify((f"No motion · checking fresh feedback and views. {drift}", None))
+        stable, warning = autonomy.stable_after_drift(
+            self.obs, updated, drift, self.live, self.identity, self.stop)
+        arm.planning.check_route([np.asarray(stable.q)], None, self.stop.check)
+        self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
+        self.approach = self.checked_option = None
+        self.last_feedback = "No command sent. Replan from measured pose."
+        self.refresh_reason = f"Snapshot drift stable. Previous route discarded. {drift}"
+        self._locate(stable, warning)
+        arm.check_pose(arm.verify(stable), stable.q, phase="Refreshed snapshot",
+                       joint_limit=.0003, grip_limit=.0001)
+        motion_log.record("snapshot_replan", actual=stable.q, seq=self.seq)
+        raise CallFailed("NotExecuted", self.last_feedback) from drift
+
+    def execute(self, route, gentle, *, waypoint=False, intermediate=False, allow_refresh=False):
         self.stop.check()
         updated = autonomy.capture(self.live, self.identity)
         try:
-            warning = autonomy.recheck(self.obs, updated)
+            warning = autonomy.preflight_recheck(self.obs, updated)
+        except arm.SnapshotDrift as drift:
+            # Before the first jaw action the hand has no holding sensor. Only
+            # consider a near-closed start, or an independently verified release.
+            empty_start = (self.pickup.result == "idle" and self.last_jaw_direction == 0
+                           and self.obs.q[6] <= .001 and updated.q[6] <= .001)
+            released = self.pickup.result == "released" and self.pickup.holding is False
+            if (not allow_refresh or self.moved or self.endpoint_misses or self.refresh_reason
+                    or self.pickup.holding or self.pickup.stages or not (empty_start or released)):
+                raise
+            self._refresh_drift(updated, drift)
         except (autonomy.SceneChanged, arm.SnapshotExpired) as exc:
-            if isinstance(exc, arm.SnapshotExpired):
-                # recheck validated tx and binding before it detected expiry.
-                arm.verify(updated)
-                arm.check_pose(np.asarray(updated.q), self.obs.q)
             # Discard this route. Only a new model reply may request a new route.
             if self.replans >= MAX_SCENE_REPLANS:
                 raise RuntimeError(f"Scene still changing after {self.replans} replans. {exc}") from exc

@@ -38,6 +38,7 @@ class Observation:
     q: tuple
     tx: int
     scene: object = None
+    after_capture: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,14 @@ STARTUP_TICKS = 10
 RECOVERY_WINDOW_S = .5
 
 
+class SnapshotDrift(RuntimeError):
+    """Mismatch between measured poses, never permission to send a trajectory."""
+
+    def __init__(self, message, actual):
+        super().__init__(message)
+        self.actual = np.array(actual, dtype=float, copy=True)
+
+
 def _joint_error(phase, q, reference, index, limit):
     actual, target = q[index], reference[index]
     return (f"{phase} tracking error J{index+1}: actual {actual:.5f}, target {target:.5f}, "
@@ -133,7 +142,10 @@ def check_pose(q, reference, *, tracking=False, phase="Snapshot", joint_limit=No
         grip_limit = .0015 if tracking else .0006
     index = int(np.argmax(error[:6]))
     if error[index] > joint_limit:
-        raise RuntimeError(_joint_error(phase, q, reference, index, joint_limit))
+        message = _joint_error(phase, q, reference, index, joint_limit)
+        if not tracking and phase == "Snapshot" and joint_limit == .003:
+            raise SnapshotDrift(message, q)
+        raise RuntimeError(message)
     if error[6] > grip_limit:
         raise RuntimeError(f"{phase} gripper tracking error: actual {q[6]*1000:.2f}, "
                            f"target {reference[6]*1000:.2f}, error {error[6]*1000:.2f} mm, "
@@ -325,7 +337,7 @@ def capture(selectors, fps, *, live=None):
         pose = nearest_pose([(obs.taken, before), (time.monotonic(), after)],
                             images.frames["Right wrist"].timestamp_s)
         images.bind_wrist(identity, eef(pose))
-        obs = Observation(identity, obs.taken, obs.q, tx, images)
+        obs = Observation(identity, obs.taken, obs.q, tx, images, tuple(after))
     return images, obs
 
 

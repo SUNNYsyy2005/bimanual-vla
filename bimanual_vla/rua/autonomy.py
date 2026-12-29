@@ -63,6 +63,10 @@ def recheck(obs, updated):
         raise RuntimeError("CAN changed during planning")
     arm.verify(obs)
     arm.check_pose(np.asarray(updated.q), obs.q)
+    return compare_views(obs, updated)
+
+
+def compare_views(obs, updated):
     # A new obstacle or a moved object can invalidate a proposal even if IK still works.
     warnings = []
     for key, frame in obs.scene.frames.items():
@@ -94,6 +98,49 @@ def recheck(obs, updated):
         raise SceneChanged(f"{key}: {reason}. Frame totals: depth shift {changed.mean():.1%}, "
                            f"depth loss {lost.mean():.1%}, color {color.mean():.1%}.")
     return "\nWarning: " + " / ".join(warnings) if warnings else ""
+
+
+def preflight_recheck(obs, updated):
+    try:
+        return recheck(obs, updated)
+    except arm.SnapshotExpired:
+        # recheck already validated binding and tx. Expiry must not mask drift.
+        arm.verify(updated)
+        arm.check_pose(np.asarray(updated.q), obs.q)
+        raise
+
+
+def stable_after_drift(old, first, drift, live, identity, stop):
+    """Read-only reobservation. Reject any jump within the new sample window."""
+    previous = old
+    warnings = set()
+    samples = [drift.actual]
+    for i in range(3):
+        stop.check()
+        current = first if i == 0 else capture(live, identity)
+        if current.tx != old.tx or current.binding != old.binding:
+            raise RuntimeError("CAN changed during snapshot recovery")
+        if not (current.taken > previous.taken and all(
+                current.scene.frames[k].timestamp_s > previous.scene.frames[k].timestamp_s
+                for k in previous.scene.frames)):
+            raise RuntimeError("Snapshot recovery requires fresh camera pairs")
+        # Include the CAN reading taken just after the image pair, even if
+        # the arm returned to its initial position by the next verification.
+        batch = [np.asarray(current.q), arm.verify(current)]
+        if current.after_capture is not None:
+            batch.append(np.asarray(current.after_capture))
+        samples.extend(batch)
+        for q in batch:
+            arm.check_pose(q, old.q, phase="Snapshot recovery", joint_limit=.006, grip_limit=.0001)
+            arm.check_limits(q, arm.NOMINAL_JOINT_LIMITS_RAD, phase="Snapshot recovery")
+        if np.any(np.ptp(samples, axis=0) > np.array([.0003]*6 + [.0001])):
+            raise RuntimeError("Unstable joint or jaw feedback during snapshot recovery")
+        warnings.add(compare_views(previous, current))
+        if i == 2:
+            warnings.add(compare_views(first, current))
+        previous = current
+    stop.check()
+    return current, "".join(sorted(warnings))
 
 
 def _change_reason(changed, lost, color):
