@@ -3041,6 +3041,69 @@ def test_arrival_gate_is_read_only(monkeypatch, case):
     reader.expect.assert_not_called()
 
 
+@pytest.mark.parametrize("case", ["verified", "j6_miss", "away", "stale", "jaw", "past", "too_far"])
+def test_arrival_correction_rebuilds_evidence(monkeypatch, case):
+    # motion-1798533458250850462, frames 53-54. Only the J1 correction is recorded.
+    before = np.array([-1.527215456, .690085733, -.731188237, 0., .994785314, 0., .0006])
+    target = np.array([-1.525512224, .691513098, -.731874573, .00020715, .99575453, .004394446, .0006])
+    after = before.copy()
+    after[0] = -1.526046085
+    if case != "j6_miss":
+        target[5] = 0.
+    if case == "away":
+        after[0] = before[0] - .001
+    if case == "past":
+        after[0] = target[0] + .0005
+    if case == "jaw":
+        after[6] += .0002
+    if case == "too_far":
+        target[0] = before[0] + .004
+        after[0] = before[0] + .0035
+
+    reader = mock_motion_feedback(monkeypatch)
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    samples = 0
+
+    def read(name):
+        nonlocal samples
+        if driver.JointCtrl.called:
+            samples += 1
+        return after if samples >= 54 else before
+
+    original = reader.read
+
+    def frames():
+        data = original()
+        if samples < 54:
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        if samples == 54 and case == "stale":
+            reader.joint_time += .06
+        return data
+
+    reader.read = frames
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), tuple(before), 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
+
+    def send():
+        return arm._send_segment(obs, np.array([before, target]), driver, None, stop, before,
+                                 [(0, target)], SimpleNamespace(hz=100), collision_check=False)
+
+    if case == "verified":
+        np.testing.assert_allclose(send(), after, atol=1e-6)
+        assert 75 <= samples <= 76
+    else:
+        with pytest.raises(RuntimeError) as err:
+            send()
+        assert samples == (200 if case == "j6_miss" else 54)
+        if case == "j6_miss":
+            assert "J6" in str(err.value)
+    driver.JointCtrl.assert_called_once()
+    driver.GripperCtrl.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["unchanged", "late", "noisy", "missing", "drift", "stop", *range(6)])
 def test_noisy_motor_wait_is_read_only(monkeypatch, case):
     # Pose and target from motion-1798531827972505125. Pulse train and

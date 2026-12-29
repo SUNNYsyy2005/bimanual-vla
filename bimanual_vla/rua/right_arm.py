@@ -1062,11 +1062,23 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
                 expired = sample >= (200 if extended else 50) or time.monotonic() >= deadline
                 if extended:
-                    if status not in (0, 1) or not dwell.pose_stable:
-                        motion_log.record("arrival_rejected", motion_status=status,
+                    try:
+                        if status not in (0, 1):
+                            raise RuntimeError(f"Invalid arrival status {status}")
+                        if arrival_review.update(final, planned, dwell, speeds):
+                            if tcp_mm > 1000 * piper_path.TCP_REOBSERVE_M:
+                                raise RuntimeError("Arrival correction outside TCP review range")
+                            # Discard every pre-correction sample, including firmware arrival.
+                            stable.clear()
+                            near.clear()
+                            dwell = piper_servo.EndpointDwell()
+                            dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
+                            arrived = settled = False
+                            motion_log.record("arrival_correction", actual=final, tcp_error_mm=tcp_mm)
+                    except RuntimeError as exc:
+                        motion_log.record("arrival_rejected", motion_status=status, reason=str(exc),
                                           pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms)
-                        raise RuntimeError("Lost stationary evidence during arrival review")
-                    check_pose(final, review_start, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
+                        raise
                 try:
                     if grip:
                         verify_opening(start[6], planned[6], final[6])
@@ -1127,7 +1139,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                           can_wait=bool(can_wait), can_reobserve=bool(can_reobserve),
                                           issue=issue)
                         if can_wait:
-                            review_start = final.copy()
+                            arrival_review = piper_servo.ArrivalReview(final)
                             extended = True
                             deadline = began + 2.
                             motion_log.record("arrival_wait", actual=final, tcp_error_mm=tcp_mm)

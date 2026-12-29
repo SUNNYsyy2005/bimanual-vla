@@ -33,11 +33,12 @@ class EndpointDwell:
         self.since = self.still_since = None
         self.still = False
         self.pose_since = self.anchor = None
-        self.pose_stable = False
+        self.continuous = self.steady_sample = self.pose_stable = False
         self.quiet_ms = 0.
 
     def update(self, stamp, actual, tcp, status, speeds=None):
         stable = False
+        dt = 0.
         if self.previous is not None:
             at, joints, pose = self.previous
             dt = stamp - at
@@ -47,6 +48,8 @@ class EndpointDwell:
         # A steady encoder pose allows more observation time only. Motor
         # pulses must still reset the separate low-speed confirmation window.
         fresh = speeds is not None and len(speeds) == 6 and np.isfinite(speeds).all()
+        self.continuous = bool(fresh and 0 < dt <= .05)
+        self.steady_sample = stable and self.continuous
         if (not stable or not fresh or self.anchor is None
                 or np.max(abs(actual[:6] - self.anchor[:6])) > .0003
                 or abs(actual[6] - self.anchor[6]) > .0001):
@@ -58,6 +61,36 @@ class EndpointDwell:
         self.quiet_ms = 0. if self.still_since is None else 1000 * (stamp - self.still_since)
         self.since, ready = dwell(self.since, stamp, stable and status == 0, .2)
         return ready
+
+
+class ArrivalReview:
+    """Bound passive endpoint corrections against the original review pose."""
+
+    def __init__(self, actual):
+        self.start = self.anchor = actual.copy()
+        self.rebuilding = False
+
+    def update(self, actual, target, dwell, speeds):
+        if not dwell.continuous or abs(actual[6] - self.start[6]) > .0001:
+            raise RuntimeError("Arrival review lost feedback continuity or gripper stability")
+        delta = actual[:6] - self.anchor[:6]
+        moved = abs(delta) > .0003
+        if not moved.any():
+            if not dwell.pose_stable and not (self.rebuilding and dwell.steady_sample):
+                raise RuntimeError("Lost stationary evidence during arrival review")
+            self.rebuilding = not dwell.pose_stable
+            return False
+
+        remaining = target[:6] - self.anchor[:6]
+        if (not motors_quiet(speeds)
+                or np.max(abs(actual[:6] - self.start[:6])) > .003
+                or np.any(delta[moved] * remaining[moved] <= 0)
+                or np.any(abs(delta[moved]) > abs(remaining[moved]))
+                or np.any(abs(actual[:6] - target[:6]) > abs(self.start[:6] - target[:6]) + .0003)):
+            raise RuntimeError("Arrival drift outside bounded correction toward target")
+        self.anchor = actual.copy()
+        self.rebuilding = True
+        return True
 
 
 class EpisodeWriter:
