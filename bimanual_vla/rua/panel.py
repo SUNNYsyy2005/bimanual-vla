@@ -1,4 +1,5 @@
 """RUA preview, reviewed right-arm steps and explicitly started live tasks."""
+from contextlib import nullcontext
 import json
 import queue
 import tempfile
@@ -382,10 +383,17 @@ class RuaPanel:
                 break
 
     def _draw(self, event=None):
+        phase = getattr(self.stop_event, "ui_phase", None)
+        with phase("draw") if phase else nullcontext():
+            self._draw_views()
+
+    def _draw_views(self):
         canvas = self.canvas
         canvas.delete("all")
         w, h = canvas.winfo_width(), canvas.winfo_height()
         self.photos = []
+        previous = getattr(self, "_photo_cache", {})
+        self._photo_cache = {}
         self.tiles = []
         views = ({f"Live · {key}": img for key, img in self.live_images.items()}
                  if self.live else dict(self.images))
@@ -421,7 +429,13 @@ class RuaPanel:
                 continue
             scale = min(width / image.width, height / image.height)
             size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
-            photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.BILINEAR))
+            cached = previous.get(label) if label in self.reference else None
+            if cached and cached[0] is image and cached[1] == size:
+                photo = cached[2]
+            else:
+                photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.BILINEAR))
+            if label in self.reference:
+                self._photo_cache[label] = image, size, photo
             self.photos.append(photo)
             left, top = x + (width - size[0]) // 2, y + (height - size[1]) // 2
             canvas.create_image(left, top, image=photo, anchor="nw")
@@ -485,18 +499,35 @@ class RuaPanel:
             except Exception as exc:
                 results.put((True, None, str(exc) or type(exc).__name__))
 
-        def poll():
-            if guard is not None:
+        heartbeat_timer = None
+
+        def heartbeat():
+            nonlocal heartbeat_timer
+            heartbeat_timer = None
+            if self.stop_event is guard:
                 guard.heartbeat()
+                if not guard.is_set():
+                    heartbeat_timer = self.side.after(60, heartbeat)
+
+        def poll():
             try:
                 finished, value, error = results.get_nowait()
             except queue.Empty:
                 self.side.after(60, poll)
                 return
             if not finished:
-                progress(value)
+                try:
+                    with guard.ui_phase("progress") if guard is not None else nullcontext():
+                        progress(value)
+                except Exception as exc:
+                    if guard is None:
+                        raise
+                    guard.reason = guard.reason or f"Progress display failed · {exc}"
+                    guard.set()
                 self.side.after(60, poll)
                 return
+            if heartbeat_timer is not None:
+                self.side.after_cancel(heartbeat_timer)
             event = self.stop_event
             executing = event is not None
             if guard is not None:
@@ -534,6 +565,8 @@ class RuaPanel:
             self._refresh()
             self.on_busy()
 
+        if guard is not None:
+            heartbeat()
         threading.Thread(target=worker, daemon=True).start()
         self.side.after(60, poll)
 
@@ -692,6 +725,18 @@ class RuaPanel:
             message = "Identifying task objects with Fast-RUA, then running SAM3…"
         self._run(message, propose, display, show_mask)
 
+    def _prepare_geometry(self):
+        # The first Pinocchio mesh load can hold the GIL for ~1 s. Finish it
+        # before confirmation, when no controller or heartbeat is active.
+        from . import planning
+        previous = self.status.get()
+        self.status.set("Preparing right arm geometry…")
+        try:
+            self.side.update_idletasks()
+            planning.robot()
+        finally:
+            self.status.set(previous)
+
     def _start_motion(self, label):
         from . import autonomy
         self._cancel_repeat()
@@ -718,6 +763,7 @@ class RuaPanel:
             path = self.home_path()
             identity = right_arm.binding()
             target = return_home.saved_target(path, identity)
+            self._prepare_geometry()
             cameras = self.cameras()
             note = ("Live depth will be checked per segment." if depth else
                     "WARNING · Live depth collision check is OFF.")
@@ -756,6 +802,7 @@ class RuaPanel:
             identity = right_arm.binding()
             if identity[0] != live.arm:
                 raise ValueError("Camera and arm bindings differ. Restart live.")
+            self._prepare_geometry()
         except Exception as exc:
             self._write(str(exc))
             return

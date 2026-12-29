@@ -247,7 +247,7 @@ class PiperEpisode(Episode):
             s.stop.check()
             if s.pickup.stages or s.pickup.result == "check_release" or s.det.issues:
                 raise RuntimeError("Cannot confirm completion with pending pickup or release checks.")
-            if s.endpoint_misses:
+            if s.unverified_motion:
                 raise RuntimeError("Cannot confirm completion with an unverified goto endpoint.")
             s.observe()
             self.conv.user("Verify completion independently on fresh views. Return only finish.",

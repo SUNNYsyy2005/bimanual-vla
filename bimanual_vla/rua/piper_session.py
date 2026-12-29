@@ -91,6 +91,7 @@ class PiperSession(Session):
         self.checked_option = None
         self.waypoint_route = None
         self.endpoint_misses = 0
+        self.tracking_pauses = self.weak_pauses = 0
         self.arrival_pending = None
         self.approach = None
         self.last_jaw_direction = 0
@@ -103,6 +104,10 @@ class PiperSession(Session):
         self.recent = deque(maxlen=8)
         self.perception = True
         self.pickup = Pickup(self)
+
+    @property
+    def unverified_motion(self):
+        return bool(self.endpoint_misses or self.tracking_pauses)
 
     @property
     def instruction(self):
@@ -407,6 +412,8 @@ class PiperSession(Session):
                                        "goto", "arc", "gripper", "home"):
             raise CallFailed("NotExecuted", "Resolve ambiguous targets first")
         if name in ("pickup_plan", "rim_pick"):
+            if self.unverified_motion:
+                raise CallFailed("NotExecuted", "Verify a goto before planning a pickup.")
             try:
                 request = self.pickup.plan if name == "pickup_plan" else self.pickup.rim
                 return request(*args, **kwargs)
@@ -424,7 +431,7 @@ class PiperSession(Session):
                 if self.moved:
                     raise ValueError("Only one motion per reply")
                 if name in ("pickup_step", "pickup_verify"):
-                    if self.endpoint_misses:
+                    if self.unverified_motion:
                         raise CallFailed("NotExecuted", "Unverified endpoint. Discard plan.")
                     if name == "pickup_step":
                         return self.pickup.step(*args, **kwargs)
@@ -446,7 +453,7 @@ class PiperSession(Session):
                         path.TCP_SPEED.reset(token)
                 if name == "home":
                     return self.home(*args, **kwargs)
-                if self.endpoint_misses:
+                if self.unverified_motion:
                     raise CallFailed("NotExecuted", "Replan and verify a goto before operating the gripper.")
                 return self.gripper(*args, **kwargs)
             except path.BelowResolution as exc:
@@ -498,7 +505,7 @@ class PiperSession(Session):
                              steps_left=self.step_limit-self.count, notes=["Already at the starting TCP."])
         move = self.goto(side, xyz, pitch=pitch, yaw=yaw, roll=roll, dry_run=True)
         if move.reached and dry_run is False:
-            if self.pickup.holding is not False or self.endpoint_misses:
+            if self.pickup.holding is not False or self.unverified_motion:
                 raise CallFailed("NotExecuted", "Confirm the hand is empty before homing.")
             return self.goto(side, xyz, pitch=pitch, yaw=yaw, roll=roll, gentle=True)
         if move.reached:
@@ -529,7 +536,7 @@ class PiperSession(Session):
         if grip is not None:
             fraction = 1. if grip == "open" else ops.bounded(grip, 0, 1, "opening")
             width = fraction * arm.GRIPPER_MAX_M
-            if width < q[6] - .0001 or self.pickup.holding or self.endpoint_misses:
+            if width < q[6] - .0001 or self.pickup.holding or self.unverified_motion:
                 raise CallFailed("NotExecuted", "Only pre-opening is supported. Use a separate gripper command.")
             if width > q[6] + .0001:
                 opening = motion.grip(q, fraction)
@@ -622,7 +629,7 @@ class PiperSession(Session):
             # Rebuild from the measured opening. The first preview used a hypothetical jaw.
             return self.goto(side, xyz, by=by, pitch=pitch, yaw=yaw, roll=roll, path=path, gentle=gentle)
         if not dry_run:
-            waypoint = (path == "auto" and not self.endpoint_misses
+            waypoint = (path == "auto" and not self.unverified_motion
                         and np.array_equal(route, self.waypoint_route)
                         and np.linalg.norm(pose[:3, 3]-self.start[:3, 3]) > motion.TCP_INTERMEDIATE_M)
             self.retimed = False
@@ -784,7 +791,7 @@ class PiperSession(Session):
         empty_start = (self.pickup.result == "idle" and self.last_jaw_direction == 0
                        and self.obs.q[6] <= .001 and updated.q[6] <= .001)
         released = self.pickup.result == "released" and self.pickup.holding is False
-        return (not self.endpoint_misses and not self.pickup.holding and not self.pickup.stages
+        return (not self.unverified_motion and not self.pickup.holding and not self.pickup.stages
                 and (empty_start or released))
 
     def refresh_after_inference(self, trace):
@@ -988,7 +995,8 @@ class PiperSession(Session):
             self._unverified_endpoint(pending)
         if held:
             path.verify_tcp(actual, reference, intermediate=True)
-            if (held.next_knot is not None and not self.retimed and not self.refresh_reason
+            progressing = self._record_pause(route, actual, held)
+            if (progressing and held.next_knot is not None and not self.retimed and not self.refresh_reason
                     and not self.endpoint_misses and not self.stop.is_set()):
                 try:
                     # The latest observed jaw width is carried through as metadata.
@@ -1023,7 +1031,7 @@ class PiperSession(Session):
                 self._unverified_endpoint("Observation changed between automatic legs")
             return
         if not grip:
-            self.endpoint_misses = 0
+            self.endpoint_misses = self.tracking_pauses = self.weak_pauses = 0
             self.arrival_pending = None
             self.stop.arrival_checked = False
         self.count += 1
@@ -1031,13 +1039,41 @@ class PiperSession(Session):
         self.preview_failures.clear()
         self.vision.look("all")
 
+    def _record_pause(self, route, actual, held):
+        """Measure progress to this leg's fixed goal, separately from arrival."""
+        start, here, goal = (path.tcp(q) for q in (route[0], actual, route[-1]))
+
+        def remaining(pose):
+            return (np.linalg.norm(goal[:3, 3] - pose[:3, 3]),
+                    Rotation.from_matrix(goal[:3, :3].T @ pose[:3, :3]).magnitude())
+
+        before, turn_before = remaining(start)
+        after, turn_after = remaining(here)
+        gain, turn = before - after, turn_before - turn_after
+        progressing = (gain >= .0005 or turn >= .003) and gain >= -.0005 and turn >= -.003
+        self.tracking_pauses += 1
+        self.weak_pauses = 0 if progressing else self.weak_pauses + 1
+        motion_log.record("pause_progress", pauses=self.tracking_pauses, weak=self.weak_pauses,
+                          endpoint_misses=self.endpoint_misses, next_knot=held.next_knot,
+                          remaining_mm=after*1000, gain_mm=gain*1000, gain_deg=np.degrees(turn))
+        if self.weak_pauses >= 2:
+            raise RuntimeError("Two tracking pauses without meaningful progress toward the goal") from held
+        if self.tracking_pauses >= 4:
+            raise RuntimeError("Four tracking pauses without a verified goto") from held
+        return progressing
+
     def _unverified_endpoint(self, exc):
-        self.endpoint_misses += 1
-        motion_log.record("replan", actual=self.obs.q, retries=self.endpoint_misses)
+        if isinstance(exc, str):
+            exc = RuntimeError(exc)
+        partial = isinstance(exc, arm.SettledHold)
+        if not partial:
+            self.endpoint_misses += 1
+        motion_log.record("replan", actual=self.obs.q, retries=self.endpoint_misses,
+                          partial=partial, pauses=self.tracking_pauses)
         if self.endpoint_misses >= 2:
             raise RuntimeError(f"Two consecutive unverified goto endpoints. {exc}") from exc
         self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
-        self.refresh_reason = ("Partial motion, unsent trajectory discarded. " if isinstance(exc, arm.SettledHold)
+        self.refresh_reason = ("Partial motion, unsent trajectory discarded. " if partial
                                else "") + str(exc)
         self.last_feedback = "Movement occurred. Endpoint unverified. Replan from measured pose."
         raise CallFailed("EndpointUnverified", self.last_feedback) from exc

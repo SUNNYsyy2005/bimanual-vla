@@ -93,6 +93,9 @@ def session(stop):
         record("interrupted", error_type=type(exc).__name__)
         raise
     finally:
+        failure = getattr(stop, "heartbeat_failure", None)
+        if isinstance(failure, dict):
+            record("ui_heartbeat_lost", **failure)
         _active.reset(token)
         if events:
             try:

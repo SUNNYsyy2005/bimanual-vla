@@ -1,5 +1,6 @@
 """One explicitly started right-arm task. No queued actions or automatic recovery."""
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 import threading
 import time
@@ -22,10 +23,25 @@ class RunGuard:
         self.deadline = self.last_poll + MAX_SECONDS
         self.reason = ""
         self.last_error = ""
+        self.ui_work = ("event loop", self.last_poll)
+        self.last_ui_work = ("none", 0.)
+        self.heartbeat_failure = None
+
+    @contextmanager
+    def ui_phase(self, name):
+        previous = self.ui_work
+        started = time.monotonic()
+        self.ui_work = name, started
+        try:
+            yield
+        finally:
+            self.last_ui_work = name, time.monotonic() - started
+            self.ui_work = previous
 
     def heartbeat(self):
         if not self.is_set():
             self.last_poll = time.monotonic()
+            self.ui_work = ("event loop", self.last_poll)
 
     def set(self):
         self.reason = self.reason or "Operator stop"
@@ -35,6 +51,11 @@ class RunGuard:
         now = time.monotonic()
         if not self.event.is_set() and (now >= self.deadline or now - self.last_poll > 1):
             self.reason = "Time limit" if now >= self.deadline else "UI heartbeat lost"
+            if self.reason == "UI heartbeat lost":
+                phase, started = self.ui_work
+                last, duration = self.last_ui_work
+                self.heartbeat_failure = dict(gap_s=now-self.last_poll, phase=phase,
+                                              phase_s=now-started, last_phase=last, last_s=duration)
             self.set()
         return self.event.is_set()
 

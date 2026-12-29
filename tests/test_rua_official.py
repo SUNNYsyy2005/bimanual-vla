@@ -3313,3 +3313,50 @@ def test_partial_dwell_at_initial_deadline(monkeypatch, case):
         assert samples == {"missing": 50, "unconfirmed": 50, "pulse": 200, "stop": 53}[case]
     driver.JointCtrl.assert_called_once()
     driver.GripperCtrl.assert_not_called()
+
+
+def test_replanned_goto_can_resume_after_earlier_pause(sim):
+    # motion-1798534310467629714. Only the completion after knot 7 is synthetic.
+    sim.q = (-1.528681532, .001692969, -.001396263, 0., .312745549, .009005899, .0006)
+    pauses = [
+        ([-1.540043626, .505813871, -.526600742, .014381513, .796079579, -.013892821, .0006], None),
+        ([-1.534161866, .587565093, -.619836231, .006440265, .888634389, -.006981317, .0006], 7),
+    ]
+    routes = []
+
+    def execute(obs, route, live, stop, gentle):
+        routes.append(route.copy())
+        if pauses:
+            q, knot = pauses.pop(0)
+            sim.q = np.array(q)
+            raise arm.SettledHold("Tracking pause", sim.q, sim.q, next_knot=knot)
+        assert gentle and len(routes) == 3
+        np.testing.assert_array_equal(route[0], obs.q)
+        np.testing.assert_array_equal(route[1:], routes[1][7:])
+        sim.q = route[-1].copy()
+        return sim.q
+
+    sim.execute.side_effect = execute
+    goto = "robot.goto('right',xyz=[.009370511,-.222474652,.192194337],pitch=55,yaw=-177.59,roll=0)"
+    sim.replies.side_effect = [reply(goto), reply(goto), reply(), reply()]
+    assert "1 verified" in sim.run()
+    assert len(routes) == 3
+    assert len(routes[-1]) == 14
+
+
+@pytest.mark.parametrize("case", ["weak", "limit", "finish"])
+def test_pause_budget_and_completion(sim, case):
+    def pause(obs, route, *args):
+        fraction = .01 if case == "weak" else .2
+        sim.q = route[0] + fraction * (route[-1] - route[0])
+        raise arm.SettledHold("Tracking pause", sim.q, sim.q,
+                              next_knot=1 if case == "weak" else None)
+
+    sim.execute.side_effect = pause
+    attempts, reason = {"weak": (2, "without meaningful progress"),
+                        "limit": (4, "Four tracking pauses"),
+                        "finish": (1, "unverified goto")}[case]
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])") for _ in range(attempts)] + [reply()]
+    with pytest.raises(RuntimeError, match=reason):
+        sim.run()
+    assert sim.execute.call_count == attempts

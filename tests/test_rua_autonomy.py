@@ -192,6 +192,9 @@ def test_autonomous_gui(sim, monkeypatch):
         panel._refresh()
         assert not panel.autorun.instate(["disabled"])
         monkeypatch.setattr(arm, "binding", lambda: IDENTITY)
+        from bimanual_vla.rua import planning
+        prepared = Mock()
+        monkeypatch.setattr(planning, "robot", prepared)
         confirm = Mock(side_effect=[False, True])
         monkeypatch.setattr(ui.messagebox, "askyesno", confirm)
         def run(args, stream, identity, sam, event, report, *, collision_check):
@@ -203,6 +206,8 @@ def test_autonomous_gui(sim, monkeypatch):
         monkeypatch.setattr(auto, "run", mocked)
         panel.autorun.invoke()
         mocked.assert_not_called()
+        prepared.assert_called_once()
+        assert panel.stop_event is None
         panel.autorun.invoke()
         assert panel.busy and panel.autorun.instate(["disabled"]) and panel.stop.grid_info()
         panel.stop.invoke()
@@ -367,3 +372,62 @@ def test_tiny_goto_never_scaled_up(sim, z):
         sim.run()
     sim.preview.assert_called_once()
     sim.execute.assert_not_called()
+
+
+def test_late_heartbeat_never_revives_task_and_logs_phase(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from bimanual_vla.rua import motion_log
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    guard = auto.RunGuard()
+    with pytest.raises(RuntimeError, match="UI heartbeat lost"):
+        with motion_log.session(guard):
+            with guard.ui_phase("draw"):
+                guard.last_poll -= 1.1
+                guard.heartbeat()
+                guard.check()
+    guard.heartbeat()
+    assert guard.is_set()
+    rows = [json.loads(line) for line in Path(guard.motion_log).read_text().splitlines()]
+    lost = next(r for r in rows if r["stage"] == "ui_heartbeat_lost")
+    assert lost["phase"] == "draw" and lost["gap_s"] > 1.
+
+
+def test_heartbeat_is_a_separate_tk_timer_and_stops_on_render_failure(monkeypatch):
+    import os
+    import tkinter as tk
+    from bimanual_vla.rua import panel as ui
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("Tk display needed")
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        panel = ui.RuaPanel(root, tk.Frame(root), lambda: ({}, 30), lambda: None)
+        guard = panel._start_motion("Offline")
+        callbacks = []
+        after = panel.side.after
+
+        def schedule(ms, callback):
+            callbacks.append(callback.__name__)
+            return after(ms, callback)
+
+        monkeypatch.setattr(panel.side, "after", schedule)
+        def work(report):
+            report("idle")
+            guard.wait(2)
+            return "discarded"
+
+        def render(_):
+            raise RuntimeError("render failure")
+
+        panel._run("offline", work, panel._write, render, guard=guard)
+        assert "heartbeat" in callbacks and "poll" in callbacks
+        deadline = time.monotonic() + 3
+        while panel.busy and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        assert guard.is_set() and "render failure" in guard.reason
+        assert not panel.busy and panel.stop_event is None
+    finally:
+        root.destroy()
