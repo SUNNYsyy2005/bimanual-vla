@@ -2577,7 +2577,7 @@ def test_snapshot_drift_before_goto(sim, monkeypatch, case):
         sim.run()
     sim.execute.assert_not_called()
 
-@pytest.mark.parametrize("case", ["gradual", "jump", "returned", "large", "jaw", "expired", "fault"])
+@pytest.mark.parametrize("case", ["gradual", "jump", "returned", "large", "jaw", "expired", "fault", "j4"])
 def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, case):
     from contextlib import contextmanager
     from pathlib import Path
@@ -2590,15 +2590,27 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
     offsets = {"jump": [0., .005, .005], "returned": [.002, .004, .002, 0.],
                "large": [.002, .004, .006, .008], "jaw": [0., .0007],
                "expired": [0., 0.], "fault": [0.]}.get(case, [.001, .002, .003, .004, .005])
-    offsets = list(offsets)
+    offsets = [] if case == "j4" else list(offsets)
 
     @contextmanager
     def reader(obs):
         nonlocal reader_open
         assert not reader_open
         reader_open = True
+        cycle = 0
+        inject_j4 = case == "j4" and not started.is_set()
 
         def read():
+            nonlocal cycle
+            if inject_j4 and started.is_set():
+                for _ in range(4):
+                    raw = 0 if 1 <= cycle <= 6 else 304
+                    _j4_cycle(read.j4, cycle, raw)
+                    cycle += 1
+                sim.q = (*J4_SETTLED[:3], raw / arm.RAD_FACTOR, *J4_SETTLED[4:])
+                samples.append(sim.q)
+                observed.set()
+                return np.array(sim.q)
             assert threading.get_ident() == owner
             if started.is_set() and offsets:
                 q = np.array(J4_SETTLED)
@@ -2614,6 +2626,8 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
                         raise RuntimeError("Lost CAN during inference")
             return np.array(sim.q)
 
+        if case == "j4":
+            read.j4 = arm.IdleJ4()
         try:
             yield read
         finally:
@@ -2649,7 +2663,7 @@ def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, ca
         return send(*args, **kwargs)
     sim.execute.side_effect = guarded_send
     sim.replies.side_effect = dashboard
-    if case in ("gradual", "expired"):
+    if case in ("gradual", "expired", "j4"):
         assert "1 verified" in sim.run()
         sim.execute.assert_called_once()
         route = sim.execute.call_args.args[1]
@@ -2714,3 +2728,45 @@ def test_inference_history_keeps_reversal_even_after_return_to_peak():
     assert trace.shifted
     with pytest.raises(RuntimeError, match="reversed"):
         trace.check_history()
+
+
+def _j4_cycle(watch, cycle, raw, *, status=None, position=5, speed=0, motor=True):
+    import struct
+    t = cycle * .005
+    if motor:
+        watch.accept(0x254, struct.pack(">hhi", speed, -90, position), t)
+    watch.accept(0x2A6, struct.pack(">ii", -41517, raw), t + .0005)
+    flag = int(raw == 0) if status is None else status
+    watch.accept(0x2A1, bytes([1, 0, 1, 0, flag, 0, 0, 0]), t + .0049)
+
+
+@pytest.mark.parametrize("fault", ["wrong_status", "motor_gap", "speed", "position", "angle", "timeout"])
+def test_idle_j4_requires_consistent_evidence(fault):
+    watch = arm.IdleJ4()
+    _j4_cycle(watch, 0, 304)
+    _j4_cycle(watch, 1, 0)
+    with pytest.raises(RuntimeError, match="J4"):
+        for i in range(2, 610):
+            _j4_cycle(watch, i, 305 if fault == "angle" else 0,
+                      status=0 if fault == "wrong_status" else None,
+                      motor=fault != "motor_gap", speed=80 if fault == "speed" else 0,
+                      position=3 if fault == "position" else 5)
+    assert not watch.settled
+
+
+def test_idle_j4_resets_dwell_on_recurrence():
+    watch = arm.IdleJ4()
+    for i in range(65):
+        _j4_cycle(watch, i, 0 if i in (1, 17) else 304)
+        if i < 58:
+            assert not watch.settled
+    assert watch.settled and watch.zeros == 2
+
+
+def test_idle_j4_rejects_late_status_change():
+    watch = arm.IdleJ4()
+    for i in range(46):
+        _j4_cycle(watch, i, 0 if i == 1 else 304)
+    assert watch.settled
+    with pytest.raises(RuntimeError, match="J4 status"):
+        _j4_cycle(watch, 46, 304, status=1)

@@ -18,6 +18,7 @@ class WaitTrace:
         self.last = np.array(obs.q)
         self.peak = np.zeros(7)
         self.step = np.zeros(7)
+        self.j4 = None
         self.reversed = False
         self.samples = 0
         self.started = time.monotonic()
@@ -41,8 +42,12 @@ class WaitTrace:
 
     @property
     def shifted(self):
-        return (self.peak[:6].max() > .003 or self.step[:6].max() > .003 or
+        return (self.j4_recovered or self.peak[:6].max() > .003 or self.step[:6].max() > .003 or
                 self.peak[6] > .0006 or self.max_gap > .1)
+
+    @property
+    def j4_recovered(self):
+        return self.j4 is not None and self.j4.settled
 
     def check_history(self):
         if self.max_gap > .1:
@@ -51,6 +56,12 @@ class WaitTrace:
             raise RuntimeError("Gripper changed during inference")
         if self.peak[:6].max() > .006:
             raise RuntimeError("Large joint displacement during inference")
+        if self.j4_recovered:
+            if np.delete(self.peak[:6], 3).max() > .0003:
+                raise RuntimeError("Other joint changed during idle J4 recovery")
+            arm.check_pose(self.last, self.obs.q, phase="Idle J4 recovery",
+                           joint_limit=.0003, grip_limit=.0001)
+            return
         if self.step[:6].max() > .003:
             raise RuntimeError("Abrupt joint change during inference")
         if self.reversed:
@@ -59,6 +70,8 @@ class WaitTrace:
     def log(self):
         motion_log.record("inference_wait", samples=self.samples, elapsed_s=time.monotonic()-self.started,
                           peak=self.peak, largest_step=self.step, max_gap_s=self.max_gap,
+                          j4_zero_frames=self.j4.zeros if self.j4 is not None else 0,
+                          j4_recovered=self.j4_recovered,
                           reversed=self.reversed, snapshot_time=self.obs.taken)
 
 
@@ -80,6 +93,7 @@ def request(obs, guard, deadline, stop, url, token, payload, report):
     result = Future()
     with arm.idle_feedback(obs) as read:
         trace = WaitTrace(obs)
+        trace.j4 = getattr(read, "j4", None)
         try:
             trace.add(read())
             check()
@@ -94,12 +108,14 @@ def request(obs, guard, deadline, stop, url, token, payload, report):
                 check()
                 done = result.done()
                 trace.add(read())
-                if done:
+                waiting = trace.j4 is not None and trace.j4.started is not None
+                if done and not waiting:
                     break
                 if trace.last_t >= next_report:
                     joint = int(np.argmax(trace.peak[:6]))
                     elapsed = trace.last_t - trace.started
-                    report((f"Model inference · {elapsed:.1f} s · read-only CAN · {trace.samples} samples"
+                    label = "Waiting for J4 to settle" if waiting else "Model inference"
+                    report((f"{label} · {elapsed:.1f} s · read-only CAN · {trace.samples} samples"
                             f"\nPeak drift J{joint+1}: {np.degrees(trace.peak[joint]):.3f} deg"
                             f" · gripper {trace.last[6]*1000:.2f} mm", None))
                     next_report = trace.last_t + 2.

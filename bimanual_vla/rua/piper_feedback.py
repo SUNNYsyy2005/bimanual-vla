@@ -30,9 +30,77 @@ def check_status(key, data):
         raise RuntimeError(f"Right driver or gripper fault at 0x{key:03X}")
 
 
+class IdleJ4:
+    """Evidence for one observed Piper signature, never a replacement angle."""
+
+    def __init__(self):
+        self.pending = self.motor = self.stable = self.started = None
+        self.invalid = False
+        self.previous_pair = None
+        self.zeros = 0
+        self.settled = False
+
+    def accept(self, key, data, stamp):
+        if key == 0x254:
+            speed, _, position = struct.unpack(">hhi", data)
+            if self.zeros:
+                self.invalid |= not 0 < stamp - self.motor[0] <= .015
+            if self.started is not None:
+                self.invalid |= position not in (4, 5) or abs(speed) > 50
+                if position != 5 or abs(speed) >= 10:
+                    self.stable = None
+            elif self.settled and (position != 5 or abs(speed) >= 10):
+                # A later speed transient requires a new uninterrupted dwell.
+                self.invalid |= position not in (4, 5)
+                self.started = stamp
+                self.settled = False
+                self.stable = None
+            self.motor = stamp, position, abs(speed)
+        elif key == 0x2A6:
+            raw = struct.unpack_from(">i", data, 4)[0]
+            self.invalid |= self.pending is not None or raw not in (0, 304)
+            if self.previous_pair is not None:
+                self.invalid |= not 0 < stamp - self.previous_pair <= .0075
+            self.previous_pair = stamp
+            self.pending = stamp, raw
+            if raw == 0:
+                self.zeros += 1
+                self.settled = False
+                self.stable = None
+                if self.started is None:
+                    self.started = stamp
+                    self.invalid |= (self.motor is None or self.motor[1] != 5
+                                     or self.motor[2] >= 10 or not 0 <= stamp-self.motor[0] <= .015)
+        elif key == 0x2A1 and self.pending is not None:
+            # The status preceding 2A6 describes the previous cycle.
+            when, raw = self.pending
+            self.pending = None
+            self.invalid |= not 0 < stamp - when <= .006 or data[4] != int(raw == 0)
+            if self.zeros:
+                if self.invalid:
+                    raise RuntimeError("Inconsistent idle J4 status")
+                if self.motor is None or not 0 <= stamp - self.motor[0] <= .015:
+                    raise RuntimeError("Missing recent J4 motor feedback")
+            if self.started is None:
+                return
+            _, pos, speed = self.motor
+            if raw == 0 or pos != 5 or speed >= 10:
+                self.stable = None
+            elif self.stable is None:
+                self.stable = stamp
+            if stamp - self.started > 3.:
+                raise RuntimeError("J4 did not settle within 3 s")
+            if self.stable is not None and stamp - self.stable >= .2:
+                self.settled = True
+                self.started = None
+        if self.zeros and self.invalid:
+            raise RuntimeError("Inconsistent idle J4 feedback")
+
+
 class MotionFeedback:
     def __init__(self, name):
         self.name = name
+        self.j4 = None
         self.frames = {}
         self.stamps = {}
         self.echoes = deque()
@@ -48,7 +116,10 @@ class MotionFeedback:
     def __enter__(self):
         self.bus = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
-            filters = b"".join(struct.pack("=II", k, 0xC00007FF) for k in FAST | DRIVERS | CONTROL)
+            ids = FAST | DRIVERS | CONTROL
+            if self.j4 is not None:
+                ids = ids | {0x254}
+            filters = b"".join(struct.pack("=II", k, 0xC00007FF) for k in ids)
             self.bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
             self.bus.setsockopt(socket.SOL_SOCKET, TIMESTAMP, 1)
             self.bus.setsockopt(socket.SOL_SOCKET, OVERFLOW, 1)
@@ -87,6 +158,10 @@ class MotionFeedback:
         if key in self.stamps and (stamp - self.stamps[key] > (.060 if key in DRIVERS else .015)
                                    or stamp < self.stamps[key]):
             raise RuntimeError(f"Feedback gap on 0x{key:03X}")
+        if self.j4 is not None:
+            self.j4.accept(key, data, stamp)
+            if key == 0x254:
+                return
         self.frames[key] = data
         self.stamps[key] = stamp
 
