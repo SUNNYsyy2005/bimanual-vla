@@ -199,7 +199,7 @@ def _proposal(args, obs, det, context, stop, report, confirming):
 def run_segmented(args, live, identity, sam, stop, report, *, collision_check=True):
     history = episode.Episode()
     stop.check()
-    targets = client.extract_targets(*args, live.fresh())
+    targets = client.extract_targets(*args, live.fresh(), stop.check)
     if not targets:
         raise ValueError("No task objects identified")
     stop.check()

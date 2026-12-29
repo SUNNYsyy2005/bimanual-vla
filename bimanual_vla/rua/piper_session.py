@@ -126,7 +126,7 @@ class PiperSession(Session):
     def open(self, settings, rec, attach):
         self.attach = attach
         self.stop.check()
-        self.targets = client.extract_targets(*self.args, self.live.fresh())
+        self.targets = client.extract_targets(*self.args, self.live.fresh(), self.stop.check)
         if not self.targets:
             raise ValueError("No task objects identified")
         self.stop.check()

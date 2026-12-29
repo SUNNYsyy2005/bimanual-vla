@@ -296,3 +296,25 @@ def test_rua_prompts_survive_leave_and_clear(tmp_path):
         assert reopen()._prompts() == {"instruction": "", "target": ""}
     finally:
         root.destroy()
+
+
+def test_target_format_retry_and_stop(monkeypatch):
+    bad = {"choices": [{"message": {"content": "<plan>...</plan>"}}]}
+    target = {"targets": [{"text": "black bowl", "role": "pick"}]}
+    good = {"choices": [{"message": {"content": [{"type": "text", "text": json.dumps(target)}]}}]}
+    post = Mock(side_effect=[bad, good])
+    monkeypatch.setattr(client, "request", post)
+    args = (client.DEFAULT_URL, "fake", "model", "move", {})
+    assert client.extract_targets(*args) == (client.Target("black bowl", "pick"),)
+    assert post.call_count == 2
+    assert post.call_args_list[0].args[-1]["messages"] != post.call_args.args[-1]["messages"]
+    post.reset_mock()
+    post.side_effect = [bad, good]
+    with pytest.raises(RuntimeError, match="stop"):
+        client.extract_targets(*args, Mock(side_effect=[None, RuntimeError("stop")]))
+    assert post.call_count == 1
+    post.reset_mock()
+    post.side_effect = [{"choices": [{"finish_reason": "length", "message": {"content": "[]"}}]}] * 2
+    with pytest.raises(ValueError, match="truncated"):
+        client.extract_targets(*args)
+    assert post.call_count == 2

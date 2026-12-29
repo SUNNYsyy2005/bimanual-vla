@@ -191,7 +191,7 @@ def _image_content(images):
     return content
 
 
-def extract_targets(url, token, model, instruction, images):
+def extract_targets(url, token, model, instruction, images, check=None):
     prompt = (
         "Extract the visual targets for SAM3 from the task and camera images. Return ONLY a JSON array "
         'of objects like [{"text":"black bowl","role":"pick"},{"text":"white plate","role":"place"}]. '
@@ -203,18 +203,54 @@ def extract_targets(url, token, model, instruction, images):
     content.append({"type": "text", "text": instruction})
     payload = {"model": model, "temperature": 0, "max_tokens": 384, "stream": False,
                "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}]}
-    result = request(url, "rua/v1/chat/completions", token, payload)
+    for attempt in range(2):
+        if check is not None:
+            check()
+        # Retry only target formatting, never HTTP failures or robot actions.
+        result = request(url, "rua/v1/chat/completions", token, payload)
+        try:
+            return _target_reply(result)
+        except ValueError as exc:
+            if attempt:
+                raise ValueError(f"Cannot parse Fast-RUA targets after retry ({exc}). "
+                                 "Check the task description. Manual or Off is for preview only.") from None
+            correction = ("Return a JSON array only. Each item must have exactly text and role. "
+                          "Use pick, place or object. No Python, plan, reasoning or tools. "
+                          "Start with [ and end with ].")
+            payload = {**payload, "max_tokens": 640, "messages": [
+                payload["messages"][0],
+                {"role": "user", "content": [*content, {"type": "text", "text": correction}]},
+            ]}
+
+
+def _target_reply(result):
     try:
         choice, = result["choices"]
         message = choice["message"]
-        if message.get("tool_calls") or choice.get("finish_reason") not in (None, "stop"):
-            raise ValueError
-        raw = message["content"].strip()
-        if raw.startswith(("```json", "```\n")) and raw.endswith("```"):
-            raw = raw.split("\n", 1)[1][:-3].strip()
-        return targets(strict_json(raw))
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
-        raise ValueError("Cannot parse Fast-RUA targets. Try Manual or Off.") from None
+        reason = choice.get("finish_reason")
+        if message.get("tool_calls"):
+            raise ValueError("unexpected tool call")
+        if reason == "length":
+            raise ValueError("reply truncated")
+        if reason not in (None, "stop"):
+            raise ValueError("incomplete reply")
+        raw = message["content"]
+        if isinstance(raw, list) and len(raw) == 1 and raw[0].get("type") == "text":
+            raw = raw[0]["text"]
+        raw = raw.strip()
+    except (KeyError, TypeError, IndexError, AttributeError):
+        raise ValueError("missing text response") from None
+    if raw.startswith("```") and raw.endswith("```"):
+        tag, _, body = raw.partition("\n")
+        if tag.strip().lower() in ("```json", "```"):
+            raw = body[:-3].strip()
+    try:
+        items = strict_json(raw)
+    except ValueError:
+        raise ValueError("invalid JSON or duplicate fields") from None
+    if isinstance(items, dict) and set(items) == {"targets"}:
+        items = items["targets"]
+    return targets(items)
 
 
 def _protocol_issue(calls):
