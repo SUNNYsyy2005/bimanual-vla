@@ -111,6 +111,9 @@ MAX_LEAD_RAD = .036
 CONFIRM_SAMPLES = 3
 MAX_CATCHUP_S = .080
 MIN_PROGRESS_RAD = .0001
+STARTUP_OVERSHOOT_RAD = .015
+STARTUP_TICKS = 10
+RECOVERY_WINDOW_S = .5
 
 
 def _joint_error(phase, q, reference, index, limit):
@@ -139,6 +142,46 @@ def check_pose(q, reference, *, tracking=False, phase="Snapshot", joint_limit=No
 
 class ConvergingTimeout(RuntimeError):
     """Only the catch-up deadline elapsed while every lagging axis was advancing."""
+
+
+class StartupOvershoot:
+    """Observe a single joint that ran ahead of a small inward reference."""
+
+    @classmethod
+    def detect(cls, start, last, actual, upcoming, tick, stamp):
+        if not 2 <= tick <= STARTUP_TICKS or outside_zero(actual) or outside_zero(start):
+            return None
+        error = actual[:6]-last[:6]
+        axes = np.flatnonzero(abs(error) > TRACKING_RAD)
+        if len(axes) != 1 or np.max(abs(error)) > STARTUP_OVERSHOOT_RAD:
+            return None
+        axis = int(axes[0])
+        travel = last[axis]-start[axis]
+        # Never classify opposition to the commanded direction or a stationary
+        # axis as an overshoot. Do not resume across a planned reversal.
+        if (travel*error[axis] <= 0 or travel*(upcoming[axis]-last[axis]) < 0
+                or np.max(abs(last[:6]-start[:6])) > TRACKING_RAD):
+            return None
+        return cls(axis, error[axis], stamp)
+
+    def __init__(self, axis, error, stamp):
+        self.axis = axis
+        self.best = abs(error)
+        self.sign = np.sign(error)
+        self.since = self.previous = stamp
+
+    def observe(self, actual, last, stamp):
+        if not self.previous < stamp <= self.since + RECOVERY_WINDOW_S:
+            raise RuntimeError("Startup recovery feedback stale or timed out")
+        self.previous = stamp
+        check_pose(actual, last, tracking=True, phase="Startup pause", joint_limit=STARTUP_OVERSHOOT_RAD)
+        error = actual[:6]-last[:6]
+        if np.any(abs(np.delete(error, self.axis)) > TRACKING_RAD):
+            raise RuntimeError("Multiple tracking errors during startup pause")
+        signed = self.sign*error[self.axis]
+        if signed < -.003 or signed > self.best + .0005:
+            raise RuntimeError(f"J{self.axis+1} diverged during startup pause")
+        self.best = min(self.best, abs(signed))
 
 
 class JointTracking:
@@ -745,6 +788,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 jaw_hold = writer.jaw = None
             pauses = 0
             next_knot = None
+            recovery = None
             hold = None
             tick = 0
             for tick, (_, command) in enumerate(commands, 1):
@@ -776,9 +820,18 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     else:
                         try:
                             if not tracking.ready(actual, last, reader, motion_phase, command):
+                                if first and writer is not None and not pauses:
+                                    recovery = StartupOvershoot.detect(
+                                        start, last, actual, command, tick, reader.joint_time)
                                 pauses += 1
                                 motion_log.record("hold", tick=tick, lag_rad=last[:6]-actual[:6],
                                                   upcoming_rad=command[:6]-actual[:6])
+                                if recovery is not None:
+                                    hold = RuntimeError(f"J{recovery.axis+1} startup overshoot")
+                                    motion_log.record("startup_pause", axis=recovery.axis+1,
+                                                      tick=tick, error_rad=recovery.best)
+                                    next_knot = int(commands[tick-1][0])+1
+                                    break
                                 continue
                             if pauses and writer is not None:
                                 # An interrupted fast profile cannot safely restart mid-ramp.
@@ -838,7 +891,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             stable = deque(maxlen=3)
             near = deque(maxlen=3)
             miss = None
-            deadline = time.monotonic() + .5
+            deadline = time.monotonic() + RECOVERY_WINDOW_S
             for sample in range(1, 51):
                 if stop.wait(.01):
                     raise RuntimeError("Stopped before feedback verification")
@@ -853,9 +906,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 previous_actual = final
                 if grip:
                     _check_jaw_tracking(final, last, frames, start[6], planned[6], "Gripper settling")
-                else:
-                    if not tracking.ready(final, last, reader, "Settling"):
-                        next_knot = None
+                elif recovery is not None:
+                    recovery.observe(final, last, reader.joint_time)
+                elif not tracking.ready(final, last, reader, "Settling"):
+                    next_knot = None
                 history.append((time.monotonic(), final))
                 if sample < 18:
                     continue
@@ -869,7 +923,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if not hold and not np.array_equal(planned, path[-1]):
                         check_pose(final, planned, phase="Planned endpoint")
                         piper_path.verify_tcp(final, path[-1], intermediate=intermediate)
-                    piper_path.verify_tcp(final, planned, intermediate=intermediate and not hold)
+                    piper_path.verify_tcp(final, planned, intermediate=intermediate or hold is not None)
                 except piper_path.TCPNearMiss as exc:
                     stable.clear()
                     issue = str(exc)
@@ -896,6 +950,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
         motion_log.record("settled", actual=final, target=planned, samples=sample,
                           elapsed_s=time.monotonic()-segment_started, depth=completed)
         if hold:
+            motion_log.record("pause_verified", startup=recovery is not None, next_knot=next_knot)
             raise SettledHold(hold, final, last, next_knot=next_knot)
         if miss is not None:
             raise miss

@@ -2157,3 +2157,84 @@ def test_gripper_keyword_correction_does_not_mix_previous_traceback(sim):
     assert "opening=..." in str(sim.replies.call_args_list[1])
     assert not sim.stop.last_error
     sim.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["recover", "persistent", "diverge", "stop", "sibling"])
+def test_j5_startup_pauses_without_publishing(monkeypatch, case):
+    mock_motion_feedback(monkeypatch)
+    start = np.r_[np.array([-87381, 396, -156, 504, 19242, 437])/arm.RAD_FACTOR, .0006]
+    last = np.r_[np.array([-87370, 520, -253, 504, 19298, 551])/arm.RAD_FACTOR, .0006]
+    route = np.vstack((start, start + (last-start)*10))
+    commands = [(0, start+(last-start)*i/6) for i in range(1, 10)]
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    reads = 0
+
+    def feedback(name):
+        nonlocal reads
+        reads += 1
+        count = driver.JointCtrl.call_count
+        if count < 6:
+            return start.copy()
+        pose = last.copy()
+        if reads < 19 or case == "persistent":
+            pose[4] = (19993 if reads == 8 else 20001)/arm.RAD_FACTOR
+        if reads > 9 and case == "diverge":
+            pose[4] = 20050/arm.RAD_FACTOR
+        if reads > 9 and case == "sibling":
+            pose[0] += .013
+        return pose
+
+    monkeypatch.setattr(arm, "feedback", feedback)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    stop = SimpleNamespace(writer=SimpleNamespace(jaw=None), check=lambda: None,
+                           wait=lambda t: case == "stop" and reads >= 9)
+    obs = arm.Observation(ID, time.monotonic(), tuple(start), 1, scene())
+    expected = {"recover": "startup overshoot", "persistent": "tracking error|timed out",
+                "diverge": "diverged", "stop": "Stopped", "sibling": "Multiple tracking"}
+    with pytest.raises(RuntimeError, match=expected[case]) as caught:
+        arm._send_segment(obs, route, driver, None, stop, start, commands,
+                          SimpleNamespace(hz=100), collision_check=False)
+    if case == "recover":
+        assert isinstance(caught.value, arm.SettledHold)
+        assert caught.value.next_knot == 1
+        assert reads >= 28
+    else:
+        assert not isinstance(caught.value, arm.SettledHold)
+    assert driver.JointCtrl.call_count == 6
+    driver.GripperCtrl.assert_not_called()
+
+
+def test_startup_observer_rejects_reverse_large_late_and_stale():
+    start = np.array(Q)
+    last = start.copy()
+    last[4] += .001
+    overshoot = last.copy()
+    overshoot[4] += .013
+    observe = arm.StartupOvershoot.detect
+    assert observe(start, last, overshoot, last, 11, 1.) is None
+    assert observe(start, last, overshoot, start, 7, 1.) is None
+    assert observe(start, last, 2*last-overshoot, last, 7, 1.) is None
+    assert observe(start, last, 2*overshoot-last, last, 7, 1.) is None
+    for stamp in [1., 1.501]:
+        with pytest.raises(RuntimeError, match="stale or timed out"):
+            observe(start, last, overshoot, last, 7, 1.).observe(last, last, stamp)
+
+
+def test_reobserved_pause_has_intermediate_tolerance_only(sim):
+    def pause(obs, route, *args):
+        if sim.execute.call_count == 1:
+            reference = route[1].copy()
+            actual = reference.copy()
+            actual[0] += .0024
+            assert .0005 < np.linalg.norm(
+                (piper_path.tcp(actual)-piper_path.tcp(reference))[:3, 3]) < .001
+            sim.q = actual
+            raise arm.SettledHold("lead", actual, reference, next_knot=2)
+        sim.q = tuple(route[-1])
+        return route[-1]
+
+    sim.execute.side_effect = pause
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"), reply(status="stuck")]
+    assert "1 verified" in sim.run()
+    assert sim.execute.call_count == 2

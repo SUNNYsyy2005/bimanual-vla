@@ -642,7 +642,7 @@ class PiperSession(Session):
             raise RuntimeError("Repeated pose or oscillation")
         self.recent.append(actual)
         if held:
-            path.verify_tcp(actual, reference)
+            path.verify_tcp(actual, reference, intermediate=True)
             if (held.next_knot is not None and not self.retimed and not self.refresh_reason
                     and not self.endpoint_misses and not self.stop.is_set()):
                 try:
