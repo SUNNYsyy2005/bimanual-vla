@@ -1864,3 +1864,176 @@ def test_hardware_fault_cannot_become_planner_alternative(sim, monkeypatch):
         sim.run()
     sim.replies.assert_called_once()
     sim.execute.assert_not_called()
+
+
+def test_episode_writer_reuse_and_stationary_grip(monkeypatch, tmp_path):
+    from bimanual_vla.rua import piper_servo, motion_log
+    from pathlib import Path
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    mock_motion_feedback(monkeypatch)
+    q = np.array(Q)
+    q[:6] = np.rint(q[:6]*arm.RAD_FACTOR)/arm.RAD_FACTOR
+    driver = Mock()
+    driver.GetCanName.return_value = ID[1]
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
+    threads = set()
+
+    def joint(*raw):
+        threads.add(threading.get_ident())
+        q[:6] = np.array(raw)/arm.RAD_FACTOR
+
+    driver.JointCtrl.side_effect = joint
+    driver.GripperCtrl.side_effect = lambda width, *args: q.__setitem__(6, width/arm.GRIPPER_FACTOR)
+    connect, query = Mock(return_value=driver), Mock()
+    monkeypatch.setattr(arm, "connect_piper", connect)
+    monkeypatch.setattr(piper_servo, "query_limits", query)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "feedback", lambda _: q.copy())
+    monkeypatch.setattr(arm, "verify", Mock())
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: [])
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda _: ID[2])
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .3)
+    writer = piper_servo.EpisodeWriter(ID)
+    stop = SimpleNamespace(writer=writer, check=lambda: None, wait=lambda t: False)
+    preview = Mock(wraps=piper_path.preview)
+    monkeypatch.setattr(piper_path, "preview", preview)
+    with motion_log.session(stop):
+        try:
+            obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+            route = piper_path.grip(q, .022/arm.GRIPPER_MAX_M)
+            preview(route, stop.check)
+            writer.checked(obs, route)
+            motion_log.pictures(obs.scene, "before")
+            arm.execute_route(obs, route, None, stop, collision_check=False)
+            assert preview.call_count == 1
+            assert driver.JointCtrl.call_count == driver.GripperCtrl.call_count > 1
+            assert len({call.args for call in driver.JointCtrl.call_args_list}) == 1
+            obs = arm.Observation(ID, time.monotonic(), tuple(q), 2, scene())
+            route = np.tile(q, (2, 1))
+            route[1, 0] += .01
+            writer.checked(obs, route)
+            route[1, 0] += .001
+            driver.GripperCtrl.reset_mock()
+            arm.execute_route(obs, route, None, stop, collision_check=False)
+            assert preview.call_count == 3  # changed route plus quantized stream
+            assert driver.GripperCtrl.called
+            assert {c.args[0] for c in driver.GripperCtrl.call_args_list} == {22000}
+        finally:
+            writer.close()
+    connect.assert_called_once()
+    query.assert_called_once()
+    driver.DisconnectPort.assert_called_once()
+    assert len(threads) == 1 and threading.get_ident() not in threads
+    log = Path(stop.motion_log)
+    assert log.with_suffix(".0.jpg").stat().st_mode & 0o777 == 0o600
+    records = list(map(json.loads, log.read_text().splitlines()))
+    assert sum(r["stage"] == "tick" for r in records) > 64
+    summary = motion_log.replay(records)
+    assert summary["published"] == driver.JointCtrl.call_count
+    assert summary["segments"] == 2 and summary["holds"] == 0
+    assert records[-1]["stage"] == "summary"
+
+
+@pytest.mark.parametrize("lag", [4, 5])
+def test_rua_profile_avoids_stop_start_with_delayed_feedback(lag):
+    from bimanual_vla.deployment.servo import ServoConfig
+    from bimanual_vla.rua.piper_servo import tracking_speed
+    cfg = ServoConfig()
+    start = np.array(Q)
+    end = start.copy()
+    end[1] += .6
+    route = np.linspace(start, end, 17)
+    speed = tracking_speed(1.2, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S)
+    assert tracking_speed(.04, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S) == .04
+    tracking = arm.JointTracking(start)
+    issued = [start]
+    for tick, (_, ref) in enumerate(piper_path.samples(route, speed, False, config=cfg)):
+        actual = issued[max(0, len(issued)-lag)]
+        if tick:
+            clock = SimpleNamespace(joint_time=tick*.01-.001, command_time=(tick-1)*.01)
+            assert tracking.ready(actual, issued[-1], clock, "test", ref)
+        issued.append(ref)
+    np.testing.assert_allclose(issued[-1], end)
+
+
+def test_rim_support_and_local_review():
+    from bimanual_vla.rua import piper_grasp
+    y, x = np.indices((180, 180))
+    radius = np.hypot(x-90, y-90)
+    mask = radius <= 45
+    z = np.where(mask, np.where(radius > 39, .04, .01), -.02)
+    depth = .8-z
+    raw = np.stack(((x-90)*depth/600, (y-90)*depth/600, depth), axis=-1)
+    frame = SimpleNamespace(points_xyz_m=raw, intrinsics=(600, 600, 90, 90),
+                            color_rgb=np.zeros((180, 180, 3), np.uint8))
+    matrix = np.diag([1., -1., -1., 1.])
+    matrix[2, 3] = .8
+    views = rgbd.Views({"Overhead": frame}, {"Overhead": matrix})
+    rim = piper_grasp.estimate(views, "Overhead", mask)
+    assert rim.radius == pytest.approx(.057, abs=.002)
+    assert rim.plane[2] == pytest.approx(-.02)
+    assert "Too wide" in rim.hint()
+    pose = np.eye(4)
+    pose[:3, :3] = planner.rotation_of(90, 0, 0)
+    pose[:3, 3] = [rim.radius, 0, .038]
+    assert rim.check(pose, .04, [np.empty((0, 3)), views.cloud()]) is None
+    assert "depth" in rim.check(pose, .04, [np.empty((0, 3))])
+    pose[2, 3] = .09
+    assert "height" in rim.check(pose, .04, [np.empty((0, 3)), views.cloud()])
+    pose[0, 3] = 0
+    assert "aligned" in rim.check(pose, .04, [np.empty((0, 3)), views.cloud()])
+    assert piper_grasp.estimate(views, "Overhead", np.roll(mask, 50, axis=0)) is None
+
+
+def test_unconfirmed_bowl_close_does_not_send(sim, monkeypatch):
+    monkeypatch.setattr(client, "extract_targets", lambda *a: [client.Target("black bowl", "pick")])
+    monkeypatch.setattr(autonomy.segmentation, "locate",
+                        lambda *a: SimpleNamespace(issues=[], hint="uncertain", rims=()))
+    sim.replies.side_effect = [reply("robot.gripper('right', 'close')"), reply(status="stuck")]
+    assert "0 verified" in sim.run()
+    sim.execute.assert_not_called()
+    assert "Rim not confirmed" in str(sim.replies.call_args_list[-1])
+
+
+def test_moved_rim_requires_new_observation(sim, monkeypatch):
+    from bimanual_vla.rua.piper_grasp import Rim
+    target = client.Target("black bowl", "pick")
+    monkeypatch.setattr(client, "extract_targets", lambda *a: [target])
+
+    def detection(x):
+        rim = Rim(np.array([x, -.3]), .055, .04, np.array([0., 0., -.02]), 0.)
+        return SimpleNamespace(issues=[], hint="bowl", rims=((target, rim),))
+
+    monkeypatch.setattr(autonomy.segmentation, "locate",
+                        Mock(side_effect=[detection(.1), detection(.115), detection(.115)]))
+    sim.replies.side_effect = [reply("robot.gripper('right', 'close')"), reply(status="stuck")]
+    assert "0 verified" in sim.run()
+    sim.execute.assert_not_called()
+    assert "Rim estimate changed" in str(sim.replies.call_args_list[-1])
+
+
+def test_writer_discards_remainder_after_feedback_pause(monkeypatch):
+    mock_motion_feedback(monkeypatch)
+    start = np.array(Q)
+    route = np.tile(start, (4, 1))
+    route[:, 0] += np.arange(4)*.003
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    reads = 0
+
+    def feedback(name):
+        nonlocal reads
+        reads += 1
+        pose = route[1].copy() if driver.JointCtrl.called else start.copy()
+        if reads in (3, 4):
+            pose[5] -= .018
+        return pose
+
+    monkeypatch.setattr(arm, "feedback", feedback)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    stop = SimpleNamespace(writer=SimpleNamespace(jaw=None), wait=lambda t: False, check=lambda: None)
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    with pytest.raises(arm.SettledHold, match="Tracking pause"):
+        arm._send_segment(obs, route, driver, None, stop, start, list(enumerate(route[1:])),
+                          SimpleNamespace(hz=100), collision_check=False)
+    driver.JointCtrl.assert_called_once()

@@ -15,7 +15,7 @@ from bimanual_vla.deployment.client import RuntimeHardwareFault
 
 from . import autonomy, client, piper_path as path, rgbd, right_arm as arm, segmentation
 from . import motion_log, piper_planner as planner
-from .piper_vision import CAMS, Vision
+from .piper_vision import CAMS, Vision, _robot_pixels
 from .planning import CurrentPoseBlocked
 from .piper_pose import PoseMemory
 
@@ -55,6 +55,8 @@ robot.wait(n) observes again after n intervals of 40 ms (1..200). No contact ove
 No automatic homing. robot.home('right') can only propose a return to the starting TCP.
 Set dry_run=False for real movement, max 0.20 m and 45 degrees per goal. robot.gripper('right', fraction)
 moves separately, 0 closed to 1 open ({arm.GRIPPER_MAX_M*1000:g} mm). Do not assume holding. Never force through resistance.
+For a bowl wider than the jaw, never close over its center. Use a depth-supported rim landmark,
+straddle one wall with the fingers and inspect both views. A landmark is not a TCP target.
 Use at most one real movement per reply. Inspect new images and feedback before the next action.
 Never repeat ineffective moves. Call finish immediately if already done or unsafe. No prose-only plans."""
 
@@ -79,6 +81,7 @@ class PiperSession(Session):
         self.waypoint_route = None
         self.endpoint_misses = 0
         self.approach = None
+        self.last_jaw_direction = 0
         self.memory = PoseMemory()
         self.last_feedback = ""
         self.replans = 0
@@ -159,6 +162,8 @@ class PiperSession(Session):
         self.obs = new
         motion_log.record("observation", actual=new.q, seq=self.seq+1, retries=self.endpoint_misses,
                           age_s=time.monotonic()-new.taken)
+        if getattr(self.stop, "writer", None) is not None:
+            self.stop.writer.preview = None
         self.preview_route = None
         self.seq += 1
         if self.seq == 1:
@@ -257,6 +262,8 @@ class PiperSession(Session):
         if np.array_equal(route, self.preview_route):
             return
         path.preview(route, self.stop.check)
+        if getattr(self.stop, "writer", None) is not None:
+            self.stop.writer.checked(self.obs, route)
 
     def check_waypoint(self, route):
         self.check_route(route)
@@ -469,8 +476,12 @@ class PiperSession(Session):
 
     def gripper(self, side, opening):
         route = path.grip(self.obs.q, opening)
-        path.preview(route, self.stop.check)
+        travel = route[-1, 6]-route[0, 6]
+        if travel < 0 < self.last_jaw_direction and abs(travel) <= arm.JAW_TOLERANCE_M:
+            raise path.BelowResolution("Small closing reversal within tolerance. Holding unknown.")
+        self.check_route(route)
         self.execute(route, False)
+        self.last_jaw_direction = np.sign(travel)
         self.memory.grip_goal = float(route[-1, 6]/arm.GRIPPER_MAX_M)
         self.last_feedback = (f"Jaw target {route[-1,6]*1000:.2f} mm, measured {self.obs.q[6]*1000:.2f} mm, "
                               f"error {abs(route[-1,6]-self.obs.q[6])*1000:.2f} mm. "
@@ -503,6 +514,44 @@ class PiperSession(Session):
             previous = current
         raise RuntimeError(f"Scene still changing after {SCENE_WAIT_S:g} s. {reason}")
 
+    def _review_close(self, updated):
+        bowls = [t for t in self.targets if t.role != "place" and
+                 ("bowl" in t.text.lower() or "碗" in t.text)]
+        if len(bowls) != 1 or any(t.role == "pick" and t not in bowls for t in self.targets):
+            return
+        old = dict(getattr(self.det, "rims", ())).get(bowls[0])
+        vision = Vision(updated.scene, self.seq+1, self.attach, updated.q)
+        try:
+            fresh = segmentation.locate(updated.scene, bowls, vision.measure)
+        finally:
+            vision.close()
+        new = dict(fresh.rims).get(bowls[0])
+        issue = None
+        if old is None or new is None or fresh.issues:
+            issue = "Rim not confirmed on both observations"
+        elif (np.linalg.norm(old.center-new.center) > .008 or
+              abs(old.radius-new.radius) > .008 or abs(old.top-new.top) > .008):
+            issue = "Rim estimate changed"
+        elif new.radius*2 > arm.GRIPPER_MAX_M:
+            def visible_clouds():
+                for camera in ("Overhead", "Right wrist"):
+                    raw = updated.scene.frames[camera].points_xyz_m
+                    matrix = updated.scene.matrices[camera]
+                    visible = rgbd.valid(raw) & ~_robot_pixels(raw, matrix, updated.q)
+                    yield rgbd.transform(raw[visible], matrix)
+
+            issue = new.check(path.tcp(updated.q), updated.q[6], visible_clouds())
+        if new is not None:
+            motion_log.record("rim", center=new.center, radius=new.radius, top=new.top,
+                              plane=new.plane, accepted=issue is None)
+        if issue:
+            if self.replans >= MAX_SCENE_REPLANS:
+                raise RuntimeError("Repeated rim verification failure. " + issue)
+            self.replans += 1
+            self._install_observation(updated, looking=True)
+            self.refresh_reason = issue + ". No jaw command. Inspect fresh views and reposition."
+            raise CallFailed("NotExecuted", self.refresh_reason)
+
     def execute(self, route, gentle, *, waypoint=False):
         self.stop.check()
         updated = autonomy.capture(self.live, self.identity)
@@ -526,6 +575,10 @@ class PiperSession(Session):
         self.notify((f"Executing goal {self.count+1} · {len(route)-1} path segments · {monitor}{warning}", None))
         checked = updated if np.array_equal(updated.q, self.obs.q) else replace(self.obs, scene=updated.scene)
         grip = route[-1, 6] != route[0, 6]
+        if grip:
+            motion_log.pictures(updated.scene, "before")
+            if route[-1, 6] < route[0, 6]:
+                self._review_close(updated)
         options = {} if self.collision_check else {"collision_check": False}
         settled_miss = False
         held = None
@@ -548,6 +601,7 @@ class PiperSession(Session):
         self.observe(expected=final)
         actual = np.asarray(self.obs.q)
         if grip:
+            motion_log.pictures(self.obs.scene, "after")
             arm.verify_opening(route[0, 6], route[-1, 6], actual[6])
         reference = held.reference if held else route[-1]
         arm.check_pose(actual, reference, phase="Observed endpoint")

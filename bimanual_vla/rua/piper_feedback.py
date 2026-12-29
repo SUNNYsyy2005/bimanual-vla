@@ -28,6 +28,7 @@ class MotionFeedback:
         self.echoes = deque()
         self.previous = 0.
         self.command_time = None
+        self.jaw_time = None
 
     @property
     def joint_time(self):
@@ -67,6 +68,8 @@ class MotionFeedback:
                     # uses the same kernel clock as the three feedback frames.
                     if key == 0x157:
                         self.command_time = stamp
+                    elif key == 0x159:
+                        self.jaw_time = stamp
                     return
             source = "local host" if local else "bus RX"
             raise RuntimeError(f"Unexpected control frame 0x{key:03X} on {self.name} ({source})")

@@ -20,7 +20,7 @@ from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD, ef
 from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
-from . import planning, rgbd, motion_log
+from . import planning, rgbd, piper_servo, motion_log
 from .piper_feedback import MotionFeedback, FAST, DRIVERS, nearest_pose
 
 MAX_AGE = 30.0
@@ -218,6 +218,9 @@ class JointTracking:
         too_far = upcoming is not None and np.max(abs(upcoming[:6]-actual[:6])) > MAX_LEAD_RAD
         if (reversing or self.stalled.max() >= 2 or residual.max() > TRACKING_RAD or too_far
                 or (self.blocked and np.max(abs(error)) > TRACKING_RAD)):
+            motion_log.record("tracking_pause", reversing=bool(reversing),
+                              stalled=bool(self.stalled.max() >= 2), residual_rad=residual,
+                              excessive_lead=bool(too_far), matched_age_s=stamp-aligned_at)
             return self._hold(stamp, error, phase, actual, last, aligned_at)
         self.blocked = 0
         self.hold_since = None
@@ -479,9 +482,13 @@ def execute_route(obs, path, live, stop, gentle=False, *, collision_check=True):
         raise RuntimeError("Close other robot consoles and controllers first.")
     if not np.array_equal(obs.q, path[0]):
         raise ValueError("Trajectory origin mismatch")
-    piper_path.preview(path, stop.check)
+    writer = vars(stop).get("writer")
+    if writer is None or not writer.consume(obs, path):
+        piper_path.preview(path, stop.check)
     verify(obs)
     stop.check()
+    if writer is not None:
+        return writer.run(obs, path.copy(), live, stop, gentle, collision_check)
     driver = connect_piper(obs.binding[0])
     try:
         return _follow_route(obs, path, driver, live, stop, gentle, collision_check=collision_check)
@@ -505,6 +512,9 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
     config = None if grip else piper_path.servo_settings()
     speed = None if grip else effective_speed({"right": driver}, config.max_velocity,
                                                speed_pct=DEFAULT_INFERENCE_SPEED_PCT)
+    if not grip:
+        speed = piper_servo.tracking_speed(speed, config, MAX_LEAD_RAD, MAX_LAG_S)
+        motion_log.record("profile", speed=speed, hz=config.hz, gentle=gentle)
     start = feedback(name)
     check_limits(start, limits, measured=True, phase="Driver feedback")
     check_pose(start, path[0], phase="After preflight", joint_limit=.001, grip_limit=.0001)
@@ -523,6 +533,17 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         path[0] = start
         path[:, 6] = start[6]
         piper_path.check_segments(path)
+    if grip and vars(stop).get("writer") is not None:
+        # Latch the measured arm once. Never servo back to stale model-time joints.
+        start = current.copy()
+        path = path.copy()
+        path[:, :6] = start[:6]
+        path[0] = start
+        if np.any(np.sign(path[-1, 6]-start[6])*np.diff(path[:, 6]) <= 0):
+            raise ValueError("No consistent gripper travel from measured opening")
+        piper_path.check_segments(path)
+        if not collision_check and not np.array_equal(start, obs.q):
+            piper_path.preview(path, stop.check)
     # Check the full duration before sending. Monitored segments are retimed
     # from actual feedback at each subsequent boundary.
     if not collision_check:
@@ -593,8 +614,12 @@ def verify_opening(start, target, actual):
                            f"directed progress {progress*1000:.2f} mm. Holding unknown.")
 
 
+def _torque(frames):
+    return struct.unpack_from(">h", frames[0x2A8], 4)[0] / 1000
+
+
 def _jaw_feedback(frames, start, target, actual):
-    effort = struct.unpack_from(">h", frames[0x2A8], 4)[0] / 1000
+    effort = _torque(frames)
     direction = "Closing" if target < start else "Opening"
     return (f"{direction}: target {target*1000:.2f} mm, measured {actual*1000:.2f} mm, "
             f"reported torque {effort:.3f} N·m. Holding unknown.")
@@ -700,21 +725,27 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             reader.read()  # Prime both feedback rates before starting the clock.
             last = start
             period = .02 if grip else 1 / config.hz
-            due = time.monotonic() + period
+            clock = piper_servo.ServoClock(period, time.monotonic)
             tracking = None if grip else JointTracking(start)
+            writer = vars(stop).get("writer")
+            # Never infer a grasp command from encoder position or reapply
+            # force across a gap. Only maintain an exactly verified opening.
+            jaw_hold = (writer.jaw if writer is not None and not grip else None)
+            if jaw_hold is not None and jaw_hold != round(start[6]*GRIPPER_FACTOR):
+                jaw_hold = writer.jaw = None
+            pauses = 0
             hold = None
             tick = 0
             for tick, (_, command) in enumerate(commands, 1):
                 while True:
                     guard()
-                    if stop.wait(max(0., due - time.monotonic())):
-                        raise RuntimeError("Stopped sending trajectory")
+                    clock.wait(stop)
                     guard()
-                    # A hold consumes real ticks without advancing the trajectory.
-                    due = time.monotonic() + period
                     frames = reader.read()
                     actual = _decode(frames)
                     motion_log.record("tick", actual=actual, reference=last, tick=tick,
+                                      torque_nm=_torque(frames), command_time=reader.command_time,
+                                      jaw_time=getattr(reader, "jaw_time", None),
                                       depth=completed, feedback_time=reader.joint_time)
                     check_limits(actual, limits, measured=startup, phase="Motion feedback")
                     if actual[1] < j2_floor:
@@ -735,7 +766,13 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     else:
                         try:
                             if not tracking.ready(actual, last, reader, motion_phase, command):
+                                pauses += 1
+                                motion_log.record("hold", tick=tick, lag_rad=last[:6]-actual[:6],
+                                                  upcoming_rad=command[:6]-actual[:6])
                                 continue
+                            if pauses and writer is not None:
+                                # An interrupted fast profile cannot safely restart mid-ramp.
+                                hold = RuntimeError("Tracking pause. Replan from the stopped pose.")
                         except ConvergingTimeout as exc:
                             # Abandon every unsent command, including this tick.
                             hold = exc
@@ -743,28 +780,40 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if hold is not None:
                     break
                 check_limits(command, limits)
-                if not grip:
+                hold_arm = grip and writer is not None
+                if hold_arm:
+                    if not np.array_equal(command[:6], start[:6]):
+                        raise RuntimeError("Joint hold reference changed during jaw motion")
+                    check_pose(actual, start, phase="Joint hold", joint_limit=.001,
+                               grip_limit=GRIPPER_MAX_M)
+                if not grip or hold_arm:
                     joints = tuple(map(int, np.rint(command[:6]*RAD_FACTOR)))
                     quantized = command.copy()
                     quantized[:6] = np.asarray(joints) / RAD_FACTOR
                     check_limits(quantized, limits, phase="CAN command")
                     check_reference(quantized, NOMINAL_JOINT_LIMITS_RAD, max(last[1], j2_floor),
                                     limits, "CAN command")
-                guard()
-                if grip:
-                    opening = round(command[6]*GRIPPER_FACTOR)
-                    reader.expect(0x159, struct.pack(">iHBB", opening, 200, 1, 0))
-                    driver.GripperCtrl(opening, 200, 0x01, 0)
-                else:
+                    guard()
                     reader.expect(0x151, bytes([1, 1, DEFAULT_INFERENCE_SPEED_PCT, 0, 0, 0, 0, 0]))
                     driver.ModeCtrl(0x01, 0x01, DEFAULT_INFERENCE_SPEED_PCT, 0x00)
                     guard()
                     for k in range(3):
                         reader.expect(0x155+k, struct.pack(">ii", *joints[2*k:2*k+2]))
                     driver.JointCtrl(*joints)
+                if jaw_hold is not None and round(actual[6]*GRIPPER_FACTOR) != jaw_hold:
+                    jaw_hold = writer.jaw = None
+                if grip or jaw_hold is not None:
+                    guard()
+                    opening = round(command[6]*GRIPPER_FACTOR) if grip else jaw_hold
+                    reader.expect(0x159, struct.pack(">iHBB", opening, 200, 1, 0))
+                    driver.GripperCtrl(opening, 200, 0x01, 0)
                 last = command.copy()
-                if not grip:
+                if not grip or hold_arm:
                     last[:6] = np.asarray(joints) / RAD_FACTOR
+                if grip:
+                    last[6] = opening/GRIPPER_FACTOR
+                motion_log.record("published", reference=last, tick=tick, grip=grip,
+                                  joint_hold=hold_arm, jaw_hold=jaw_hold)
             if not tick:
                 raise RuntimeError("Empty command stream")
             # No commands during settling. Require three stable in-tolerance
@@ -784,7 +833,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 guard()
                 frames = reader.read()
                 final = _decode(frames)
-                motion_log.record("settle", actual=final, target=planned, sample=sample)
+                motion_log.record("settle", actual=final, target=planned, sample=sample,
+                                  torque_nm=_torque(frames), feedback_time=reader.joint_time,
+                                  command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits)
                 if final[1] < j2_floor:
                     raise RuntimeError("J2 moved farther outside its lower limit while settling")

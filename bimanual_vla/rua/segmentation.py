@@ -116,6 +116,7 @@ class Detection:
     issues: list
     bounds: tuple = ()
     retryable: bool = False
+    rims: tuple = ()
 
 
 COLORS = ("#31d49a", "#50aaff", "#ffce4d", "#ee87d1", "#fd9059", "#b49cff")
@@ -142,9 +143,21 @@ def locate(images, targets, wrist_measure=None):
     lines = [f"SAM3 estimates in {label} ({image.width}x{image.height}), "
              "pixel boxes [left, top, right, bottom]. IDs apply only to this frame."]
     legend, issues, boxes = [], [], []
+    rims = []
     seen = {}
     wrist_seen = {}
     missing = []
+
+    def rim_hint(target, camera, mask):
+        if (not isinstance(images, Views) or camera not in images.matrices or target.role == "place"
+                or not ("bowl" in target.text.lower() or "碗" in target.text)):
+            return ""
+        from .piper_grasp import estimate
+        rim = estimate(images, camera, mask)
+        if rim is None:
+            return " Rim uncertain. Reobserve before grasping."
+        rims.append((target, rim))
+        return rim.hint()
 
     def fallback(target, key, reason):
         if wrist_measure is None:
@@ -162,7 +175,8 @@ def locate(images, targets, wrist_measure=None):
         if pixels in wrist_seen:
             issues.append(f"{key} and {wrist_seen[pixels]} have the same wrist mask")
         wrist_seen[pixels] = key
-        return f" · {reason}. Right wrist only, center (m) {obj.center_xyz}"
+        return (f" · {reason}. Right wrist only, center (m) {obj.center_xyz}"
+                + rim_hint(target, "Right wrist", obj.masks["right_wrist"].pixels))
 
     for index, target in enumerate(targets):
         result = request("segment", {"image_id": data["image_id"], "text": target.text,
@@ -191,6 +205,8 @@ def locate(images, targets, wrist_measure=None):
                 try:
                     xyz = images.measure(label, mask)
                     detail = f" · visible surface median in right base (mm) {list((xyz * 1000).round(1))}"
+                    if len(matches) == 1:
+                        detail += rim_hint(target, label, mask)
                 except TargetDepthError as exc:
                     detail = fallback(target, key, str(exc))
                 except ValueError as exc:
@@ -206,4 +222,4 @@ def locate(images, targets, wrist_measure=None):
         draw.rectangle((x, y, x + 21, y + 15), fill=color)
         draw.text((x + 3, y + 1), key, fill="#102333")
     return Detection(overlay, "\n".join(lines), legend, issues + missing,
-                     tuple(tuple(box) for _, box, _ in boxes), retryable=bool(missing) and not issues)
+                     tuple(tuple(box) for _, box, _ in boxes), retryable=bool(missing) and not issues, rims=tuple(rims))

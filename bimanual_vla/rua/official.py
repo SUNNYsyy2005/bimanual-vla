@@ -234,12 +234,18 @@ def run(args, live, identity, sam, stop, report, *, collision_check=True):
                    images_max=3, images_low=2, images_bytes_max=5000000, cell_cpu_s=8,
                    cell_idle_s=12, cell_total_s=180, stream=False, nudges=1)
     with tempfile.TemporaryDirectory(prefix="piper-episode-") as tmp:
+        from .piper_servo import EpisodeWriter
         episode = PiperEpisode(session, cfg, Path(tmp))
+        stop.writer = EpisodeWriter(identity)
         try:
             episode.run()
         finally:
-            if hasattr(session, "vision"):
-                session.vision.close()
+            try:
+                stop.writer.close()
+            finally:
+                del stop.writer
+                if hasattr(session, "vision"):
+                    session.vision.close()
         # A stop can coincide with a driver exception. The panel displays the
         # stop reason separately, so preserve the actual execution fault too.
         if session.fault:
