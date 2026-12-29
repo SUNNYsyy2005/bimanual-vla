@@ -194,7 +194,8 @@ class JointTracking:
         self.blocked = 0
         self.stalled = np.zeros(6, dtype=int)
         self.hold_since = None
-        self.lead_only = False
+        self.catchup = False
+        self.initial_error = None
         self.best_error = None
         self.unimproved = np.zeros(6, dtype=int)
 
@@ -260,16 +261,29 @@ class JointTracking:
         # A plausible older pose must not authorize movement in the wrong direction.
         reversing = ((abs(error) > TRACKING_RAD) & (progress < -MIN_PROGRESS_RAD)).any()
         too_far = upcoming is not None and np.max(abs(upcoming[:6]-actual[:6])) > MAX_LEAD_RAD
+        if self.blocked:
+            # Track each initially lagging axis against the unchanged last command.
+            axes = self.initial_error > TRACKING_RAD
+            if (reversing or self.stalled.max() >= 2
+                    or np.any((abs(error) > TRACKING_RAD) & ~axes)
+                    or np.any(abs(error[axes]) > self.best_error[axes] + MIN_PROGRESS_RAD)):
+                self.catchup = False
         if (reversing or self.stalled.max() >= 2 or residual.max() > TRACKING_RAD or too_far
                 or (self.blocked and np.max(abs(error)) > TRACKING_RAD)):
             if not self.blocked:
-                self.lead_only = bool(too_far and residual.max() <= TRACKING_RAD)
-            if reversing or self.stalled.max() >= 2:
-                self.lead_only = False
+                self.initial_error = abs(error)
+                self.catchup = bool(too_far and not reversing and self.stalled.max() < 2)
             motion_log.record("tracking_pause", reversing=bool(reversing),
                               stalled=bool(self.stalled.max() >= 2), residual_rad=residual,
                               excessive_lead=bool(too_far), matched_age_s=stamp-aligned_at)
             return self._hold(stamp, error, phase, actual, last, aligned_at)
+        if self.blocked:
+            axes = self.initial_error > TRACKING_RAD
+            if (stamp-self.hold_since > MAX_CATCHUP_S
+                    or np.any(self.initial_error[axes]-abs(error[axes]) < MIN_PROGRESS_RAD)):
+                self.catchup = False
+            motion_log.record("catchup", eligible=self.catchup, initial_rad=self.initial_error,
+                              remaining_rad=abs(error), elapsed_s=stamp-self.hold_since)
         self.blocked = 0
         self.hold_since = None
         return True
@@ -544,6 +558,24 @@ def execute_route(obs, path, live, stop, gentle=False, *, collision_check=True):
         driver.DisconnectPort()
 
 
+class StartDrift(RuntimeError):
+    """No motion sent. Rebuild from a fresh, stable observation at most once."""
+
+    def __init__(self, actual, tx):
+        super().__init__("Start changed after preflight. No command sent for this route.")
+        self.actual = actual.copy()
+        self.tx = tx
+
+
+def check_origin(actual, expected, phase, *, tx=None):
+    if tx is not None and np.max(abs(actual[:6]-expected[:6])) > .001:
+        check_pose(actual, expected, phase=phase, joint_limit=.003, grip_limit=.0001)
+        if not outside_zero(actual) and not outside_zero(expected):
+            motion_log.record("start_drift", actual=actual, expected=expected, phase=phase)
+            raise StartDrift(actual, tx)
+    check_pose(actual, expected, phase=phase, joint_limit=.001, grip_limit=.0001)
+
+
 def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True):
     from . import piper_path
     name = obs.binding[1]
@@ -561,11 +593,14 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
     speed = None if grip else effective_speed({"right": driver}, config.max_velocity,
                                                speed_pct=DEFAULT_INFERENCE_SPEED_PCT)
     if not grip:
-        speed = piper_servo.tracking_speed(speed, config, MAX_LEAD_RAD, MAX_LAG_S)
+        speed = piper_servo.tracking_speed(speed, config, MAX_LEAD_RAD, MAX_LAG_S, gentle=gentle)
         motion_log.record("profile", speed=speed, hz=config.hz, gentle=gentle)
+    # SDK startup/limit queries can increment tx. From here through a drift
+    # refresh no other transmissions are expected.
+    origin_tx = tx_count(name) if not grip and vars(stop).get("writer") is not None else None
     start = feedback(name)
     check_limits(start, limits, measured=True, phase="Driver feedback")
-    check_pose(start, path[0], phase="After preflight", joint_limit=.001, grip_limit=.0001)
+    check_origin(start, path[0], "After preflight", tx=origin_tx)
     # Healthy, stationary feedback must precede any first command, including a
     # recovery from a calibrated zero offset. Never clip the observed start.
     for _ in range(2):
@@ -598,7 +633,7 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         commands = piper_path.checked_commands(path, speed, gentle, config, limits, stop.check,
                                               driver_limits=driver_limits)
         return _send_segment(obs, path, driver, live, stop, start, commands, config,
-                             collision_check=False)
+                             collision_check=False, origin_tx=origin_tx)
     piper_path.check_duration(path, speed, gentle, config)
     for i in range(1, len(path)):
         stop.check()
@@ -613,7 +648,9 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
                                                   driver_limits=driver_limits if i == 1 else None)
             start = _send_segment(obs, segment, driver, live, stop, start,
                                   commands, config, first=i == 1, planned=path[i],
-                                  intermediate=i < len(path)-1)
+                                  intermediate=i < len(path)-1, origin_tx=origin_tx if i == 1 else None)
+        except StartDrift:
+            raise
         except SettledHold as exc:
             if exc.next_knot is not None:
                 exc.next_knot = i
@@ -686,7 +723,7 @@ def _check_jaw_tracking(actual, last, frames, start, target, phase):
 
 
 def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
-                  first=True, collision_check=True, planned=None, intermediate=False):
+                  first=True, collision_check=True, planned=None, intermediate=False, origin_tx=None):
     import threading
     from . import piper_path
     grip = config is None
@@ -733,7 +770,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if not history:
                     # No motion is allowed until the first depth check completes.
                     initial = feedback(name)
-                    check_pose(initial, start, phase="Depth start", joint_limit=.001, grip_limit=.0001)
+                    check_origin(initial, start, "Depth start", tx=origin_tx)
                     history.append((time.monotonic(), initial.copy()))
                 recent = tuple(history)
                 actual = recent[-1][1]
@@ -749,14 +786,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 completed = (stamp, received-started, built-received, time.monotonic()-built)
                 ready.set()
         except Exception as exc:
-            failure.append(str(exc))
+            failure.append(exc)
             ready.set()
 
     def guard():
         stop.check()
         if collision_check:
             if failure:
-                raise RuntimeError("Path monitor: " + failure[0])
+                if isinstance(failure[0], StartDrift):
+                    raise failure[0]
+                raise RuntimeError("Path monitor: " + str(failure[0]))
             now = time.monotonic()
             if completed is None or not 0 <= now - completed[0] <= .6:
                 raise RuntimeError("Motion depth check stalled: " + diagnostic(now))
@@ -808,7 +847,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     history.append((time.monotonic(), actual))
                     motion_phase = f"Motion tick {tick}/{len(commands)}"
                     if last is start:
-                        check_pose(actual, start, phase="Before first send", joint_limit=.001, grip_limit=.0001)
+                        check_origin(actual, start, "Before first send", tx=origin_tx)
                     elif grip:
                         _check_jaw_tracking(actual, last, frames, start[6], planned[6], motion_phase)
                         jaw_history.append(actual[6])
@@ -836,7 +875,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             if pauses and writer is not None:
                                 # An interrupted fast profile cannot safely restart mid-ramp.
                                 hold = RuntimeError("Tracking pause. Replan from the stopped pose.")
-                                if tracking.lead_only:
+                                if tracking.catchup:
                                     next_knot = int(commands[tick-1][0]) + 1
                         except ConvergingTimeout as exc:
                             # Abandon every unsent command, including this tick.

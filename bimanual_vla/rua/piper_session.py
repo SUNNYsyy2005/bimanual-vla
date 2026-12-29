@@ -84,6 +84,7 @@ class PiperSession(Session):
         self.approach = None
         self.last_jaw_direction = 0
         self.retimed = False
+        self.origin_refreshed = False
         self.memory = PoseMemory()
         self.last_feedback = ""
         self.replans = 0
@@ -459,6 +460,7 @@ class PiperSession(Session):
                         and np.array_equal(route, self.waypoint_route)
                         and np.linalg.norm(pose[:3, 3]-self.start[:3, 3]) > motion.TCP_INTERMEDIATE_M)
             self.retimed = False
+            self.origin_refreshed = False
             for index, leg in enumerate(legs):
                 current = leg.route
                 if index:
@@ -604,6 +606,26 @@ class PiperSession(Session):
         held = None
         try:
             final = arm.execute_route(checked, route, self.live, self.stop, gentle, **options)
+        except arm.StartDrift as exc:
+            if grip or self.origin_refreshed or self.refresh_reason:
+                raise
+            self.origin_refreshed = True
+            self.stop.check()
+            self.notify(("Start drift · checking fresh views and joints before motion", None))
+            fresh = autonomy.capture(self.live, self.identity)
+            # Match the post-query TX count, the original camera pair and pose.
+            warning = autonomy.recheck(replace(checked, tx=exc.tx), fresh)
+            actual = np.asarray(fresh.q)
+            arm.check_pose(actual, exc.actual, phase="Drift stability", joint_limit=.0003, grip_limit=.0001)
+            arm.check_pose(actual, route[0], phase="Refreshed origin", joint_limit=.003, grip_limit=.0001)
+            arm.check_limits(actual, path.joint_limits(), phase="Refreshed origin")
+            self._install_observation(fresh, warning)
+            if self.refresh_reason:
+                raise CallFailed("NotExecuted", "New observation required. Discarded the drifted route.")
+            remaining = path.rebase(route, actual)
+            self.check_route(remaining)
+            motion_log.record("start_rebuilt", actual=actual, target=remaining[-1])
+            return self.execute(remaining, True, waypoint=waypoint, intermediate=intermediate)
         except arm.SettledHold as exc:
             if grip:
                 raise

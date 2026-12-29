@@ -1883,6 +1883,7 @@ def test_hardware_fault_cannot_become_planner_alternative(sim, monkeypatch):
 
 
 def test_episode_writer_reuse_and_stationary_grip(monkeypatch, tmp_path):
+    monkeypatch.setattr(arm, "tx_count", lambda _: 1)
     from bimanual_vla.rua import piper_servo, motion_log
     from pathlib import Path
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
@@ -1959,8 +1960,8 @@ def test_rua_profile_avoids_stop_start_with_delayed_feedback(lag):
     end = start.copy()
     end[1] += .6
     route = np.linspace(start, end, 17)
-    speed = tracking_speed(1.2, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S)
-    assert tracking_speed(.04, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S) == .04
+    speed = tracking_speed(1.2, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S, gentle=True)
+    assert tracking_speed(.04, cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S, gentle=True) == .04
     tracking = arm.JointTracking(start)
     issued = [start]
     for tick, (_, ref) in enumerate(piper_path.samples(route, speed, False, config=cfg)):
@@ -2238,3 +2239,79 @@ def test_reobserved_pause_has_intermediate_tolerance_only(sim):
     sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"), reply(status="stuck")]
     assert "1 verified" in sim.run()
     assert sim.execute.call_count == 2
+
+
+def test_normal_profile_uses_saved_and_driver_limits():
+    from bimanual_vla.deployment.servo import ServoConfig
+    from bimanual_vla.rua.piper_servo import tracking_speed
+    cfg = ServoConfig(max_velocity=1.2)
+    args = cfg, arm.MAX_LEAD_RAD, arm.MAX_LAG_S
+    assert tracking_speed(1.2, *args, gentle=False) == 1.2
+    assert tracking_speed(.8, *args, gentle=False) == .8
+    assert tracking_speed(1.2, *args, gentle=True) == pytest.approx(.6)
+    assert tracking_speed(.3, *args, gentle=True) == .3
+
+
+@pytest.mark.parametrize("case", ["stable", "repeat", "tx", "changed", "unstable", "blocked"])
+def test_refresh_drift_once_before_motion(sim, monkeypatch, case):
+    calls = []
+    def send(obs, route, live, stop, gentle):
+        calls.append(route.copy())
+        if len(calls) == 1 or case == "repeat":
+            actual = np.array(obs.q)
+            actual[5] += .00138
+            sim.q = actual.copy()
+            if case == "unstable":
+                sim.q[5] += .0005
+            if case == "changed":
+                monkeypatch.setattr(autonomy, "recheck", Mock(side_effect=autonomy.SceneChanged("moved")))
+            if case == "blocked":
+                arm.planning.check_route.side_effect = ValueError("obstacle")
+            arm.check_origin(actual, route[0], "After preflight", tx=2 if case == "tx" else 1)
+        assert gentle
+        np.testing.assert_array_equal(route[0], sim.q)
+        np.testing.assert_array_equal(route[1:], calls[0][1:])
+        sim.q = tuple(route[-1])
+        return route[-1]
+
+    sim.execute.side_effect = send
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"), reply(status="stuck")]
+    if case == "stable":
+        assert "1 verified" in sim.run()
+        assert len(calls) == 2
+    else:
+        message = {"repeat": "Start changed", "tx": "CAN changed", "unstable": "Drift stability",
+                   "changed": "moved", "blocked": "obstacle"}[case]
+        with pytest.raises(RuntimeError, match=message):
+            sim.run()
+        assert len(calls) == (2 if case == "repeat" else 1)
+
+
+def test_start_drift_is_not_a_general_bypass():
+    q = np.array(Q)
+    for index, delta, tx in [(5, .0031, 1), (6, .0002, 1), (5, .00138, None)]:
+        actual = q.copy()
+        actual[index] += delta
+        with pytest.raises(RuntimeError) as caught:
+            arm.check_origin(actual, q, "After preflight", tx=tx)
+        assert not isinstance(caught.value, arm.StartDrift)
+
+
+@pytest.mark.parametrize("case", ["converging", "reverse", "stall", "no_lead"])
+def test_pause_can_recover_despite_initial_aligned_residual(case):
+    q = np.array(Q)
+    tracker = arm.JointTracking(q)
+    last = q.copy()
+    last[1] += .031
+    upcoming = last.copy()
+    if case != "no_lead":
+        upcoming[1] += .006
+    clock = SimpleNamespace(joint_time=1.005, command_time=1.)
+    assert not tracker.ready(q, last, clock, "Motion", upcoming)
+    for i, offset in enumerate([.005, .004 if case == "reverse" else .010, .018, .024]):
+        actual = q.copy()
+        actual[1] += offset if case != "stall" or i else 0.
+        clock.joint_time += .01
+        ready = tracker.ready(actual, last, clock, "Motion", upcoming)
+        assert ready == (i == 3)
+    assert tracker.catchup == (case == "converging")

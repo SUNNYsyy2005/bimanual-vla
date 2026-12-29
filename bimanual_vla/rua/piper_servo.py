@@ -79,7 +79,9 @@ class ServoClock:
         self.due = max(self.due + self.period, now + self.period)
 
 
-def tracking_speed(requested, config, lead, lag):
+def tracking_speed(requested, config, lead, lag, *, gentle):
+    if not gentle:
+        return min(requested, config.max_velocity)
     # Reserve a full sampling interval for the next command. Retime the
     # entire Ruckig curve, including its acceleration and braking ramps.
     return min(requested, lead / (lag + 1/config.hz))
