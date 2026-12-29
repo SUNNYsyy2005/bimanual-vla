@@ -57,7 +57,15 @@ class Dashboard:
             # the task and current pictures, not the executable failed attempts.
             feedback = (f"{s.rejected_turns} rejected planning turns. {s.count} verified moves.\n"
                         f"{monitor} {s.status_text()}\n{s.det.hint}\n{s.rejected_preview}\n")
-            if s.checked_option is not None:
+            if s.checked_option is not None and s.full_option:
+                choice = ("Original orientation rejected. Complete alternative at the requested XYZ. "
+                          "Review the changed orientation for this task. If suitable, explicitly select "
+                          "it in a new cell. Execution will replan and recheck the scene. "
+                          "Do not assume this is a verified grasp.\n"
+                          f"print(robot.goto('right', {s.checked_option}, dry_run=False))")
+                self.proposal = (s.seq, choice)
+                feedback += choice
+            elif s.checked_option is not None:
                 choice = ("The final goal was rejected. Do not retry it. Review this intermediate pose only. "
                           "Geometry checked, environment clearance unverified. If appropriate, select this "
                           "single intermediate step in a new Python cell, then observe again. "
@@ -188,6 +196,8 @@ class PiperEpisode(Episode):
         session.refresh_reason = ""
         session.rejected_preview = ""
         session.checked_option = None
+        session.full_option = False
+        session.preview_key = None
         answer = super()._cell(code)
         # The generic proxy treats unknown holding as an obstructed close.
         # Piper has no holding sensor. Report the measured opening separately.
@@ -216,11 +226,9 @@ class PiperEpisode(Episode):
         if self.kernel.starts != 1 or self.kernel.proc is None or self.kernel.proc.poll() is not None:
             raise RuntimeError("Worker interrupted")
         if session.rejected_preview and not session.over:
-            session.rejected_turns += 1
+            session.count_rejection()
             answer = (f"Preflight rejected · no motion from this preview. {session.rejected_preview}\n"
                       f"{session.status_text()}\nReplan from the current pose.\n{answer[:850]}")
-            if session.rejected_turns >= 4:
-                session.fault = "Repeated rejected previews. " + session.rejected_preview
         elif session.refresh_reason and not session.over:
             session.vision.look("all")
             guidance = (f"{session.status_text()} Do not repeat the old relative move or operate the gripper."

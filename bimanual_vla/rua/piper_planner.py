@@ -309,10 +309,9 @@ class Alternatives:
             turned[:3, :3] = rotation_of(pitch, yaw + turn, roll)
             yield turned, "different yaw"
         if pitch >= 60:
-            heading = math.degrees(math.atan2(-xyz[0], xyz[1]))
-            for angle in (65., 55., 45.):
+            for angles in radial_angles(xyz):
                 tilted = goal.copy()
-                tilted[:3, :3] = rotation_of(angle, heading, 0)
+                tilted[:3, :3] = rotation_of(*angles)
                 yield tilted, "radial Piper approach"
         down = [-.02, -.04, -.06, -.10]
         if pitch >= driver.REACH_LOWER_PITCH:
@@ -327,6 +326,52 @@ class Alternatives:
                 higher = goal.copy()
                 higher[2, 3] = result[0]
                 yield higher, "different height"
+
+
+def radial_angles(xyz):
+    heading = math.degrees(math.atan2(-xyz[0], xyz[1]))
+    for angle in (65., 55., 45.):
+        yield angle, heading, 0.
+
+
+def full_approach(q, goal, check, check_geometry, start, memory, *, prefer_radial=False):
+    """Preview a reproducible absolute command. Never authorize a different goal."""
+    current = path.tcp(q)
+    xyz = goal[:3, 3]
+    if np.linalg.norm(xyz - current[:3, 3]) < .0005:
+        return None, ""
+    options = [("current orientation", angles_of(current[:3, :3]))]
+    radial = [("radial Piper approach", a) for a in radial_angles(xyz)]
+    options = radial + options if prefer_radial else options + radial
+    for label, angles in options:
+        check()
+        # Resolve the exact arguments that the next model cell would submit,
+        # including the session's remembered orientation.
+        pitch, yaw, roll = (round(float(a), 6) for a in angles)
+        candidate = goal.copy()
+        _, rotation, _ = memory.resolve(current[:3, :3], pitch, yaw, roll)
+        candidate[:3, :3] = rotation
+        if matches_pose(candidate, goal):
+            continue
+        try:
+            legs = plan_goal(q, candidate, "auto", check, check_geometry, start,
+                             absolute=True, allow_flip=False)
+        except (RuntimeHardwareFault, planning.CurrentPoseBlocked):
+            raise
+        except (ExecutionBlocked, ValueError):
+            check()
+            continue
+        reached = path.tcp(legs[-1].route[-1])
+        if not np.array_equal(legs[-1].goal, candidate) or not matches_pose(reached, candidate):
+            continue
+        turn = math.degrees(Rotation.from_matrix(goal[:3, :3].T @ rotation).magnitude())
+        kinds = ", ".join(leg.kind for leg in legs)
+        command = f"xyz={xyz.tolist()}, pitch={pitch}, yaw={yaw}, roll={roll}"
+        note = (f"Full alternative path checked to the same XYZ ({label}, {kinds}). "
+                f"Final orientation changes by {turn:.1f} deg. Geometry only. "
+                "Grasp and live clearance unverified. No movement.")
+        return command, note
+    return None, ""
 
 
 def approach(q, goal, check, check_geometry, start, *, allow_flip=False):

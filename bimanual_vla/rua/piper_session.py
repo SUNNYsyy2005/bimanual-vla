@@ -85,6 +85,9 @@ class PiperSession(Session):
         self.refresh_reason = ""
         self.rejected_preview = ""
         self.rejected_turns = 0
+        self.preview_failures = {}
+        self.preview_key = None
+        self.full_option = False
         self.checked_option = None
         self.waypoint_route = None
         self.endpoint_misses = 0
@@ -171,6 +174,8 @@ class PiperSession(Session):
             self.refresh_reason = self.refresh_reason or "Target reacquired on new images"
 
     def _locate(self, new, warning=""):
+        self.checked_option = None
+        self.full_option = False
         self.waypoint_route = None
         self.obs = new
         motion_log.record("observation", actual=new.q, seq=self.seq+1, retries=self.endpoint_misses,
@@ -288,8 +293,25 @@ class PiperSession(Session):
         if getattr(self.stop, "writer", None) is not None:
             self.stop.writer.checked(self.obs, route)
 
+    def check_alternative(self, route):
+        # Speculative paths must never prime the execution writer's cache.
+        path.preview(route, self.stop.check)
+        ops.check_entry(route, getattr(self.det, "rims", ()), self.pickup.holding)
+
+    def count_rejection(self):
+        key = self.preview_key or ("other", self.rejected_preview)
+        self.rejected_turns += 1
+        hits = self.preview_failures.get(key, 0) + 1
+        self.preview_failures[key] = hits
+        motion_log.record("preview_rejected", seq=self.seq, repeats=hits,
+                          total=self.rejected_turns, full_option=self.full_option)
+        if hits >= 4:
+            self.fault = "Repeated rejected previews. " + self.rejected_preview
+        elif self.rejected_turns >= 8:
+            self.fault = "No verified progress after 8 rejected previews. " + self.rejected_preview
+
     def check_waypoint(self, route):
-        self.check_route(route)
+        self.check_alternative(route)
         self.waypoint_route = route.copy()
 
     def preview_hint(self, pose):
@@ -545,6 +567,10 @@ class PiperSession(Session):
                 # A cell can preview approach, grasp and placement in one batch.
                 # Later failures must not replace the first unmet prerequisite.
                 if not self.rejected_preview:
+                    # Identify the failed request before adding variable alternative hints.
+                    cause = type(exc).__name__, reason
+                    self.preview_key = (path, tuple(pose[:3, :].round(4).flat), cause)
+                    hits = self.preview_failures.get(self.preview_key, 0)
                     self.checked_option = None
                     self.waypoint_route = None
                     if recoverable:
@@ -554,14 +580,25 @@ class PiperSession(Session):
                         turn_only_limit = (isinstance(exc, motion.GoalLimit)
                                            and np.linalg.norm(pose[:3, 3]-motion.tcp(self.obs.q)[:3, 3])
                                            <= motion.MAX_REACH)
-                        if path == "auto" and (xyz is not None or turn_only_limit
-                                               or not isinstance(exc, motion.GoalLimit)):
-                            self.checked_option, hint = planner.approach(
-                                self.obs.q, pose, self.stop.check, self.check_waypoint, self.start_q,
-                                allow_flip=allow_flip)
+                        free = (ordinary and grip is None and not self.pickup.holding
+                                and not self.pickup.stages and self.last_jaw_direction >= 0
+                                and self.pickup.result in ("idle", "released"))
+                        if path == "auto" and free and (xyz is not None or turn_only_limit
+                                                       or not isinstance(exc, motion.GoalLimit)):
+                            self.checked_option, hint = planner.full_approach(
+                                self.obs.q, pose, self.stop.check, self.check_alternative,
+                                self.start_q, self.memory, prefer_radial=bool(hits % 2))
+                            self.full_option = self.checked_option is not None
+                            if not self.full_option:
+                                self.checked_option, hint = planner.approach(
+                                    self.obs.q, pose, self.stop.check, self.check_waypoint, self.start_q,
+                                    allow_flip=allow_flip)
                             reason += "\n" + hint
-                        elif isinstance(exc, motion.GoalLimit) and path != "swing":
+                        elif free and isinstance(exc, motion.GoalLimit) and path != "swing":
                             reason += "\n" + self.preview_hint(pose)
+                        motion_log.record("goal_rejected", seq=self.seq, goal=pose, mode=path,
+                                          failure=cause, option=self.checked_option,
+                                          full_option=self.full_option)
                     # Only a leg of a translation outside single-command reach
                     # is unambiguously intermediate. An alternate IK pose can
                     # itself be a final target, even if suggested by approach().
@@ -991,6 +1028,7 @@ class PiperSession(Session):
             self.stop.arrival_checked = False
         self.count += 1
         self.rejected_turns = 0
+        self.preview_failures.clear()
         self.vision.look("all")
 
     def _unverified_endpoint(self, exc):

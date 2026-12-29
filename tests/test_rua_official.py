@@ -844,6 +844,8 @@ def test_large_rotation_preview_respects_symmetry_and_roll_lock(sim, monkeypatch
     monkeypatch.setattr(piper_path, "line", line)
     approach = Mock(return_value=(None, "No bounded waypoint"))
     monkeypatch.setattr(planner, "approach", approach)
+    full = Mock(return_value=(None, ""))
+    monkeypatch.setattr(planner, "full_approach", full)
     roll = ",roll=0" if lock_roll else ""
     sim.replies.side_effect = [
         reply(f"print(robot.goto('right',xyz=[.1194,0,.3],pitch=90,yaw=0{roll},dry_run=True))"),
@@ -852,10 +854,12 @@ def test_large_rotation_preview_respects_symmetry_and_roll_lock(sim, monkeypatch
     sim.run(collision_check=enabled)
     sim.execute.assert_not_called()
     if lock_roll:
+        full.assert_called_once()
         line.assert_not_called()
         approach.assert_called_once()
         assert "119.4 mm, 177.9 deg" in str(sim.notify.call_args_list)
     else:
+        full.assert_not_called()
         approach.assert_not_called()
         line.assert_called_once()
         assert "symmetric" in str(sim.notify.call_args_list)
@@ -3064,3 +3068,74 @@ def test_noisy_motor_wait_is_read_only(monkeypatch, case):
             assert samples == 70
     driver.JointCtrl.assert_called_once()
     driver.GripperCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_same_xyz_alternative_requires_new_selection(sim, repeat):
+    # motion-1798532051493365098. Angles reconstructed from the reported deltas.
+    sim.q = (-1.4185163498822806, 1.5268314832857803, -1.2169831811084795,
+             0., 1.05646524976591, .599154079053938, .0006)
+    request = reply("robot.goto('right',xyz=[-.02,-.34,.16],pitch=90,yaw=0,roll=0,dry_run=True)")
+    responses = iter([request] * (1 + repeat))
+
+    def respond(*args, **kwargs):
+        if sim.execute.called:
+            return reply(status="completed")
+        pending = next(responses, None)
+        if pending:
+            return pending
+        prompt = args[2]["messages"][-1]["content"][-1]["text"]
+        assert "Complete alternative" in prompt
+        assert ("radial Piper approach" if repeat else "current orientation") in prompt
+        assert arm.planning.check_route.called
+        return reply(prompt.splitlines()[-1])
+
+    sim.replies.side_effect = respond
+    assert "1 verified" in sim.run()
+    sim.execute.assert_called_once()
+    assert arm.planning.check_route.call_count >= 2 + repeat
+    assert np.linalg.norm(piper_path.tcp(sim.q)[:3, 3] - [-.02, -.34, .16]) <= .0005
+
+
+@pytest.mark.parametrize("targets,stop", [
+    ([1, 2, 3, 4], None),
+    ([1] * 4, "Repeated rejected previews"),
+    (range(1, 9), "No verified progress"),
+])
+def test_rejection_budget_by_pose(sim, monkeypatch, targets, stop):
+    monkeypatch.setattr(planner, "plan_goal", Mock(side_effect=planner.NoSolution("unreachable")))
+    for name in ("full_approach", "approach"):
+        monkeypatch.setattr(planner, name, Mock(return_value=(None, "")))
+    sim.replies.side_effect = [
+        *(reply(f"robot.goto('right',by=[0,0,{i/1000}],dry_run=True)") for i in targets),
+        reply(status="stuck"),
+    ]
+    if stop:
+        with pytest.raises(RuntimeError, match=stop):
+            sim.run()
+    else:
+        sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_grip_request_never_offers_alternate_orientation(sim, monkeypatch):
+    monkeypatch.setattr(planner, "plan_goal", Mock(side_effect=planner.NoSolution("unreachable")))
+    for name in ("full_approach", "approach"):
+        monkeypatch.setattr(planner, name, Mock())
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.01],grip='open',dry_run=True)"),
+                               reply(status="stuck")]
+    sim.run()
+    planner.full_approach.assert_not_called()
+    planner.approach.assert_not_called()
+    sim.execute.assert_not_called()
+
+
+def test_different_causes_do_not_count_as_identical_previews(sim, monkeypatch):
+    errors = [planner.NoSolution(reason) for reason in ("IK", "geometry") * 2]
+    monkeypatch.setattr(planner, "plan_goal", Mock(side_effect=errors))
+    for name in ("full_approach", "approach"):
+        monkeypatch.setattr(planner, name, Mock(return_value=(None, "")))
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.01],dry_run=True)")] * 4 + [
+        reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
