@@ -53,7 +53,8 @@ Use explicit roll to lock finger orientation. With open fingers and near-vertica
 can be equivalent. After closing, keep the chosen heading. Alternatives require a new explicit goal.
 robot.wait(n) observes again after n intervals of 40 ms (1..200). No contact overrides. Never command the left arm.
 No automatic homing. robot.home('right') can only propose a return to the starting TCP.
-Set dry_run=False for real movement, max 0.20 m and 45 degrees per goal. robot.gripper('right', fraction)
+Set dry_run=False for real movement. Each leg is limited to 0.20 m and 45 degrees.
+Absolute auto goals may use checked legs to the same pose. robot.gripper('right', opening=value)
 moves separately, 0 closed to 1 open ({arm.GRIPPER_MAX_M*1000:g} mm). Do not assume holding. Never force through resistance.
 For a bowl wider than the jaw, never close over its center. Use a depth-supported rim landmark,
 straddle one wall with the fingers and inspect both views. A landmark is not a TCP target.
@@ -82,6 +83,7 @@ class PiperSession(Session):
         self.endpoint_misses = 0
         self.approach = None
         self.last_jaw_direction = 0
+        self.retimed = False
         self.memory = PoseMemory()
         self.last_feedback = ""
         self.replans = 0
@@ -399,12 +401,15 @@ class PiperSession(Session):
         allow_flip = roll is None and (yaw is not None or pitch is not None)
         try:
             # Live depth monitoring is an execution setting, independent of IK and path selection.
-            result = planner.plan(self.obs.q, pose, path, self.stop.check, self.check_route, self.start_q,
-                                  allow_flip=allow_flip)
+            legs = planner.plan_goal(self.obs.q, pose, path, self.stop.check, self.check_route,
+                                     self.start_q, absolute=by is None, allow_flip=allow_flip)
+            result = legs[-1]
             route = result.route
+            if len(legs) > 1:
+                orientation_notes.append(f"Auto split into {len(legs)} checked legs to the original pose.")
             if result.flipped:
                 orientation_notes.append(f"Equivalent fingers. Use yaw {angles_of(result.goal[:3,:3])[1]} from now on.")
-            if dry_run:
+            if dry_run and len(legs) == 1:
                 self.preview_route = route.copy()
         except (CurrentPoseBlocked, RuntimeHardwareFault):
             raise
@@ -453,8 +458,19 @@ class PiperSession(Session):
             waypoint = (path == "auto" and not self.endpoint_misses
                         and np.array_equal(route, self.waypoint_route)
                         and np.linalg.norm(pose[:3, 3]-self.start[:3, 3]) > motion.TCP_INTERMEDIATE_M)
-            self.execute(route, gentle, waypoint=waypoint)
-            if waypoint:
+            self.retimed = False
+            for index, leg in enumerate(legs):
+                current = leg.route
+                if index:
+                    self.stop.check()
+                    current = motion.rebase(current, self.obs.q)
+                    self.check_route(current)
+                motion_log.record("leg", index=index+1, total=len(legs), goal=leg.goal)
+                self.execute(current, gentle, waypoint=waypoint and len(legs) == 1,
+                             intermediate=index+1 < len(legs))
+            if self.retimed:
+                orientation_notes.append("Resumed once with a slower profile from settled feedback.")
+            if waypoint and len(legs) == 1:
                 orientation_notes.append("Verified approach waypoint only (1 mm). Reassess the final goal.")
             self.memory.verified(want, result)
         reached = motion.tcp(route[-1] if dry_run else self.obs.q)
@@ -462,7 +478,8 @@ class PiperSession(Session):
         distance = np.linalg.norm(reached[:3, 3] - pose[:3, 3])
         turn = Rotation.from_matrix(reached[:3, :3].T @ pose[:3, :3]).magnitude()
         if not dry_run:
-            self.last_feedback = (f"Verified {result.kind}, {len(route)-1} segments, "
+            segments = sum(len(leg.route)-1 for leg in legs)
+            self.last_feedback = (f"Verified {result.kind}, {segments} planned segments, "
                                   f"TCP error {distance*1000:.2f} mm / {np.degrees(turn):.2f} deg. "
                                   f"Orientation command {self.memory.asked}. " + " ".join(orientation_notes))
         dry_note = "Geometry checked only. Environment unverified."
@@ -553,7 +570,7 @@ class PiperSession(Session):
             self.refresh_reason = issue + ". No jaw command. Inspect fresh views and reposition."
             raise CallFailed("NotExecuted", self.refresh_reason)
 
-    def execute(self, route, gentle, *, waypoint=False):
+    def execute(self, route, gentle, *, waypoint=False, intermediate=False):
         self.stop.check()
         updated = autonomy.capture(self.live, self.identity)
         try:
@@ -570,6 +587,8 @@ class PiperSession(Session):
             stable = self._stable_scene(updated, str(exc))
             self.refresh_reason = f"Views stable again. Previous route discarded. Trigger: {exc}"
             self._install_observation(stable)
+            if self.moved:
+                self._unverified_endpoint("Scene changed before continuation. Remaining path discarded.")
             raise CallFailed("NotExecuted", "Scene changed. Review the new views and replan.") from exc
         self.stop.check()
         monitor = "live depth" if self.collision_check else "environment unchecked"
@@ -624,6 +643,18 @@ class PiperSession(Session):
         self.recent.append(actual)
         if held:
             path.verify_tcp(actual, reference)
+            if (held.next_knot is not None and not self.retimed and not self.refresh_reason
+                    and not self.endpoint_misses and not self.stop.is_set()):
+                try:
+                    remaining = path.rebase(route, actual, held.next_knot)
+                except ValueError:
+                    self._unverified_endpoint(held)
+                self.check_route(remaining)
+                self.retimed = True
+                motion_log.record("retime", actual=actual, target=remaining[-1],
+                                  next_knot=held.next_knot)
+                self.notify(("Feedback caught up · restarting gently from the verified pose", None))
+                return self.execute(remaining, True, waypoint=waypoint, intermediate=intermediate)
             self._unverified_endpoint(held)
         try:
             path.verify_tcp(actual, route[-1])
@@ -634,6 +665,12 @@ class PiperSession(Session):
                 waypoint = False
             if not waypoint:
                 self._unverified_endpoint(exc)
+        if intermediate:
+            self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
+            motion_log.record("leg_verified", actual=actual)
+            if self.refresh_reason:
+                self._unverified_endpoint("Observation changed between automatic legs")
+            return
         if not grip:
             self.endpoint_misses = 0
         self.count += 1

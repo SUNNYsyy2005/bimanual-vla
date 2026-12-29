@@ -2082,3 +2082,78 @@ def test_zero_stops_recover_independently():
             arm.planning.check_route([start, mid, bad, goal], None, startup=True)
         with pytest.raises(ValueError, match=f"joint{other+1}"):
             arm.planning.check_route([start, mid], None, startup=True)
+
+
+def _split_request():
+    target = np.array(Q)
+    target[5] += .95
+    pose = piper_path.tcp(target)
+    pitch, yaw, roll = planner.angles_of(pose[:3, :3])
+    return (f"xyz={pose[:3, 3].tolist()}, pitch={pitch}, yaw={yaw}, roll={roll}", pose)
+
+
+@pytest.mark.parametrize("case", ["preview", "execute", "blocked"])
+def test_auto_absolute_split_checks_all_legs_before_first_command(sim, case):
+    request, pose = _split_request()
+    if case == "blocked":
+        arm.planning.check_route.side_effect = [1, ValueError("second leg blocked")]
+    sim.replies.side_effect = [
+        reply(f"print(robot.goto('right', {request}, dry_run={case == 'preview'}))"),
+        reply(status="stuck")]
+    if case == "blocked":
+        with pytest.raises(RuntimeError, match="second leg blocked"):
+            sim.run()
+        sim.execute.assert_not_called()
+        return
+    result = sim.run()
+    assert "Auto split into 2" in str(sim.notify.call_args_list)
+    if case == "preview":
+        sim.execute.assert_not_called()
+        assert arm.planning.check_route.call_count == 2
+        return
+    assert sim.execute.call_count == 2 and "1 verified" in result
+    for call in sim.execute.call_args_list:
+        obs, route = call.args[:2]
+        np.testing.assert_array_equal(obs.q, route[0])
+        piper_path.check_goal(piper_path.tcp(obs.q), piper_path.tcp(route[-1]))
+    assert planner.matches_pose(piper_path.tcp(sim.q), pose)
+
+
+@pytest.mark.parametrize("case", ["recover", "twice", "new_obstacle"])
+def test_retime_only_once_from_verified_pose(sim, case):
+    routes = []
+
+    def pause(obs, route, live, stop, gentle):
+        routes.append(route)
+        if len(routes) == 1 or case == "twice":
+            sim.q = (route[0]+route[1])/2
+            if case == "new_obstacle":
+                arm.planning.check_route.side_effect = [1, ValueError("continuation blocked")]
+            raise arm.SettledHold("lead", sim.q, sim.q, next_knot=1)
+        assert gentle
+        assert np.array_equal(obs.q, route[0])
+        np.testing.assert_array_equal(route[1:], routes[0][1:])
+        sim.q = tuple(route[-1])
+        return route[-1]
+
+    sim.execute.side_effect = pause
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"), reply(status="stuck")]
+    if case == "new_obstacle":
+        with pytest.raises(RuntimeError, match="continuation blocked"):
+            sim.run()
+        sim.execute.assert_called_once()
+        return
+    result = sim.run()
+    assert sim.execute.call_count == 2
+    assert ("1 verified" if case == "recover" else "0 verified") in result
+
+
+def test_gripper_keyword_correction_does_not_mix_previous_traceback(sim):
+    sim.execute.side_effect = RuntimeError("Gripper stalled")
+    sim.replies.side_effect = [reply("robot.gripper('right', fraction=.55)"),
+                               reply("robot.gripper('right', opening=.55)")]
+    with pytest.raises(RuntimeError, match="Gripper stalled"):
+        sim.run()
+    assert "opening=..." in str(sim.replies.call_args_list[1])
+    assert not sim.stop.last_error
+    sim.execute.assert_called_once()

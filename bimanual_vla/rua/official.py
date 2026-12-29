@@ -162,6 +162,7 @@ class PiperEpisode(Episode):
         if self.kernel.starts != 1 or self.kernel.proc.poll() is not None:
             raise RuntimeError("Worker ended. No restart during a live task.")
         session.notify((f"Fast-RUA turn {self.turns} · sandbox\n{code[:1000]}", None))
+        session.stop.last_error = ""
         session.refresh_reason = ""
         session.rejected_preview = ""
         session.checked_option = None
@@ -179,6 +180,9 @@ class PiperEpisode(Episode):
         if self.kernel.last_error and not session.refresh_reason and not blocked:
             session.stop.last_error = (f"Model Python · turn {self.turns}\n"
                                        + self.kernel.last_error[-1200:])
+            if "Robot.gripper() got an unexpected keyword argument 'fraction'" in self.kernel.last_error:
+                answer = ("Use robot.gripper('right', opening=...) with the intended fraction from 0 to 1. "
+                          "Check the current state before issuing a new command.\n" + answer)
             if "robot.look" in code and "masks" in code:
                 error = self.kernel.last_error
                 if "SyntaxError: positional argument follows keyword argument" in error:

@@ -151,6 +151,7 @@ class JointTracking:
         self.blocked = 0
         self.stalled = np.zeros(6, dtype=int)
         self.hold_since = None
+        self.lead_only = False
         self.best_error = None
         self.unimproved = np.zeros(6, dtype=int)
 
@@ -218,6 +219,10 @@ class JointTracking:
         too_far = upcoming is not None and np.max(abs(upcoming[:6]-actual[:6])) > MAX_LEAD_RAD
         if (reversing or self.stalled.max() >= 2 or residual.max() > TRACKING_RAD or too_far
                 or (self.blocked and np.max(abs(error)) > TRACKING_RAD)):
+            if not self.blocked:
+                self.lead_only = bool(too_far and residual.max() <= TRACKING_RAD)
+            if reversing or self.stalled.max() >= 2:
+                self.lead_only = False
             motion_log.record("tracking_pause", reversing=bool(reversing),
                               stalled=bool(self.stalled.max() >= 2), residual_rad=residual,
                               excessive_lead=bool(too_far), matched_age_s=stamp-aligned_at)
@@ -566,7 +571,11 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
             start = _send_segment(obs, segment, driver, live, stop, start,
                                   commands, config, first=i == 1, planned=path[i],
                                   intermediate=i < len(path)-1)
-        except (SettledTCPMiss, SettledHold):
+        except SettledHold as exc:
+            if exc.next_knot is not None:
+                exc.next_knot = i
+            raise
+        except SettledTCPMiss:
             raise
         except (RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Segment {i}/{len(path)-1}: {exc}") from exc
@@ -584,7 +593,8 @@ class SettledTCPMiss(RuntimeError):
 class SettledHold(RuntimeError):
     """A partial motion stopped and confirmed at the last transmitted reference."""
 
-    def __init__(self, reason, actual, reference):
+    def __init__(self, reason, actual, reference, *, next_knot=None):
+        self.next_knot = next_knot
         super().__init__(str(reason))
         self.actual = actual.copy()
         self.reference = reference.copy()
@@ -734,6 +744,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             if jaw_hold is not None and jaw_hold != round(start[6]*GRIPPER_FACTOR):
                 jaw_hold = writer.jaw = None
             pauses = 0
+            next_knot = None
             hold = None
             tick = 0
             for tick, (_, command) in enumerate(commands, 1):
@@ -760,7 +771,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         if (len(jaw_history) == jaw_history.maxlen
                                 and direction * (last[6]-actual[6]) > JAW_TOLERANCE_M
                                 and direction * (actual[6]-jaw_history[0]) < .00005):
-                            raise RuntimeError("Gripper stalled, possible obstruction. " +
+                            raise RuntimeError(f"Gripper stalled, possible obstruction. Last sent {last[6]*1000:.3f} mm. " +
                                                _jaw_feedback(frames, start[6], planned[6], actual[6]))
                     else:
                         try:
@@ -772,6 +783,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             if pauses and writer is not None:
                                 # An interrupted fast profile cannot safely restart mid-ramp.
                                 hold = RuntimeError("Tracking pause. Replan from the stopped pose.")
+                                if tracking.lead_only:
+                                    next_knot = int(commands[tick-1][0]) + 1
                         except ConvergingTimeout as exc:
                             # Abandon every unsent command, including this tick.
                             hold = exc
@@ -841,7 +854,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if grip:
                     _check_jaw_tracking(final, last, frames, start[6], planned[6], "Gripper settling")
                 else:
-                    tracking.ready(final, last, reader, "Settling")
+                    if not tracking.ready(final, last, reader, "Settling"):
+                        next_knot = None
                 history.append((time.monotonic(), final))
                 if sample < 18:
                     continue
@@ -882,7 +896,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
         motion_log.record("settled", actual=final, target=planned, samples=sample,
                           elapsed_s=time.monotonic()-segment_started, depth=completed)
         if hold:
-            raise SettledHold(hold, final, last)
+            raise SettledHold(hold, final, last, next_knot=next_knot)
         if miss is not None:
             raise miss
         return final

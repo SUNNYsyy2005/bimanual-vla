@@ -239,6 +239,39 @@ def plan(q, goal, mode, check, check_geometry, start, *, allow_flip=False):
     raise NoSolution(why)
 
 
+def matches_pose(reached, pose):
+    return (np.linalg.norm(reached[:3, 3]-pose[:3, 3]) <= .0005 and
+            Rotation.from_matrix(reached[:3, :3].T @ pose[:3, :3]).magnitude() <= .003)
+
+
+def plan_goal(q, goal, mode, check, check_geometry, start, *, absolute, allow_flip):
+    """Only split absolute auto requests. No execution until every leg passes."""
+    try:
+        return [plan(q, goal, mode, check, check_geometry, start, allow_flip=allow_flip)]
+    except path.GoalLimit as exc:
+        if mode != "auto" or not absolute:
+            raise
+        original = exc
+    chain = Chain(check)
+    if not any(matches_pose(chain.grasp_pose(sol), goal) for sol in chain.solutions(q, goal, start)):
+        raise original
+    legs = []
+    current = q
+    for pose in path.split_goal(path.tcp(q), goal):
+        check()
+        try:
+            leg = plan(current, pose, "auto", check, check_geometry, start)
+        except NoSolution as exc:
+            raise path.GoalLimit(f"{original}. Intermediate IK failed: {exc}") from exc
+        # No height correction or replacement posture in a multi-leg request.
+        reached = path.tcp(leg.route[-1])
+        if not np.array_equal(leg.goal, pose) or not matches_pose(reached, pose):
+            raise path.GoalLimit(f"{original}. Exact intermediate pose unavailable")
+        legs.append(leg)
+        current = leg.route[-1]
+    return legs
+
+
 class Alternatives:
     """Single-arm adaptation of Driver._alternatives and its height search."""
     def __init__(self, chain, q, start):

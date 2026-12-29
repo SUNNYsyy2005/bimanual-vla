@@ -136,6 +136,38 @@ def check_goal(first, goal):
     return relative, distance, angle
 
 
+def split_goal(first, goal):
+    """Bounded translation and shortest rotation, leaving margin for feedback drift."""
+    delta = goal[:3, 3]-first[:3, 3]
+    rotation = Rotation.from_matrix(first[:3, :3].T @ goal[:3, :3]).as_rotvec()
+    count = math.ceil(max(np.linalg.norm(delta)/(.85*MAX_REACH),
+                          np.linalg.norm(rotation)/(.85*MAX_TURN)))
+    if not 2 <= count <= 6:
+        raise GoalLimit("No bounded automatic split")
+    for i in range(1, count):
+        pose = first.copy()
+        pose[:3, 3] += delta * (i/count)
+        pose[:3, :3] = first[:3, :3] @ Rotation.from_rotvec(rotation * (i/count)).as_matrix()
+        yield pose
+    yield goal.copy()
+
+
+def rebase(route, actual, next_knot=1):
+    """Retain only unissued absolute knots and start a new profile at rest."""
+    if not 1 <= next_knot < len(route):
+        raise ValueError("Invalid continuation index")
+    toward = route[next_knot, :6] - route[next_knot-1, :6]
+    if toward @ (route[next_knot, :6] - actual[:6]) <= 0:
+        raise ValueError("Continuation would backtrack")
+    remaining = np.vstack((actual, route[next_knot:]))
+    remaining[:, 6] = actual[6]
+    check_segments(remaining)
+    if np.any(np.max(abs(np.diff(remaining[:, :6], axis=0)), axis=1) < 1e-9):
+        raise ValueError("Continuation has a stationary segment")
+    check_goal(tcp(actual), tcp(remaining[-1]))
+    return remaining
+
+
 def line(q, goal, check):
     """Solve a straight TCP path with shortest-arc orientation interpolation."""
     first = tcp(q)
