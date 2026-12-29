@@ -14,14 +14,14 @@ from bimanual_vla.collection.can_identity import resolve_can_selector
 from bimanual_vla.collection.home import competing_controller_processes
 from bimanual_vla.collection.output import require_can_interface_up
 from bimanual_vla.deployment.client import PiperContinuousIK, RAD_FACTOR, GRIPPER_FACTOR, connect_piper
-from bimanual_vla.deployment.gripper_limits import GRIPPER_MAX_M
+from .piper_limits import GRIPPER_MAX_M, check_limits
 from bimanual_vla.deployment.execution_defaults import DEFAULT_INFERENCE_SPEED_PCT
 from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD, effective_speed
 from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
-from . import planning, rgbd
-from .piper_feedback import MotionFeedback, FAST, DRIVERS
+from . import planning, rgbd, motion_log
+from .piper_feedback import MotionFeedback, FAST, DRIVERS, nearest_pose
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -97,14 +97,12 @@ def _decode(frames):
     joints = struct.unpack(">6i", b"".join(frames[i] for i in range(0x2A5, 0x2A8)))
     opening = struct.unpack_from(">i", frames[0x2A8])[0] / GRIPPER_FACTOR
     q = np.r_[np.asarray(joints) / RAD_FACTOR, opening]
-    check_limits(q, NOMINAL_JOINT_LIMITS_RAD)
+    try:
+        check_limits(q, NOMINAL_JOINT_LIMITS_RAD, measured=True, phase="CAN feedback")
+    except ValueError:
+        motion_log.record("feedback_limit", actual=q, limits=NOMINAL_JOINT_LIMITS_RAD)
+        raise
     return q
-
-
-def check_limits(q, limits):
-    if (not np.isfinite(q).all() or not 0 <= q[6] <= GRIPPER_MAX_M
-            or not np.all((limits[:, 0] <= q[:6]) & (q[:6] <= limits[:, 1]))):
-        raise ValueError("Joint or gripper outside limits.")
 
 
 TRACKING_RAD = .012
@@ -137,6 +135,10 @@ def check_pose(q, reference, *, tracking=False, phase="Snapshot", joint_limit=No
         raise RuntimeError(f"{phase} gripper tracking error: actual {q[6]*1000:.2f}, "
                            f"target {reference[6]*1000:.2f}, error {error[6]*1000:.2f} mm, "
                            f"limit {grip_limit*1000:.2f} mm")
+
+
+class ConvergingTimeout(RuntimeError):
+    """Only the catch-up deadline elapsed while every lagging axis was advancing."""
 
 
 class JointTracking:
@@ -178,8 +180,10 @@ class JointTracking:
         else:
             return False
         detail = _joint_error(phase, actual, last, bad, TRACKING_RAD)
-        raise RuntimeError(f"{detail}, {reason}, held for {self.blocked} samples "
-                           f"({elapsed*1000:.1f} ms), matched command age {(stamp-aligned_at)*1000:.1f} ms")
+        failure = (ConvergingTimeout if reason == "catch-up timeout" and lagging.any()
+                   and improved[lagging].all() else RuntimeError)
+        raise failure(f"{detail}, {reason}, held for {self.blocked} samples "
+                      f"({elapsed*1000:.1f} ms), matched command age {(stamp-aligned_at)*1000:.1f} ms")
 
     def ready(self, actual, last, reader, phase, upcoming=None):
         stamp, sent = reader.joint_time, reader.command_time
@@ -220,16 +224,25 @@ class JointTracking:
         return True
 
 
+class SnapshotExpired(ValueError):
+    """Only a stale pre-dispatch snapshot can be replaced automatically."""
+
+
 def fresh(obs):
-    if not 0 <= time.monotonic() - obs.taken <= MAX_AGE:
-        raise ValueError("Snapshot expired. Capture again.")
+    age = time.monotonic() - obs.taken
+    if not math.isfinite(age) or age < 0:
+        raise ValueError("Invalid snapshot timestamp")
+    if age > MAX_AGE:
+        raise SnapshotExpired("Snapshot expired. Capture again.")
 
 
 def verify(obs):
     fresh(obs)
     if binding() != obs.binding or tx_count(obs.binding[1]) != obs.tx:
         raise RuntimeError("CAN binding or activity changed. Capture again.")
-    check_pose(feedback(obs.binding[1]), obs.q)
+    actual = feedback(obs.binding[1])
+    check_pose(actual, obs.q)
+    return actual
 
 
 def capture(selectors, fps, *, live=None):
@@ -242,9 +255,11 @@ def capture(selectors, fps, *, live=None):
         images = live.fresh()
     else:
         images = snapshot({k: selectors[k] for k in ("cam_high", "cam_right_wrist")}, fps)
-    verify(obs)
+    after = verify(obs)
     if isinstance(images, rgbd.Views):
-        images.bind_wrist(identity, eef(obs.q))
+        pose = nearest_pose([(obs.taken, before), (time.monotonic(), after)],
+                            images.frames["Right wrist"].timestamp_s)
+        images.bind_wrist(identity, eef(pose))
         obs = Observation(identity, obs.taken, obs.q, tx, images)
     return images, obs
 
@@ -384,14 +399,15 @@ def execute(step, stop, *, collision_check=True):
 def _stream(step, arm, stop, *, collision_check=True):
     obs = step.observation
     name = obs.binding[1]
-    limits = arm._vla_joint_limits
+    from . import piper_path
+    limits = piper_path.joint_limits(arm._vla_joint_limits)
     goal = np.array(step.target)
     if binding() != obs.binding or arm.GetCanName() != name:
         raise RuntimeError("Right CAN binding changed.")
     start = feedback(name)
     check_pose(start, obs.q)
-    check_limits(start, limits)
-    check_limits(goal, limits)
+    check_limits(start, limits, phase="Single-step start")
+    check_limits(goal, limits, phase="Single-step target")
     grip = step.kind == "gripper"
     if step.kind not in ("goto", "gripper"):
         raise ValueError("Unknown action.")
@@ -434,6 +450,9 @@ def _stream(step, arm, stop, *, collision_check=True):
             raise RuntimeError("Stopped or CAN changed.")
         last = start + smootherstep(i / ticks) * delta
         check_limits(last, limits)
+        if not grip:
+            last[:6] = np.rint(last[:6]*RAD_FACTOR)/RAD_FACTOR
+            check_limits(last, limits, phase="Quantized single-step command")
         if grip:
             arm.GripperCtrl(round(last[6]*GRIPPER_FACTOR), 200, 0x01, 0)
         else:
@@ -475,15 +494,28 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
     name = obs.binding[1]
     if binding() != obs.binding or driver.GetCanName() != name:
         raise RuntimeError("Right CAN binding changed")
-    limits = driver._vla_joint_limits
-    for point in path:
-        check_limits(point, limits)
+    limits = piper_path.joint_limits(driver._vla_joint_limits)
+    motion_log.record("route", actual=path[0], target=path[-1], limits=limits, depth=collision_check)
+    check_limits(path[0], limits, measured=True, phase="Route start")
+    for i, point in enumerate(path[1:], 1):
+        check_limits(point, limits, phase=f"Waypoint {i}")
     grip = path[-1, 6] != path[0, 6]
     config = None if grip else piper_path.servo_settings()
     speed = None if grip else effective_speed({"right": driver}, config.max_velocity,
                                                speed_pct=DEFAULT_INFERENCE_SPEED_PCT)
     start = feedback(name)
+    check_limits(start, limits, measured=True, phase="Driver feedback")
     check_pose(start, path[0], phase="After preflight", joint_limit=.001, grip_limit=.0001)
+    # Healthy, stationary feedback must precede any first command, including a
+    # recovery from a calibrated zero offset. Never clip the observed start.
+    for _ in range(2):
+        stop.check()
+        current = feedback(name)
+        check_limits(current, limits, measured=True, phase="Initial stability")
+        check_pose(current, start, phase="Initial stability", joint_limit=.0003, grip_limit=.0001)
+    if start[1] < 0 or path[0, 1] < 0:
+        if grip or path[1, 1] <= start[1]:
+            raise RuntimeError("J2 below zero. Require an inward joint path before gripping.")
     # Check the full duration before sending. Monitored segments are retimed
     # from actual feedback at each subsequent boundary.
     if not collision_check:
@@ -500,11 +532,11 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         fixed = slice(0, 6) if grip else slice(6, 7)
         segment[1, fixed] = start[fixed]
         try:
-            commands = list(piper_path.samples(segment, speed, gentle, config=config))
+            commands = piper_path.checked_commands(segment, speed, gentle, config, limits, stop.check)
             start = _send_segment(obs, segment, driver, live, stop, start,
                                   commands, config, first=i == 1, planned=path[i],
                                   intermediate=i < len(path)-1)
-        except SettledTCPMiss:
+        except (SettledTCPMiss, SettledHold):
             raise
         except (RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Segment {i}/{len(path)-1}: {exc}") from exc
@@ -517,6 +549,15 @@ class SettledTCPMiss(RuntimeError):
     def __init__(self, message, actual):
         super().__init__(message)
         self.actual = np.array(actual, copy=True)
+
+
+class SettledHold(RuntimeError):
+    """A partial motion stopped and confirmed at the last transmitted reference."""
+
+    def __init__(self, reason, actual, reference):
+        super().__init__(str(reason))
+        self.actual = actual.copy()
+        self.reference = reference.copy()
 
 
 def _stable_endpoint(samples, actual):
@@ -568,7 +609,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
     jaw_history = deque(maxlen=6)
     _, name, index = obs.binding
     limits = driver._vla_joint_limits
-    progress = start
+    history = deque(maxlen=80)
     done, ready = threading.Event(), threading.Event()
     failure = []
     segment_started = time.monotonic()
@@ -596,12 +637,19 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 phase = ("cloud", received)
                 if done.is_set():
                     return
-                actual = progress
-                views.bind_wrist(obs.binding, eef(actual))
                 rgbd.check_depth(views)
                 stamp = min(f.timestamp_s for f in views.frames.values())
                 if not segment_started <= stamp <= received or (completed and stamp <= completed[0]):
                     raise RuntimeError("Expected new depth for this segment")
+                if not history:
+                    # No motion is allowed until the first depth check completes.
+                    initial = feedback(name)
+                    check_pose(initial, start, phase="Depth start", joint_limit=.001, grip_limit=.0001)
+                    history.append((time.monotonic(), initial.copy()))
+                recent = tuple(history)
+                actual = recent[-1][1]
+                aligned = nearest_pose(recent, views.frames["Right wrist"].timestamp_s)
+                views.bind_wrist(obs.binding, eef(aligned))
                 # The next segment gets its own frames after endpoint verification.
                 cloud = scene_cloud(views)
                 built = time.monotonic()
@@ -635,12 +683,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             raise RuntimeError("Motion depth monitor not ready: " + diagnostic(time.monotonic()))
         if first:
             fresh(obs)
+        motion_log.record("preflight", wait_s=time.monotonic()-segment_started,
+                          depth=completed, target=planned)
         with MotionFeedback(name) as reader:
             reader.read()  # Prime both feedback rates before starting the clock.
             last = start
             period = .02 if grip else 1 / config.hz
             due = time.monotonic() + period
             tracking = None if grip else JointTracking(start)
+            hold = None
+            tick = 0
             for tick, (_, command) in enumerate(commands, 1):
                 while True:
                     guard()
@@ -651,21 +703,32 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     due = time.monotonic() + period
                     frames = reader.read()
                     actual = _decode(frames)
-                    check_limits(actual, limits)
-                    progress = actual
-                    phase = f"Motion tick {tick}/{len(commands)}"
+                    motion_log.record("tick", actual=actual, reference=last, tick=tick,
+                                      depth=completed, feedback_time=reader.joint_time)
+                    check_limits(actual, limits, measured=start[1] < 0, phase="Motion feedback")
+                    if actual[1] < min(start[1], 0.) - 1e-9:
+                        raise RuntimeError("J2 moved farther outside its lower limit")
+                    history.append((time.monotonic(), actual))
+                    motion_phase = f"Motion tick {tick}/{len(commands)}"
                     if last is start:
                         check_pose(actual, start, phase="Before first send", joint_limit=.001, grip_limit=.0001)
                     elif grip:
-                        _check_jaw_tracking(actual, last, frames, start[6], planned[6], phase)
+                        _check_jaw_tracking(actual, last, frames, start[6], planned[6], motion_phase)
                         jaw_history.append(actual[6])
                         if (len(jaw_history) == jaw_history.maxlen
                                 and direction * (last[6]-actual[6]) > JAW_TOLERANCE_M
                                 and direction * (actual[6]-jaw_history[0]) < .00005):
                             raise RuntimeError("Gripper stalled, possible obstruction. " +
                                                _jaw_feedback(frames, start[6], planned[6], actual[6]))
-                    elif not tracking.ready(actual, last, reader, phase, command):
-                        continue
+                    else:
+                        try:
+                            if not tracking.ready(actual, last, reader, motion_phase, command):
+                                continue
+                        except ConvergingTimeout as exc:
+                            # Abandon every unsent command, including this tick.
+                            hold = exc
+                    break
+                if hold is not None:
                     break
                 check_limits(command, limits)
                 guard()
@@ -684,8 +747,15 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 last = command.copy()
                 if not grip:
                     last[:6] = np.asarray(joints) / RAD_FACTOR
+            if not tick:
+                raise RuntimeError("Empty command stream")
             # No commands during settling. Require three stable in-tolerance
             # readings, extending the original 200 ms only when necessary.
+            motion_log.record("sent", elapsed_s=time.monotonic()-segment_started,
+                              ticks=tick-1 if hold else tick, held=hold is not None)
+            if hold:
+                planned = last
+                tracking = JointTracking(actual)
             stable = deque(maxlen=3)
             near = deque(maxlen=3)
             miss = None
@@ -696,29 +766,31 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 guard()
                 frames = reader.read()
                 final = _decode(frames)
+                motion_log.record("settle", actual=final, target=planned, sample=sample)
                 check_limits(final, limits)
                 if grip:
                     _check_jaw_tracking(final, last, frames, start[6], planned[6], "Gripper settling")
                 else:
                     tracking.ready(final, last, reader, "Settling")
-                progress = final
+                history.append((time.monotonic(), final))
                 if sample < 18:
                     continue
                 expired = sample == 50 or time.monotonic() >= deadline
                 try:
                     if grip:
                         verify_opening(start[6], planned[6], final[6])
-                    check_pose(final, path[-1], phase="Intermediate endpoint" if intermediate else "Final endpoint")
-                    if not np.array_equal(planned, path[-1]):
+                    check_pose(final, last if hold else path[-1],
+                               phase="Intermediate endpoint" if intermediate else "Final endpoint")
+                    if not hold and not np.array_equal(planned, path[-1]):
                         check_pose(final, planned, phase="Planned endpoint")
                         piper_path.verify_tcp(final, path[-1], intermediate=intermediate)
-                    piper_path.verify_tcp(final, planned, intermediate=intermediate)
+                    piper_path.verify_tcp(final, planned, intermediate=intermediate and not hold)
                 except piper_path.TCPNearMiss as exc:
                     stable.clear()
                     issue = str(exc)
-                    if not grip and not intermediate:
-                        piper_path.verify_tcp(final, path[-1], intermediate=True)
-                        piper_path.verify_tcp(final, planned, intermediate=True)
+                    if not grip and not intermediate and not hold:
+                        piper_path.verify_tcp(final, path[-1], reobserve=True)
+                        piper_path.verify_tcp(final, planned, reobserve=True)
                         if _stable_endpoint(near, final) and expired:
                             miss = SettledTCPMiss(issue, final)
                             break
@@ -736,6 +808,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         issue += " " + _jaw_feedback(frames, start[6], planned[6], final[6])
                     raise RuntimeError(issue)
         guard()
+        motion_log.record("settled", actual=final, target=planned, samples=sample,
+                          elapsed_s=time.monotonic()-segment_started, depth=completed)
+        if hold:
+            raise SettledHold(hold, final, last)
         if miss is not None:
             raise miss
         return final

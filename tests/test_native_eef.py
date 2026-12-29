@@ -73,7 +73,7 @@ class NativeLoopTest(unittest.TestCase):
         return world, loop
 
     def test_units_rotation_and_invalid_values(self):
-        value = EEFReference(np.array([.123456, -.1, .2]), Rotation.from_euler('xyz', [10, -20, 30], degrees=True).as_matrix(), .0919)
+        value = EEFReference(np.array([.123456, -.1, .2]), Rotation.from_euler('xyz', [10, -20, 30], degrees=True).as_matrix(), .07)
         self.assertEqual(value.wire(), (123456, -100000, 200000, 10000, -20000, 30000))
         for bad in (np.array([np.nan, 0, 0]), np.array([1e9, 0, 0])):
             with self.assertRaises((NativeEEFError, ValueError)):

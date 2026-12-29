@@ -241,4 +241,6 @@ def run(args, live, identity, sam, stop, report, *, collision_check=True):
         from . import official
     except ImportError as exc:
         raise RuntimeError(f"Fast-RUA runtime unavailable: {exc}. See docs/deployment/RUA.md") from exc
-    return official.run(args, live, identity, sam, stop, report, collision_check=collision_check)
+    from . import motion_log
+    with motion_log.session(stop):
+        return official.run(args, live, identity, sam, stop, report, collision_check=collision_check)

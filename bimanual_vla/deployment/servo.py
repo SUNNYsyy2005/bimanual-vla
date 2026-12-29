@@ -177,7 +177,8 @@ class RuckigJointPlanner:
         if invalid.any():
             index = int(np.flatnonzero(invalid)[0])
             raise ServoError(f"{stage} exceeds physical position bounds: "
-                             f"joint={index + 1} q={position[index]:.9f}rad "
+                             f"arm_index={index // 6} joint={index % 6 + 1} "
+                             f"global_joint={index + 1} q={position[index]:.9f}rad "
                              f"bounds=[{self.physical_lower[index]:.9f}, "
                              f"{self.physical_upper[index]:.9f}]")
 

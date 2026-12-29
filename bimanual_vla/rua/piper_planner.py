@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 from rua_harness.motion import driver, ik
 from rua_harness.motion.pose import angles_of, finger_flip, rotation_of
 
-from bimanual_vla.deployment.client import ExecutionBlocked
+from bimanual_vla.deployment.client import ExecutionBlocked, RuntimeHardwareFault
 from bimanual_vla.deployment.piper_kinematics import rotation_error_jacobian
 from . import piper_path as path, planning, right_arm as arm
 
@@ -214,10 +214,12 @@ def plan(q, goal, mode, check, check_geometry, start, *, allow_flip=False):
     if mode != "swing":
         try:
             route = path.line(q, target, check)
+        except (RuntimeHardwareFault, planning.CurrentPoseBlocked):
+            raise
         except (ExecutionBlocked, ValueError) as exc:
             check()
             if mode == "line":
-                raise
+                raise NoSolution(f"Straight IK failed: {exc}") from exc
             notes = [*notes, f"Straight IK failed: {exc}"]
         else:
             path.align_endpoint(route, sol.q)
@@ -234,7 +236,7 @@ def plan(q, goal, mode, check, check_geometry, start, *, allow_flip=False):
             continue
         check_geometry(route)
         return Plan(route, pose, "swing", [*(notes if flip == flipped else info), curve], flip)
-    raise ValueError(why)
+    raise NoSolution(why)
 
 
 class Alternatives:
@@ -333,7 +335,7 @@ def approach(q, goal, check, check_geometry, start, *, allow_flip=False):
                 waypoint[:3, 3] = np.round(waypoint[:3, 3], 6)
                 try:
                     result = plan(q, waypoint, "auto", check, check_geometry, start)
-                except planning.CurrentPoseBlocked:
+                except (planning.CurrentPoseBlocked, RuntimeHardwareFault):
                     raise
                 except (ExecutionBlocked, ValueError) as exc:
                     check()

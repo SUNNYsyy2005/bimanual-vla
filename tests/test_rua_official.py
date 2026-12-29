@@ -36,7 +36,8 @@ def reply(code=None, status="completed"):
 
 
 @pytest.fixture
-def sim(monkeypatch):
+def sim(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     state = SimpleNamespace(q=Q, stop=autonomy.RunGuard(), notify=Mock(), replies=Mock())
     def capture(*a):
         return arm.Observation(ID, time.monotonic(), state.q, 1, scene())
@@ -201,6 +202,9 @@ def test_segment_sender(monkeypatch, case):
     monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .04)
     windows = []
     def check_window(window, cloud, check):
+        if cloud is None:  # quantized trajectory preflight, before the depth monitor
+            assert len(window) > 2
+            return
         windows.append(np.asarray(window))
         if case == "slow_path" and len(windows) == 1:
             time.sleep(.63)
@@ -1601,15 +1605,16 @@ def simulate_tcp_miss(sim, *, error_mm=.553, drift=0.):
     sim.execute.side_effect = miss
 
 
-def test_tcp_miss_replans_from_measured_pose(sim):
+@pytest.mark.parametrize("millimetres", [.553, 1.035])
+def test_tcp_miss_replans_from_measured_pose(sim, millimetres):
     original = sim.execute.side_effect
-    simulate_tcp_miss(sim)
+    simulate_tcp_miss(sim, error_mm=millimetres)
     def replan(*args):
         sim.execute.assert_called_once()
         prompt = str(args[2]["messages"])
         images = args[2]["messages"][-1]["content"]
         assert sum(part["type"] == "image_url" for part in images) == 2
-        assert "0.553 mm" in prompt and "Movement occurred" in prompt
+        assert f"{millimetres:.3f} mm" in prompt and "Movement occurred" in prompt
         assert "No movement." not in prompt
         sim.execute.side_effect = original
         return reply("robot.goto('right',by=[0,0,.006])")
@@ -1627,10 +1632,10 @@ def test_tcp_miss_replans_from_measured_pose(sim):
 
 @pytest.mark.parametrize("case,reason", [
     ("twice", "Two consecutive"), ("drift", "Endpoint drift"),
-    ("completion", "unverified goto"), ("large", "TCP intermediate endpoint")])
+    ("completion", "unverified goto"), ("large", "Settled endpoint tracking error")])
 def test_tcp_miss_stop_conditions(sim, case, reason):
     simulate_tcp_miss(sim, drift=.0004 if case == "drift" else 0.,
-                      error_mm=1.05 if case == "large" else .553)
+                      error_mm=2.05 if case == "large" else .553)
     move = reply("robot.goto('right',by=[0,0,.008])")
     sim.replies.side_effect = [move, reply("robot.gripper('right',.5)"),
                                reply() if case == "completion" else move]
@@ -1650,3 +1655,151 @@ def test_tcp_waypoint_requires_checked_route_and_same_observation(sim, case):
     result = sim.run()
     sim.execute.assert_called_once()
     assert ("1 verified" if case == "waypoint" else "0 verified") in result
+
+
+def test_j2_zero_offset_is_only_a_measurement(monkeypatch):
+    q = np.r_[np.deg2rad([-87.901, -.113, -6.496, .797, 25.76, 3.009]), .0006]
+    limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    arm.check_limits(q, limits, measured=True)
+    with pytest.raises(ValueError, match="J2 -0.1130"):
+        arm.check_limits(q, limits)
+    for joint, value in [(1, np.deg2rad(-.201)), (2, .001), (6, .071)]:
+        wrong = q.copy()
+        wrong[joint] = value
+        with pytest.raises(ValueError):
+            arm.check_limits(wrong, limits, measured=True)
+    goal = q.copy()
+    goal[1] = .01
+    assert arm.planning.check_route([q, goal], None) > 0
+    with pytest.raises(ValueError, match="joint2"):
+        arm.planning.check_route([goal, q], None)
+    driver = Mock()
+    driver._vla_joint_limits = limits
+    driver.GetCanName.return_value = ID[1]
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "feedback", lambda _: q.copy())
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: .04)
+    obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+    for depth in (True, False):
+        with pytest.raises(ValueError if not depth else RuntimeError, match="still below zero"):
+            arm._follow_route(obs, np.array([q, goal]), driver, None, autonomy.RunGuard(),
+                              False, collision_check=depth)
+    driver.JointCtrl.assert_not_called()
+    driver.ModeCtrl.assert_not_called()
+
+
+def test_actual_gripper_limits_and_timing():
+    assert arm.GRIPPER_MAX_M == pytest.approx(.070)
+    assert piper_path.grip(Q, .5)[-1, 6] == pytest.approx(.035)
+    for width in [.0002, .001, .0025, .0045]:
+        path = piper_path.grip(Q, (Q[6]+width)/arm.GRIPPER_MAX_M)
+        commands = list(piper_path.samples(path, None, False))
+        pts = np.vstack([Q, *(v for _, v in commands)])
+        assert np.max(abs(np.diff(pts[:, 6]))) * 50 <= .003
+        if width == .0002:
+            assert len(commands) == 20
+
+
+def test_format_retry_never_dispatches_invalid_call(sim):
+    invalid = reply("robot.gripper('right',.4)")
+    invalid["tool_calls"][0]["function"]["arguments"] = "{"
+    sim.replies.side_effect = [invalid, reply(status="stuck")]
+    sim.run()
+    assert sim.replies.call_count == 2
+    sim.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("code", ["robot.goto('right',by=[0,0,0])",
+                                  "robot.gripper('right',.2857142857)"])
+def test_below_resolution_returns_to_model(sim, code):
+    sim.replies.side_effect = [reply(code), reply(status="stuck")]
+    assert "0 verified" in sim.run()
+    sim.execute.assert_not_called()
+
+
+def test_missing_target_after_movement_reacquires_without_resending(sim, monkeypatch):
+    ok = SimpleNamespace(hint="found", issues=[])
+    lost = SimpleNamespace(hint="absent", issues=["target depth"], retryable=True)
+    locate = Mock(side_effect=[ok, lost, lost, ok])
+    monkeypatch.setattr(autonomy.segmentation, "locate", locate)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"), reply(status="stuck")]
+    assert "1 verified" in sim.run()
+    assert locate.call_count == 4
+    sim.execute.assert_called_once()
+    from pathlib import Path
+    log = Path(sim.stop.motion_log)
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert "secret" not in log.read_text()
+    assert '"stage": "endpoint"' in log.read_text()
+
+
+def test_snapshot_expiry_discards_old_action(sim, monkeypatch):
+    monkeypatch.setattr(autonomy, "recheck", Mock(side_effect=[arm.SnapshotExpired("expired"), "", "", ""]))
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"), reply(status="stuck")]
+    sim.run()
+    sim.execute.assert_not_called()
+    assert "Previous route discarded" in str(sim.replies.call_args_list[-1])
+
+
+def test_converging_timeout_discards_remaining_commands(monkeypatch):
+    mock_motion_feedback(monkeypatch)
+    q = np.array(Q)
+    route = np.tile(q, (3, 1))
+    route[1:, 2] -= [.03, .035]
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    reads = 0
+    def feedback(name):
+        nonlocal reads
+        if not driver.JointCtrl.called:
+            return q.copy()
+        reads += 1
+        actual = q.copy()
+        actual[2] -= min(.03, reads * .001 if reads <= 9 else .03)
+        return actual
+    monkeypatch.setattr(arm, "feedback", feedback)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    stop = SimpleNamespace(check=lambda: None, wait=lambda t: False)
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    with pytest.raises(arm.SettledHold, match="catch-up timeout") as info:
+        arm._send_segment(obs, route, driver, None, stop, q, list(enumerate(route[1:])),
+                          SimpleNamespace(hz=100), collision_check=False)
+    np.testing.assert_allclose(info.value.actual, route[1], atol=.00002)
+    driver.JointCtrl.assert_called_once()
+
+
+def test_partial_hold_reobserves_and_blocks_gripper(sim):
+    def held(obs, route, *args):
+        sim.q = route[1].copy()
+        raise arm.SettledHold("converging timeout", sim.q, sim.q)
+    sim.execute.side_effect = held
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.016])"),
+                               reply("robot.gripper('right','close')"), reply(status="stuck")]
+    assert "0 verified" in sim.run()
+    assert "unsent trajectory discarded" in str(sim.replies.call_args_list[1])
+    sim.execute.assert_called_once()
+
+
+def test_reobservation_bound_does_not_increase_acceptance(monkeypatch):
+    def pose(mm):
+        matrix = np.eye(4)
+        matrix[0, 3] = mm / 1000
+        return matrix
+    monkeypatch.setattr(piper_path, "tcp", pose)
+    for mm in (1.035, 2.0):
+        with pytest.raises(piper_path.TCPNearMiss):
+            piper_path.verify_tcp(mm, 0.)
+        with pytest.raises(RuntimeError, match="1.00 mm"):
+            piper_path.verify_tcp(mm, 0., intermediate=True)
+        piper_path.verify_tcp(mm, 0., reobserve=True)
+    with pytest.raises(RuntimeError, match="2.00 mm"):
+        piper_path.verify_tcp(2.001, 0., reobserve=True)
+
+
+def test_hardware_fault_cannot_become_planner_alternative(sim, monkeypatch):
+    monkeypatch.setattr(planner, "plan", Mock(side_effect=planner.RuntimeHardwareFault("driver failed")))
+    sim.replies.return_value = reply("robot.goto('right',by=[0,0,.008],dry_run=True)")
+    with pytest.raises(RuntimeError, match="driver failed"):
+        sim.run()
+    sim.replies.assert_called_once()
+    sim.execute.assert_not_called()

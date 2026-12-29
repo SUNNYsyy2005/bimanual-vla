@@ -1,8 +1,8 @@
-"""Physical execution limit for this rig, separate from dataset conventions.
+"""Physical execution limit for the currently calibrated Piper gripper.
 
-2026-10-25: passive right-arm CAN feedback measured 91900 micrometres;
-operator confirmed both grippers share the same limit. This is an execution
-ceiling, not a calibration of the training dataset.
+The collector and policy contract use a 70 mm full-open range.  The former
+91.9 mm value came from an older passive feedback measurement and must not be
+used as an execution ceiling after the gripper was recalibrated.
 """
 
-GRIPPER_MAX_M = 0.0919
+GRIPPER_MAX_M = 0.07

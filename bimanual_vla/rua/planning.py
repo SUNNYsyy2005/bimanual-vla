@@ -262,9 +262,15 @@ def check_route(joints, cloud, check=None):
     import pinocchio as pin
     model, geometry = robot()
     data, scene = model.createData(), geometry.createData()
+    from .piper_limits import J2_ZERO_OFFSET
     path = [configuration(q) for q in joints]
     for index, point in enumerate(path):
         low, high = model.lowerPositionLimit, model.upperPositionLimit
+        if (index == 0 and len(path) > 1 and low[1] == 0 and
+                -J2_ZERO_OFFSET <= point[1] < 0 <= path[1][1]):
+            # Evaluate actual start geometry, never change the robot model.
+            low = low.copy()
+            low[1] = point[1]
         invalid = np.flatnonzero(~np.isfinite(point) | (point < low) | (point > high))
         if len(invalid):
             # Pinocchio's vector of joint names only accepts Python int indices.

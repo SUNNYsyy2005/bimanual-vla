@@ -478,6 +478,8 @@ class RuaPanel:
                 if event.is_set() or error:
                     details = list(dict.fromkeys(filter(None, (event.reason, error, guard.last_error))))
                     error = "Autonomous task stopped · " + "\n\n".join(details)
+                    if getattr(guard, "motion_log", ""):
+                        error += "\nMotion log: " + guard.motion_log
                 elif guard.last_error:
                     value += "\n\nEarlier error · " + guard.last_error
             self.busy = False

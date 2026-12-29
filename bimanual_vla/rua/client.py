@@ -13,6 +13,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from PIL import Image, ImageOps
 
+from .piper_limits import GRIPPER_MAX_M
+
 DEFAULT_URL = "http://192.168.250.2:8092"
 VIEWS = ("Overhead", "Left wrist", "Right wrist")
 PIXELS = 524288
@@ -284,7 +286,9 @@ def preview(url, token, model, instruction, images, tools=False, *, right_openin
         limit = "0.040" if task_guard is not None else "0.005"
         definitions[0]["function"]["description"] = f"Relative XYZ metres in right arm base, norm 0.0005 to {limit}."
         content.append({"type": "text", "text": _CALL_FORMAT + f" Use relative metres. Require 0.0005 <= sqrt(dx*dx + dy*dy + dz*dz) <= {limit} m. For distant goals propose only an intermediate step."})
-        definitions[1]["function"]["description"] = "Absolute opening fraction 0 to 1, change at most 0.054."
+        fraction = math.floor(1000 * .005 / GRIPPER_MAX_M) / 1000
+        definitions[1]["function"]["description"] = (
+            f"Absolute opening fraction 0 to 1, change at most {fraction:.3f}.")
         policy = ("This is a live autonomous right arm. Each accepted motion tool executes immediately. "
                   "Use one structured tool call, never a prose plan. Observe before each small movement. "
                   "Use finish with visible evidence if the task is complete. If unsafe or uncertain, "
@@ -295,7 +299,7 @@ def preview(url, token, model, instruction, images, tools=False, *, right_openin
             'The exact keys are arm and by for goto, arm and opening for gripper. '
             "Use numeric JSON, never numeric strings. "
             "If ambiguous or outside limits explain instead. No code. Current opening fraction "
-            f"{right_opening:.6f}, full opening 91.9 mm.")})
+            f"{right_opening:.6f}, full opening {GRIPPER_MAX_M*1000:g} mm.")})
         definitions.append({"type": "function", "function": {
             "name": "finish", "description": "End the task only when current images show completion. Report visible evidence.",
             "parameters": {"type": "object", "properties": {"evidence": {"type": "string"}},

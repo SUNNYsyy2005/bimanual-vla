@@ -78,3 +78,13 @@ def test_joint_feedback_time_uses_oldest_pair_and_final_echo(monkeypatch):
         rx.expect(key, bytes(8))
         rx.accept(key, bytes(8), socket.MSG_DONTROUTE, 1.001)
         assert rx.command_time == (1.001 if key == 0x157 else None)
+
+
+def test_wrist_alignment_uses_nearest_actual_sample():
+    from bimanual_vla.rua.piper_feedback import nearest_pose
+    samples = [(1., 'old'), (1.05, 'matched'), (1.09, 'latest')]
+    assert nearest_pose(samples, 1.048) == 'matched'
+    with pytest.raises(RuntimeError, match='skew'):
+        nearest_pose(samples, 1.2)
+    with pytest.raises(RuntimeError):
+        nearest_pose(samples, float('nan'))

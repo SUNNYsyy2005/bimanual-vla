@@ -58,6 +58,9 @@ def test_right_request_separate_from_preview(monkeypatch):
     args = ("url", "token", "model", "test", {"right": client.Image.new("RGB", (10, 10))})
     _, calls = client.preview(*args, right_opening=.22)
     assert calls == [call(opening=.25)]
+    payload = request.call_args.args[-1]
+    assert "full opening 70 mm" in payload["messages"][0]["content"]
+    assert "0.071" in payload["tools"][1]["function"]["description"]
     schema = request.call_args.args[-1]["tools"][0]["function"]["parameters"]
     assert schema["properties"]["arm"]["enum"] == ["right"]
     assert "left" in client.TOOLS[0]["function"]["parameters"]["properties"]["arm"]["enum"]

@@ -11,8 +11,10 @@ from rua_harness.motion.pose import angles_of
 from rua_harness.robot import results as rr
 from rua_harness.runtime.session import Session
 
+from bimanual_vla.deployment.client import RuntimeHardwareFault
+
 from . import autonomy, client, piper_path as path, rgbd, right_arm as arm, segmentation
-from . import piper_planner as planner
+from . import motion_log, piper_planner as planner
 from .piper_vision import CAMS, Vision
 from .planning import CurrentPoseBlocked
 from .piper_pose import PoseMemory
@@ -52,7 +54,7 @@ can be equivalent. After closing, keep the chosen heading. Alternatives require 
 robot.wait(n) observes again after n intervals of 40 ms (1..200). No contact overrides. Never command the left arm.
 No automatic homing. robot.home('right') can only propose a return to the starting TCP.
 Set dry_run=False for real movement, max 0.20 m and 45 degrees per goal. robot.gripper('right', fraction)
-moves separately, 0 closed to 1 open. Do not assume holding. Never force through resistance.
+moves separately, 0 closed to 1 open ({arm.GRIPPER_MAX_M*1000:g} mm). Do not assume holding. Never force through resistance.
 Use at most one real movement per reply. Inspect new images and feedback before the next action.
 Never repeat ineffective moves. Call finish immediately if already done or unsafe. No prose-only plans."""
 
@@ -110,10 +112,7 @@ class PiperSession(Session):
             raise ValueError("No task objects identified")
         self.stop.check()
         self.sam.start()
-        try:
-            self.observe()
-        except rgbd.TargetDepthError:
-            self.observe(looking=True)
+        self.observe()
         self.start_q = np.asarray(self.obs.q).copy()
         self.start = path.tcp(self.start_q)
 
@@ -130,11 +129,36 @@ class PiperSession(Session):
                 if not looking:
                     raise
                 self.refresh_reason = str(exc)
-        self._install_observation(new, warning)
+        self._install_observation(new, warning, expected=expected, looking=looking)
 
-    def _install_observation(self, new, warning=""):
+    def _install_observation(self, new, warning="", *, expected=None, looking=False):
+        first = new
+        for attempt in range(3):
+            try:
+                self._locate(new, warning)
+                return
+            except rgbd.TargetDepthError:
+                if attempt == 2:
+                    raise
+            self.stop.check()
+            self.notify((f"Target depth unavailable · reacquiring both views {attempt+1}/2", None))
+            new = autonomy.capture(self.live, self.identity)
+            # Never promote stale masks or an observation from a moving arm.
+            try:
+                warning = autonomy.recheck(first, new)
+            except autonomy.SceneChanged as exc:
+                if not looking and expected is None and hasattr(self, "start_q") and not self.refresh_reason:
+                    raise
+                self.refresh_reason = str(exc)
+            if expected is not None:
+                arm.check_pose(np.asarray(new.q), expected)
+            self.refresh_reason = self.refresh_reason or "Target reacquired on new images"
+
+    def _locate(self, new, warning=""):
         self.waypoint_route = None
         self.obs = new
+        motion_log.record("observation", actual=new.q, seq=self.seq+1, retries=self.endpoint_misses,
+                          age_s=time.monotonic()-new.taken)
         self.preview_route = None
         self.seq += 1
         if self.seq == 1:
@@ -160,6 +184,10 @@ class PiperSession(Session):
         close = np.flatnonzero(np.minimum(q - low, high - q) < np.deg2rad(1)) + 1
         if not len(close):
             return ""
+        if q[1] < 0:
+            return (f"Measured J2 {np.degrees(q[1]):.4f} deg below nominal zero. "
+                    "Only inward targets can be considered. If the first command is out of range, "
+                    "stop and request an encoder and driver limit check. Do not grip.")
         return (f"Joints {close.tolist()} within one degree of travel limits. "
                 "For a distant tabletop pick assess clearance before approaching. "
                 "Consider a short vertical lift first if appropriate, preserving orientation. "
@@ -246,7 +274,7 @@ class PiperSession(Session):
             if self.memory.aim is not None:
                 waypoint[:3, :3] = self.memory.aim
             planner.plan(self.obs.q, waypoint, "auto", self.stop.check, self.check_waypoint, self.start_q)
-        except CurrentPoseBlocked:
+        except (CurrentPoseBlocked, RuntimeHardwareFault):
             raise
         except (ValueError, RuntimeError) as exc:
             self.stop.check()
@@ -299,6 +327,10 @@ class PiperSession(Session):
                 if self.endpoint_misses:
                     raise CallFailed("NotExecuted", "Replan and verify a goto before operating the gripper.")
                 return self.gripper(*args, **kwargs)
+            except path.BelowResolution as exc:
+                self.rejected_preview = str(exc)
+                self.checked_option = self.waypoint_route = None
+                raise CallFailed("NotExecuted", f"{exc} Inspect measured state. Do not repeat.") from exc
             except CallFailed:
                 raise
             except Exception as exc:
@@ -366,7 +398,7 @@ class PiperSession(Session):
                 orientation_notes.append(f"Equivalent fingers. Use yaw {angles_of(result.goal[:3,:3])[1]} from now on.")
             if dry_run:
                 self.preview_route = route.copy()
-        except CurrentPoseBlocked:
+        except (CurrentPoseBlocked, RuntimeHardwareFault):
             raise
         except (ValueError, RuntimeError) as exc:
             recoverable = isinstance(exc, (motion.GoalLimit, planner.NoSolution, planner.ClearanceError))
@@ -476,7 +508,11 @@ class PiperSession(Session):
         updated = autonomy.capture(self.live, self.identity)
         try:
             warning = autonomy.recheck(self.obs, updated)
-        except autonomy.SceneChanged as exc:
+        except (autonomy.SceneChanged, arm.SnapshotExpired) as exc:
+            if isinstance(exc, arm.SnapshotExpired):
+                # recheck validated tx and binding before it detected expiry.
+                arm.verify(updated)
+                arm.check_pose(np.asarray(updated.q), self.obs.q)
             # Discard this route. Only a new model reply may request a new route.
             if self.replans >= MAX_SCENE_REPLANS:
                 raise RuntimeError(f"Scene still changing after {self.replans} replans. {exc}") from exc
@@ -492,43 +528,70 @@ class PiperSession(Session):
         grip = route[-1, 6] != route[0, 6]
         options = {} if self.collision_check else {"collision_check": False}
         settled_miss = False
+        held = None
         try:
             final = arm.execute_route(checked, route, self.live, self.stop, gentle, **options)
+        except arm.SettledHold as exc:
+            if grip:
+                raise
+            held = exc
+            final = held.actual
         except arm.SettledTCPMiss as exc:
             if grip:
                 raise
             settled_miss = True
             final = exc.actual
             arm.check_pose(final, route[-1], phase="Settled endpoint")
-            path.verify_tcp(final, route[-1], intermediate=True)
+            path.verify_tcp(final, route[-1], reobserve=True)
         self.moved = True
         self.replans = 0
         self.observe(expected=final)
         actual = np.asarray(self.obs.q)
         if grip:
             arm.verify_opening(route[0, 6], route[-1, 6], actual[6])
-        arm.check_pose(actual, route[-1], phase="Observed endpoint")
-        if settled_miss:
+        reference = held.reference if held else route[-1]
+        arm.check_pose(actual, reference, phase="Observed endpoint")
+        if not grip:
+            delta = path.tcp(actual)[:3, 3] - path.tcp(route[-1])[:3, 3]
+            motion_log.record("endpoint", actual=actual, target=route[-1], tcp_delta_mm=delta*1000)
+        if settled_miss or held:
             arm.check_pose(actual, final, phase="Endpoint drift", joint_limit=.0003, grip_limit=.0001)
+            arm.check_limits(actual, path.joint_limits(), phase="Reobserved arm")
+            # A stopped trajectory can differ from its planned geometry.
+            arm.planning.check_route([actual], None, self.stop.check)
+            direction = reference[:6] - route[0, :6]
+            if np.dot(direction, actual[:6] - route[0, :6]) <= 0:
+                raise RuntimeError("No directed progress toward last reference")
         if np.max(abs(actual-route[0])) < .00008:
             raise RuntimeError("No measured progress")
         if sum(np.max(abs(actual-q)) < .0005 for q in self.recent) >= 2:
             raise RuntimeError("Repeated pose or oscillation")
         self.recent.append(actual)
+        if held:
+            path.verify_tcp(actual, reference)
+            self._unverified_endpoint(held)
         try:
-            path.verify_tcp(actual, route[-1], intermediate=waypoint)
+            path.verify_tcp(actual, route[-1])
         except path.TCPNearMiss as exc:
             if grip or not settled_miss:
                 raise
-            self.endpoint_misses += 1
-            if self.endpoint_misses >= 2:
-                raise RuntimeError(f"Two consecutive unverified goto endpoints. {exc}") from exc
-            self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
-            self.refresh_reason = str(exc)
-            self.last_feedback = "Movement occurred. Endpoint unverified. Replan from measured pose."
-            raise CallFailed("EndpointUnverified", self.last_feedback) from exc
+            if waypoint and np.linalg.norm(delta) > path.TCP_INTERMEDIATE_M:
+                waypoint = False
+            if not waypoint:
+                self._unverified_endpoint(exc)
         if not grip:
             self.endpoint_misses = 0
         self.count += 1
         self.rejected_turns = 0
         self.vision.look("all")
+
+    def _unverified_endpoint(self, exc):
+        self.endpoint_misses += 1
+        motion_log.record("replan", actual=self.obs.q, retries=self.endpoint_misses)
+        if self.endpoint_misses >= 2:
+            raise RuntimeError(f"Two consecutive unverified goto endpoints. {exc}") from exc
+        self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
+        self.refresh_reason = ("Partial motion, unsent trajectory discarded. " if isinstance(exc, arm.SettledHold)
+                               else "") + str(exc)
+        self.last_feedback = "Movement occurred. Endpoint unverified. Replan from measured pose."
+        raise CallFailed("EndpointUnverified", self.last_feedback) from exc

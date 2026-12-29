@@ -15,18 +15,29 @@ MAX_REACH = .20
 MAX_TURN = math.radians(45)
 TCP_FINAL_M = .0005
 TCP_INTERMEDIATE_M = .001
+TCP_REOBSERVE_M = .002  # Never an acceptance threshold.
+
+
+class BelowResolution(ValueError):
+    """No command is justified by the requested displacement."""
 
 
 class GoalLimit(ValueError):
     """The goal exceeds the per-command limits, before any IK is attempted."""
 
 
-def joint_limits():
+def joint_limits(driver=None):
     """Restrict IK to the same joint ranges accepted by both preflight checks."""
     model, _ = planning.robot()
     low, high = arm.NOMINAL_JOINT_LIMITS_RAD.T
     limits = np.column_stack((np.maximum(low, model.lowerPositionLimit[:6]),
                               np.minimum(high, model.upperPositionLimit[:6])))
+    if driver is not None:
+        driver = np.asarray(driver, dtype=float)
+        if driver.shape != limits.shape or not np.isfinite(driver).all():
+            raise ValueError("Invalid driver joint limits")
+        limits[:, 0] = np.maximum(limits[:, 0], driver[:, 0])
+        limits[:, 1] = np.minimum(limits[:, 1], driver[:, 1])
     if not np.isfinite(limits).all() or np.any(limits[:, 0] >= limits[:, 1]):
         raise ValueError("Invalid Piper/Pika IK joint limits")
     return limits
@@ -51,18 +62,22 @@ def tcp(q):
 
 
 class TCPNearMiss(RuntimeError):
-    """Inside the intermediate envelope but outside final tolerance."""
+    """A final target miss that may warrant fresh evidence after settling."""
 
 
-def verify_tcp(actual, target, *, intermediate=False):
+def verify_tcp(actual, target, *, intermediate=False, reobserve=False):
     """Compare FK positions in the right base frame, never camera estimates."""
     limit = TCP_INTERMEDIATE_M if intermediate else TCP_FINAL_M
+    if reobserve:
+        limit = TCP_REOBSERVE_M
     measured = tcp(actual)[:3, 3]
     expected = tcp(target)[:3, 3]
     error = np.linalg.norm(measured - expected)
     if not np.isfinite(error) or error > limit:
         stage = "intermediate" if intermediate else "final"
-        failure = TCPNearMiss if not intermediate and error <= TCP_INTERMEDIATE_M else RuntimeError
+        if reobserve:
+            stage = "reobservation"
+        failure = TCPNearMiss if not intermediate and error <= TCP_REOBSERVE_M else RuntimeError
         raise failure(f"TCP {stage} endpoint not verified: error {error*1000:.3f} mm "
                       f"(limit {limit*1000:.2f} mm), right base XYZ mm "
                       f"target {(expected*1000).round(3).tolist()}, "
@@ -116,7 +131,7 @@ def check_goal(first, goal):
     if distance > MAX_REACH or angle > MAX_TURN:
         raise GoalLimit(f"TCP request {distance*1000:.1f} mm, {math.degrees(angle):.1f} deg exceeds 200 mm / 45 deg")
     if distance < .0005 and angle < .002:
-        raise ValueError("Target already reached or below motion resolution")
+        raise BelowResolution("Target already reached or below motion resolution")
     return relative, distance, angle
 
 
@@ -167,8 +182,10 @@ def grip(q, opening):
     if opening in ("open", "close"):
         opening = float(opening == "open")
     width = scalar(opening) * arm.GRIPPER_MAX_M
-    if not 0 <= width <= arm.GRIPPER_MAX_M or abs(width-q[6]) < .0001:
-        raise ValueError("Invalid opening or already at goal")
+    if not 0 <= width <= arm.GRIPPER_MAX_M:
+        raise ValueError("Invalid opening")
+    if abs(width-q[6]) < .0001:
+        raise BelowResolution("Jaw already within 0.1 mm. Holding unknown.")
     return np.linspace(q, [*q[:6], width], math.ceil(abs(width-q[6]) / .0045) + 1)
 
 
@@ -296,7 +313,9 @@ def _grip_samples(path, gentle):
     # Preserve the separate 50 Hz gripper interpolation and 3 mm/s ceiling.
     cumulative = _grip_timing(path)
     duration = cumulative[-1]
-    ticks = math.ceil(50 * max(1., (3 if gentle else 2) * duration))
+    # Quintic peak slope is 1.875. Keep the speed ceiling and avoid a
+    # one-second minimum on each tiny final correction.
+    ticks = math.ceil(50 * max(.4, (3 if gentle else 1.875) * duration))
     for i in range(1, ticks+1):
         t = arm.smootherstep(i/ticks) * duration
         j = min(len(path)-2, np.searchsorted(cumulative, t, side="right")-1)
@@ -324,7 +343,12 @@ def samples(path, speed, gentle, *, config=None, segmented=False):
 def checked_commands(path, speed, gentle, config, limits, check):
     """Compile and recheck the actual 100 Hz polyline, including CAN quantization."""
     commands = list(samples(path, speed, gentle, config=config))
+    if not commands:
+        raise ValueError("Empty command stream")
     if config is None:
+        for _, point in commands:
+            check()
+            arm.check_limits(point, limits, phase="Jaw trajectory")
         return commands
     executed = [path[0]]
     fk = arm.PiperContinuousIK()._kinematics
@@ -332,7 +356,11 @@ def checked_commands(path, speed, gentle, config, limits, check):
         check()
         q = point.copy()
         q[:6] = np.rint(q[:6] * arm.RAD_FACTOR) / arm.RAD_FACTOR
-        arm.check_limits(q, limits)
+        if path[0, 1] < 0 and q[1] < 0:
+            raise ValueError(f"Measured J2 {math.degrees(path[0,1]):.4f} deg. "
+                             f"Reference {len(executed)} still below zero after quantization. "
+                             "No command sent for this segment. Check encoder zero and driver limits.")
+        arm.check_limits(q, limits, phase=f"Quantized reference {len(executed)}")
         # Compare to the nearest point on this source segment. Bound TCP
         # deviation even if a spline overshoots near a short IK interval.
         a = path[j, :6]

@@ -118,3 +118,14 @@ class MotionFeedback:
                 self._drain()
         self._drain()
         return self.snapshot(time.time())
+
+
+def nearest_pose(samples, stamp, *, max_skew=.100):
+    """Match host-monotonic camera reception to a bounded history of actual joints."""
+    import math
+    if not samples or not math.isfinite(stamp):
+        raise RuntimeError("Missing synchronized wrist feedback")
+    at, q = min(samples, key=lambda item: abs(item[0] - stamp))
+    if not math.isfinite(at) or abs(at - stamp) > max_skew:
+        raise RuntimeError(f"Wrist/state skew {abs(at-stamp)*1000:.1f} ms exceeds {max_skew*1000:.0f} ms")
+    return q

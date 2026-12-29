@@ -76,11 +76,31 @@ class Dashboard:
             window = [*window, {"role": "user", "content": self.proposal[1]}]
         payload = dict(messages=window, tools=tools, tool_choice="auto", model=model,
                        max_tokens=1024, stream=False, temperature=0)
-        msg = client._reply(url, token, payload, True)
-        s.stop.check()
-        if stop() or time.monotonic() >= deadline:
-            raise RuntimeError("Late reply discarded")
-        calls = msg.get("tool_calls") or []
+        for attempt in range(2):
+            s.stop.check()
+            if stop() or time.monotonic() >= deadline:
+                raise RuntimeError("Late reply discarded")
+            msg = client._reply(url, token, payload, True)
+            s.stop.check()
+            if stop() or time.monotonic() >= deadline:
+                raise RuntimeError("Late reply discarded")
+            try:
+                calls = self._validate_calls(msg)
+                break
+            except ValueError:
+                if attempt or len(tools) == 1:
+                    raise
+                # The malformed reply never enters the worker or the history.
+                payload = dict(payload, messages=[*window, {"role": "user", "content":
+                    "Invalid tool format. Nothing executed. Return one valid python or finish tool call."}])
+        s.moved = False
+        return Reply(str(msg.get("content") or ""), calls, "tool_calls" if calls else "stop", {})
+
+    @staticmethod
+    def _validate_calls(msg):
+        calls = msg.get("tool_calls")
+        if calls is None:
+            calls = []
         if not isinstance(calls, list) or len(calls) > 1:
             raise ValueError("Expected one python or finish tool")
         for call in calls:
@@ -101,8 +121,7 @@ class Dashboard:
                   or not args["summary"].strip() or args["status"] not in
                   ("completed", "stuck", "keep_partial", "no_budget")):
                 raise ValueError("Expected finish status and supporting summary")
-        s.moved = False
-        return Reply(str(msg.get("content") or ""), calls, "tool_calls" if calls else "stop", {})
+        return calls
 
 
 class PiperKernel(Kernel):

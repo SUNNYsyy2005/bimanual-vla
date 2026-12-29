@@ -8,7 +8,7 @@ from bimanual_vla.deployment.client import (
 )
 
 
-@pytest.mark.parametrize('opening', [0.07285, 0.08034, 0.0919])
+@pytest.mark.parametrize('opening', [0.035, 0.056, 0.07])
 def test_metre_target_is_preserved_through_conversion_and_safety(opening):
     ratio = _opening_fraction(opening, semantics=GRIPPER_OPENING_METRES, tolerance=0.02)
     assert _gripper_value_from_opening_fraction(ratio, semantics=GRIPPER_OPENING_METRES) == pytest.approx(opening)
@@ -21,4 +21,4 @@ def test_metre_target_is_preserved_through_conversion_and_safety(opening):
 
 def test_metre_target_above_execution_limit_is_rejected():
     with pytest.raises(ExecutionBlocked, match='gripper target'):
-        _opening_fraction(0.095, semantics=GRIPPER_OPENING_METRES, tolerance=0.02)
+        _opening_fraction(0.072, semantics=GRIPPER_OPENING_METRES, tolerance=0.02)
