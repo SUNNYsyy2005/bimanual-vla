@@ -2872,3 +2872,122 @@ def test_idle_j4_rejects_speed_outside_passive_capture():
     _j4_cycle(watch, 1, 0)
     with pytest.raises(RuntimeError, match="outside observed idle range"):
         _j4_cycle(watch, 2, 304, speed=-200)
+
+
+@pytest.mark.parametrize("case", ["pending", "late", "drift", "missing", "moving", "far", "lost"])
+def test_move_j_unconfirmed_arrival_never_resends(monkeypatch, case):
+    # Numeric endpoint from motion-1798531398676225650. Motor speeds and
+    # observations beyond the original 46 frames are synthetic.
+    measured = np.array([-1.52517342, .60678117, -.57328830, 0., .89034481, 0., .0006])
+    target = np.array([-1.52389346, .60792335, -.57480137, .00184622, .89033370, .00300929, .0006])
+    if case == "far":
+        target[5] = .00304
+    if case == "late":
+        target = measured.copy()
+    start = measured.copy()
+    start[2] -= .004
+    reader = mock_motion_feedback(monkeypatch)
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    samples = 0
+
+    def read(name):
+        nonlocal samples
+        if not driver.JointCtrl.called:
+            return start
+        samples += 1
+        return measured
+
+    original = reader.read
+    def frames():
+        data = original()
+        if case != "late" or samples <= 60:
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    reader.read = frames
+    def speeds():
+        if case == "missing":
+            return None
+        moving = case == "moving" or (case == "drift" and samples > 60)
+        return (0.,)*5 + (.02 if moving else 0.,)
+    reader.motor_speeds = speeds
+    monkeypatch.setattr(arm, "feedback", read)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
+    obs = arm.Observation(ID, time.monotonic(), tuple(start), 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False, arrival_checked=case == "lost")
+
+    def send():
+        return arm._send_segment(obs, np.array([start, target]), driver, None, stop, start,
+                                 [(0, target)], SimpleNamespace(hz=100), collision_check=False)
+
+    if case == "pending":
+        with pytest.raises(arm.ArrivalPending, match="0.816 mm"):
+            send()
+        assert samples == 200
+    elif case == "late":
+        np.testing.assert_allclose(send(), measured, atol=1e-6)
+        assert 80 <= samples <= 82
+    else:
+        with pytest.raises(RuntimeError) as err:
+            send()
+        assert not isinstance(err.value, arm.ArrivalPending)
+        assert samples == {"drift": 61, "missing": 50, "moving": 50, "far": 50, "lost": 0}[case]
+    assert driver.JointCtrl.call_count == int(case != "lost")
+    driver.GripperCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["blocked", "recovered", "complete"])
+def test_pending_arrival_reobserves_but_blocks_execution(sim, monkeypatch, case):
+    original = sim.execute.side_effect
+    def unverified(obs, route, *args, **kwargs):
+        sim.q = route[-1].copy()
+        sim.execute.side_effect = original
+        raise arm.ArrivalPending(sim.q, "Stationary, endpoint unverified")
+    sim.execute.side_effect = unverified
+    confirm = Mock(side_effect=RuntimeError("still pending") if case == "blocked" else None)
+    monkeypatch.setattr(arm, "confirm_arrival", confirm)
+    sim.replies.side_effect = [reply("robot.goto('right',by=[0,0,.008])"),
+                               reply() if case == "complete" else reply("robot.goto('right',by=[0,0,.006])"),
+                               reply(), reply()]
+    if case == "recovered":
+        assert "1 verified" in sim.run()
+        assert sim.execute.call_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="still pending|unverified goto"):
+            sim.run()
+        sim.execute.assert_called_once()
+    assert confirm.call_count == int(case != "complete")
+    assert "Stationary, endpoint unverified" in str(sim.replies.call_args_list[1])
+    assert "0 verified" in str(sim.notify.call_args_list)
+
+
+@pytest.mark.parametrize("case", ["arrived", "moving", "drift", "stopped"])
+def test_arrival_gate_is_read_only(monkeypatch, case):
+    reader = mock_motion_feedback(monkeypatch)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", lambda _: 1)
+    monkeypatch.setattr(arm, "connect_piper", Mock(side_effect=AssertionError("opened SDK")))
+    monkeypatch.setattr(arm, "feedback", lambda _: np.array(Q))
+    original = reader.read
+    def frames():
+        data = original()
+        if reader.joint_time < 1.11:
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+    reader.read = frames
+    if case == "moving":
+        reader.motor_speeds = lambda: (.012,)*6
+    obs = arm.Observation(ID, time.monotonic(), Q, 1, scene())
+    expected = np.array(Q)
+    if case == "drift":
+        expected[0] += .0005
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: case == "stopped" or reader.joint_time > 1.5)
+    if case == "arrived":
+        arm.confirm_arrival(obs, expected, stop)
+        assert reader.joint_time >= 1.31
+    else:
+        with pytest.raises(RuntimeError, match="Stopped during arrival|Arrival drift"):
+            arm.confirm_arrival(obs, expected, stop)
+    arm.connect_piper.assert_not_called()
+    reader.expect.assert_not_called()

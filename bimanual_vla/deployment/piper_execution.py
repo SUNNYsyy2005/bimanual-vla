@@ -122,7 +122,12 @@ def match_joints(measured, history, stamp, window, *, held_at=None):
 
 def stationary(dt, joints, xyz, rotation, motion_status):
     """Measured deltas in radians, metres and relative rotation matrix."""
-    return (motion_status == 0 and np.isfinite(dt) and dt > 0
+    return motion_status == 0 and low_speed(dt, joints, xyz, rotation)
+
+
+def low_speed(dt, joints, xyz, rotation):
+    """Kinematic evidence alone cannot establish firmware arrival."""
+    return (np.isfinite(dt) and dt > 0
             and np.max(np.abs(joints)) < .01 * dt
             and np.linalg.norm(xyz) < .002 * dt
             and Rotation.from_matrix(rotation).magnitude() < .02 * dt)

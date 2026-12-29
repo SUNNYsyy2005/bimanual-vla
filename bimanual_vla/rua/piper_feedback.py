@@ -18,6 +18,7 @@ def check_carry_width(actual):
 
 FAST = frozenset((0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8))
 DRIVERS = frozenset(range(0x261, 0x267))
+MOTORS = frozenset(range(0x251, 0x257))
 CONTROL = frozenset(range(0x150, 0x160))
 # Linux x86-64 SocketCAN. Kernel timestamps prevent a stalled reader from
 # assigning a fresh arrival time to packets that have been waiting in the queue.
@@ -134,6 +135,8 @@ class MotionFeedback:
     def __init__(self, name):
         self.name = name
         self.j4 = None
+        self.monitor_motors = False
+        self.motors = {}
         self.frames = {}
         self.stamps = {}
         self.echoes = deque()
@@ -152,6 +155,8 @@ class MotionFeedback:
             ids = FAST | DRIVERS | CONTROL
             if self.j4 is not None:
                 ids = ids | {0x254}
+            if self.monitor_motors:
+                ids = ids | MOTORS
             filters = b"".join(struct.pack("=II", k, 0xC00007FF) for k in ids)
             self.bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
             self.bus.setsockopt(socket.SOL_SOCKET, TIMESTAMP, 1)
@@ -187,6 +192,9 @@ class MotionFeedback:
                     return
             source = "local host" if local else "bus RX"
             raise RuntimeError(f"Unexpected control frame 0x{key:03X} on {self.name} ({source})")
+        if self.monitor_motors and key in MOTORS:
+            self.motors[key] = stamp, struct.unpack_from(">h", data)[0] * .001
+            return
         check_status(key, data)
         if key in self.stamps and (stamp - self.stamps[key] > (.060 if key in DRIVERS else .015)
                                    or stamp < self.stamps[key]):
@@ -197,6 +205,13 @@ class MotionFeedback:
                 return
         self.frames[key] = data
         self.stamps[key] = stamp
+
+    def motor_speeds(self):
+        """0x251..256 in rad/s. Missing data never counts as zero velocity."""
+        now = time.time()
+        if any(k not in self.motors or not 0 <= now - self.motors[k][0] <= .015 for k in MOTORS):
+            return None
+        return tuple(self.motors[k][1] for k in sorted(MOTORS))
 
     def _drain(self):
         for _ in range(512):

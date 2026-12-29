@@ -88,3 +88,18 @@ def test_wrist_alignment_uses_nearest_actual_sample():
         nearest_pose(samples, 1.2)
     with pytest.raises(RuntimeError):
         nearest_pose(samples, float('nan'))
+
+
+def test_motor_telemetry_is_signed_separate_and_expires(monkeypatch):
+    import struct
+    import time
+    rx = MotionFeedback("fake")
+    rx.monitor_motors = True
+    monkeypatch.setattr(time, "time", lambda: 1.0)
+    for i in range(6):
+        assert rx.motor_speeds() is None
+        rx.accept(0x251+i, struct.pack(">hhi", i-3, 0, 0), 0, .99)
+    assert rx.motor_speeds() == pytest.approx([-.003, -.002, -.001, 0., .001, .002])
+    assert not rx.frames
+    monkeypatch.setattr(time, "time", lambda: 1.006)
+    assert rx.motor_speeds() is None

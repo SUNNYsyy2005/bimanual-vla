@@ -23,7 +23,7 @@ from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log
 from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
-from .piper_feedback import check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
+from .piper_feedback import CARRIED_WIDTH, check_status, IdleJ4, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
 MAX_AGE = 30.0
 MAX_STEP = .005  # metres, including change of jaw opening
@@ -687,7 +687,7 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
             if exc.next_knot is not None:
                 exc.next_knot = i
             raise
-        except SettledTCPMiss:
+        except (SettledTCPMiss, ArrivalPending):
             raise
         except (RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Segment {i}/{len(path)-1}: {exc}") from exc
@@ -700,6 +700,49 @@ class SettledTCPMiss(RuntimeError):
     def __init__(self, message, actual):
         super().__init__(message)
         self.actual = np.array(actual, copy=True)
+
+
+# One encoder unit is allowed only for read-only reobservation, never success.
+REVIEW_RAD = .003 + 1 / RAD_FACTOR
+
+
+class ArrivalPending(RuntimeError):
+    """A stationary near miss invalidates the route and blocks publication."""
+
+    def __init__(self, actual, message):
+        super().__init__(message)
+        self.actual = np.array(actual, copy=True)
+
+
+def confirm_arrival(obs, expected, stop):
+    """Do not open the SDK or publish a hold while waiting for arrival."""
+    from . import piper_path
+    name = obs.binding[1]
+    if binding() != obs.binding or tx_count(name) != obs.tx:
+        raise RuntimeError("CAN changed before arrival recheck")
+    receiver = MotionFeedback(name)
+    receiver.monitor_motors = True
+    dwell = piper_servo.EndpointDwell()
+    deadline = time.monotonic() + 1.
+    with receiver as reader:
+        while time.monotonic() < deadline:
+            if stop.wait(.01):
+                raise RuntimeError("Stopped during arrival recheck")
+            stop.check()
+            frames = reader.read()
+            actual = _decode(frames)
+            check_pose(actual, expected, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
+            speeds = reader.motor_speeds()
+            status = frames[0x2A1][4]
+            arrived = dwell.update(reader.joint_time, actual, piper_path.tcp(actual), status, speeds)
+            motion_log.record("arrival_check", actual=actual, motion_status=status,
+                              motor_rad_s=speeds, still=dwell.still, arrived=arrived)
+            if arrived and dwell.still:
+                stop.check()
+                if binding() != obs.binding or tx_count(name) != obs.tx:
+                    raise RuntimeError("CAN changed during arrival recheck")
+                return
+    raise RuntimeError("Firmware arrival not confirmed. No further motion sent.")
 
 
 class SettledHold(RuntimeError):
@@ -845,7 +888,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             fresh(obs)
         motion_log.record("preflight", wait_s=time.monotonic()-segment_started,
                           depth=completed, target=planned)
-        with MotionFeedback(name) as reader:
+        receiver = MotionFeedback(name)
+        receiver.monitor_motors = not grip
+        with receiver as reader:
             reader.read()  # Prime both feedback rates before starting the clock.
             last = start
             period = .02 if grip else 1 / config.hz
@@ -881,6 +926,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     motion_phase = f"Motion tick {tick}/{len(commands)}"
                     if last is start:
                         check_origin(actual, start, "Before first send", tx=origin_tx)
+                        if getattr(stop, "arrival_checked", False) is True and first:
+                            speeds = reader.motor_speeds()
+                            if frames[0x2A1][4] != 0 or not piper_servo.motors_quiet(speeds):
+                                raise RuntimeError("Lost arrival or low-speed evidence before first send")
                     elif grip:
                         _check_jaw_tracking(actual, last, frames, start[6], planned[6], motion_phase)
                         jaw_history.append(actual[6])
@@ -955,15 +1004,25 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             stable = deque(maxlen=3)
             near = deque(maxlen=3)
             miss = None
-            deadline = time.monotonic() + RECOVERY_WINDOW_S
-            for sample in range(1, 51):
+            began = time.monotonic()
+            deadline = began + RECOVERY_WINDOW_S
+            extended = False
+            review = not (grip or hold or intermediate or CARRIED_WIDTH.get() is not None)
+            target_xyz = piper_path.tcp(planned)[:3, 3]
+            for sample in range(1, 201):
                 if stop.wait(.01):
                     raise RuntimeError("Stopped before feedback verification")
                 guard()
                 frames = reader.read()
                 final = _decode(frames)
+                status = frames[0x2A1][4]
+                speeds = None if grip else reader.motor_speeds()
+                measured_tcp = piper_path.tcp(final)
+                tcp_mm = float(np.linalg.norm(measured_tcp[:3, 3] - target_xyz) * 1000)
+                settled = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
-                                  motion_status=frames[0x2A1][4],
+                                  motion_status=status, motor_rad_s=speeds, tcp_error_mm=tcp_mm,
+                                  still=dwell.still, extended=extended,
                                   torque_nm=_torque(frames), feedback_time=reader.joint_time,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits)
@@ -977,13 +1036,14 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 elif not tracking.ready(final, last, reader, "Settling"):
                     next_knot = None
                 history.append((time.monotonic(), final))
-                # Gripper-only commands have an independent opening/torque check.
-                settled = grip or dwell.update(reader.joint_time, final, piper_path.tcp(final),
-                                               frames[0x2A1][4])
                 if sample < 18:
                     continue
                 check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
-                expired = sample == 50 or time.monotonic() >= deadline
+                expired = sample >= (200 if extended else 50) or time.monotonic() >= deadline
+                if extended:
+                    if not dwell.still or status not in (0, 1):
+                        raise RuntimeError("Lost stationary evidence during arrival review")
+                    check_pose(final, review_start, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
                 try:
                     if grip:
                         verify_opening(start[6], planned[6], final[6])
@@ -1012,6 +1072,20 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         break
                     issue = "Endpoint not stable for three consecutive readings"
                 if expired:
+                    if (review and dwell.still and status in (0, 1)
+                            and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
+                            and np.max(abs(final[:6] - planned[:6])) <= REVIEW_RAD
+                            and abs(final[6] - planned[6]) <= .0001):
+                        if not extended and not settled:
+                            review_start = final.copy()
+                            extended = True
+                            deadline = began + 2.
+                            motion_log.record("arrival_wait", actual=final, tcp_error_mm=tcp_mm)
+                            continue
+                        guard()
+                        raise ArrivalPending(final, f"Stationary, endpoint unverified "
+                                             f"(motion_status={status}, TCP error {tcp_mm:.3f} mm). "
+                                             "Discard route. Confirm arrival before further motion.")
                     if not settled:
                         issue = (f"Joint/TCP motion or firmware still unsettled "
                                  f"(motion_status={frames[0x2A1][4]}). {issue}")

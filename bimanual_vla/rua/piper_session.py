@@ -88,6 +88,7 @@ class PiperSession(Session):
         self.checked_option = None
         self.waypoint_route = None
         self.endpoint_misses = 0
+        self.arrival_pending = None
         self.approach = None
         self.last_jaw_direction = 0
         self.retimed = False
@@ -814,6 +815,10 @@ class PiperSession(Session):
 
     def execute(self, route, gentle, *, waypoint=False, intermediate=False, allow_refresh=False):
         self.stop.check()
+        if self.arrival_pending is not None:
+            self.notify(("Read-only · confirming previous arrival before fresh preflight", None))
+            arm.confirm_arrival(self.obs, self.arrival_pending, self.stop)
+            self.stop.arrival_checked = True
         updated = autonomy.capture(self.live, self.identity)
         try:
             warning = autonomy.preflight_recheck(self.obs, updated)
@@ -859,7 +864,7 @@ class PiperSession(Session):
                 self._review_close(updated)
         options = {} if self.collision_check else {"collision_check": False}
         settled_miss = False
-        held = None
+        held = pending = None
         try:
             width = self.pickup.held_width if self.pickup.holding and not grip else None
             token = CARRIED_WIDTH.set(width)
@@ -892,6 +897,14 @@ class PiperSession(Session):
                 raise
             held = exc
             final = held.actual
+        except arm.ArrivalPending as exc:
+            if (grip or self.pickup.holding or self.pickup.stages
+                    or self.pickup.result == "check_release"):
+                raise
+            self.arrival_pending = exc.actual.copy()
+            final = exc.actual
+            settled_miss = True
+            pending = exc
         except arm.SettledTCPMiss as exc:
             if grip:
                 raise
@@ -907,7 +920,12 @@ class PiperSession(Session):
             motion_log.pictures(self.obs.scene, "after")
             arm.verify_opening(route[0, 6], route[-1, 6], actual[6])
         reference = held.reference if held else route[-1]
-        arm.check_pose(actual, reference, phase="Observed endpoint")
+        if pending is not None:
+            arm.check_pose(actual, reference, phase="Pending arrival",
+                           joint_limit=arm.REVIEW_RAD, grip_limit=.0001)
+            path.verify_tcp(actual, reference, reobserve=True)
+        else:
+            arm.check_pose(actual, reference, phase="Observed endpoint")
         if not grip:
             delta = path.tcp(actual)[:3, 3] - path.tcp(route[-1])[:3, 3]
             motion_log.record("endpoint", actual=actual, target=route[-1], tcp_delta_mm=delta*1000)
@@ -924,6 +942,9 @@ class PiperSession(Session):
         if sum(np.max(abs(actual-q)) < .0005 for q in self.recent) >= 2:
             raise RuntimeError("Repeated pose or oscillation")
         self.recent.append(actual)
+        if pending is not None:
+            self.checked_option = self.waypoint_route = self.preview_route = None
+            self._unverified_endpoint(pending)
         if held:
             path.verify_tcp(actual, reference, intermediate=True)
             if (held.next_knot is not None and not self.retimed and not self.refresh_reason
@@ -962,6 +983,8 @@ class PiperSession(Session):
             return
         if not grip:
             self.endpoint_misses = 0
+            self.arrival_pending = None
+            self.stop.arrival_checked = False
         self.count += 1
         self.rejected_turns = 0
         self.vision.look("all")

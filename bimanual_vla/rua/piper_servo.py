@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 from bimanual_vla.deployment.hardware_safety import query_limits
-from bimanual_vla.deployment.piper_execution import MoveJCommand, dwell, jaw_units, publish_move_j, stationary
+from bimanual_vla.deployment.piper_execution import MoveJCommand, dwell, jaw_units, low_speed, publish_move_j
 from . import motion_log
 
 
@@ -21,23 +21,29 @@ def publish_right(driver, joints, opening, speed_pct, guard, reader=None):
                           expect=expect if reader is not None else None)
 
 
+def motors_quiet(speeds):
+    return speeds is not None and len(speeds) == 6 and all(abs(v) < .01 for v in speeds)
+
+
 class EndpointDwell:
     """Read-only MOVE_J counterpart of the VLA native hold check."""
 
     def __init__(self):
         self.previous = None
-        self.since = None
+        self.since = self.still_since = None
+        self.still = False
 
-    def update(self, stamp, actual, tcp, status):
+    def update(self, stamp, actual, tcp, status, speeds=None):
         stable = False
         if self.previous is not None:
             at, joints, pose = self.previous
             dt = stamp - at
-            stable = 0 < dt <= .05 and stationary(
+            stable = 0 < dt <= .05 and low_speed(
                 dt, actual[:6] - joints, tcp[:3, 3] - pose[:3, 3],
-                tcp[:3, :3] @ pose[:3, :3].T, status)
+                tcp[:3, :3] @ pose[:3, :3].T)
         self.previous = stamp, actual[:6].copy(), tcp.copy()
-        self.since, ready = dwell(self.since, stamp, stable, .2)
+        self.still_since, self.still = dwell(self.still_since, stamp, stable and motors_quiet(speeds), .2)
+        self.since, ready = dwell(self.since, stamp, stable and status == 0, .2)
         return ready
 
 

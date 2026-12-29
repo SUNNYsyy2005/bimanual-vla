@@ -27,6 +27,6 @@ def mock_motion_feedback(monkeypatch):
             reader.command_time = reader.joint_time + .001
 
     reader = SimpleNamespace(read=frames, expect=Mock(side_effect=expect),
-                             joint_time=1., command_time=None)
+                             joint_time=1., command_time=None, motor_speeds=lambda: (0.,)*6)
     monkeypatch.setattr(arm, "MotionFeedback", lambda name: nullcontext(reader))
     return reader
