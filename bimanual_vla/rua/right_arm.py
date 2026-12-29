@@ -1,5 +1,6 @@
 """Single-use right Piper plans. Only execute() opens the SDK command port."""
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -61,6 +62,24 @@ def binding():
 
 def tx_count(name):
     return int((Path("/sys/class/net") / name / "statistics/tx_packets").read_text())
+
+
+@contextmanager
+def idle_feedback(obs):
+    """One receive-only socket for a model wait. No SDK or command echoes."""
+    name = obs.binding[1]
+
+    def verify_identity():
+        if binding() != obs.binding or tx_count(name) != obs.tx:
+            raise RuntimeError("CAN binding or activity changed during inference")
+
+    verify_identity()
+    with MotionFeedback(name) as reader:
+        def read():
+            return _decode(reader.read())
+
+        yield read
+    verify_identity()
 
 
 def feedback(name):

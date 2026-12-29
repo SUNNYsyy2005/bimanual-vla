@@ -38,7 +38,9 @@ def reply(code=None, status="completed"):
 @pytest.fixture
 def sim(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    from contextlib import nullcontext
     state = SimpleNamespace(q=Q, stop=autonomy.RunGuard(), notify=Mock(), replies=Mock())
+    monkeypatch.setattr(arm, "idle_feedback", lambda obs: nullcontext(lambda: np.array(state.q)))
     def capture(*a):
         return arm.Observation(ID, time.monotonic(), state.q, 1, scene())
 
@@ -2574,3 +2576,141 @@ def test_snapshot_drift_before_goto(sim, monkeypatch, case):
     with pytest.raises(RuntimeError, match=reason):
         sim.run()
     sim.execute.assert_not_called()
+
+@pytest.mark.parametrize("case", ["gradual", "jump", "returned", "large", "jaw", "expired", "fault"])
+def test_inference_wait_reobserves_before_using_model_reply(sim, monkeypatch, case):
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    sim.q = J4_SETTLED
+    started, observed = threading.Event(), threading.Event()
+    owner = threading.get_ident()
+    samples = []
+    reader_open = False
+    offsets = {"jump": [0., .005, .005], "returned": [.002, .004, .002, 0.],
+               "large": [.002, .004, .006, .008], "jaw": [0., .0007],
+               "expired": [0., 0.], "fault": [0.]}.get(case, [.001, .002, .003, .004, .005])
+    offsets = list(offsets)
+
+    @contextmanager
+    def reader(obs):
+        nonlocal reader_open
+        assert not reader_open
+        reader_open = True
+
+        def read():
+            assert threading.get_ident() == owner
+            if started.is_set() and offsets:
+                q = np.array(J4_SETTLED)
+                if case == "jaw":
+                    q[6] += offsets.pop(0)
+                else:
+                    q[3] -= offsets.pop(0)
+                sim.q = tuple(q)
+                samples.append(sim.q)
+                if not offsets:
+                    observed.set()
+                    if case == "fault":
+                        raise RuntimeError("Lost CAN during inference")
+            return np.array(sim.q)
+
+        try:
+            yield read
+        finally:
+            reader_open = False
+
+    def dashboard(*args):
+        assert threading.get_ident() != owner
+        if not started.is_set():
+            started.set()
+            assert observed.wait(2)
+            return reply("robot.gripper('right',.7)")
+        if sim.replies.call_count == 2:
+            assert "discarded" in str(args[2]["messages"]).lower()
+            return reply("robot.goto('right',by=[0,0,.004])")
+        return reply(status="stuck")
+
+    def verify(obs):
+        return np.array(sim.q)
+
+    monkeypatch.setattr(arm, "verify", verify)
+    monkeypatch.setattr(arm, "idle_feedback", reader)
+    if case == "expired":
+        original = autonomy.capture
+        def capture(*args):
+            from dataclasses import replace
+            obs = original(*args)
+            return obs if started.is_set() else replace(obs, taken=obs.taken-31)
+        monkeypatch.setattr(autonomy, "capture", capture)
+
+    send = sim.execute.side_effect
+    def guarded_send(*args, **kwargs):
+        assert not reader_open
+        return send(*args, **kwargs)
+    sim.execute.side_effect = guarded_send
+    sim.replies.side_effect = dashboard
+    if case in ("gradual", "expired"):
+        assert "1 verified" in sim.run()
+        sim.execute.assert_called_once()
+        route = sim.execute.call_args.args[1]
+        np.testing.assert_allclose(route[0], samples[-1])
+        assert np.all(route[:, 6] == J4_SETTLED[6])
+    else:
+        reason = {"jump": "Abrupt", "returned": "reversed", "large": "Snapshot recovery",
+                  "jaw": "gripper tracking", "fault": "Lost CAN"}[case]
+        with pytest.raises(RuntimeError, match=reason):
+            sim.run()
+        sim.execute.assert_not_called()
+    assert not reader_open
+    rows = [json.loads(line) for line in Path(sim.stop.motion_log).read_text().splitlines()]
+    assert any(r["stage"] == "inference_wait" for r in rows)
+    if case == "large":
+        assert sum(r["stage"] == "snapshot_resample" for r in rows) == 3
+
+
+def test_inference_stop_does_not_wait_for_http(sim):
+    blocked, release, ended = threading.Event(), threading.Event(), threading.Event()
+    def request(*args):
+        blocked.set()
+        release.wait(5)
+        ended.set()
+        return reply("robot.gripper('right',.5)")
+    sim.replies.side_effect = request
+    def stop():
+        if blocked.wait(3):
+            sim.stop.set()
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    try:
+        with pytest.raises(RuntimeError, match="stop"):
+            sim.run()
+        assert blocked.is_set() and not ended.is_set()
+    finally:
+        release.set()
+        stopper.join()
+    assert ended.wait(1)
+    sim.execute.assert_not_called()
+
+def test_inference_receiver_never_writes_and_checks_tx_on_exit(monkeypatch):
+    obs = arm.Observation(ID, time.monotonic(), Q, 1)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", Mock(side_effect=[1, 2]))
+    monkeypatch.setattr(arm, "feedback", lambda _: np.array(Q))
+    monkeypatch.setattr(arm, "connect_piper", Mock(side_effect=AssertionError("opened driver")))
+    reader = mock_motion_feedback(monkeypatch)
+    with pytest.raises(RuntimeError, match="CAN binding or activity changed"):
+        with arm.idle_feedback(obs) as read:
+            np.testing.assert_allclose(read(), Q, atol=.00002)
+    arm.connect_piper.assert_not_called()
+    reader.expect.assert_not_called()
+
+
+def test_inference_history_keeps_reversal_even_after_return_to_peak():
+    trace = official.inference_watch.WaitTrace(arm.Observation(ID, time.monotonic(), Q, 1))
+    for offset in (.002, .004, .002, .004):
+        q = np.array(Q)
+        q[3] += offset
+        trace.add(q)
+    assert trace.shifted
+    with pytest.raises(RuntimeError, match="reversed"):
+        trace.check_history()

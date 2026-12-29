@@ -737,18 +737,57 @@ class PiperSession(Session):
             self.refresh_reason = issue + ". No jaw command. Inspect fresh views and reposition."
             raise CallFailed("NotExecuted", self.refresh_reason)
 
-    def _refresh_drift(self, updated, drift):
+    def _can_replan_drift(self, updated):
+        empty_start = (self.pickup.result == "idle" and self.last_jaw_direction == 0
+                       and self.obs.q[6] <= .001 and updated.q[6] <= .001)
+        released = self.pickup.result == "released" and self.pickup.holding is False
+        return (not self.endpoint_misses and not self.pickup.holding and not self.pickup.stages
+                and (empty_start or released))
+
+    def refresh_after_inference(self, trace):
+        """Do not run any part of a reply computed during a drift or on expired views."""
+        if trace.obs is not self.obs:
+            raise RuntimeError("Inference observation changed")
+        expired = time.monotonic() - self.obs.taken > arm.MAX_AGE
+        if not trace.shifted and not expired:
+            return False
+        self.stop.check()
+        self.notify(("Discarded stale model response · checking joints and both cameras", None))
+        updated = autonomy.capture(self.live, self.identity)
+        try:
+            arm.check_pose(np.asarray(updated.q), self.obs.q)
+        except arm.SnapshotDrift as drift:
+            self._refresh_drift(updated, drift, history=trace)
+        else:
+            if trace.shifted:
+                # Even a return to the old pose cannot clear a transient excursion.
+                self._refresh_drift(updated, arm.SnapshotDrift("Inference feedback changed", trace.last),
+                                    history=trace)
+            else:
+                if updated.binding != self.obs.binding or updated.tx != self.obs.tx:
+                    raise RuntimeError("CAN changed during inference")
+                arm.verify(updated)
+                stable = self._stable_scene(updated, "Model observation expired")
+                self.refresh_reason = "Model observation expired. Previous reply discarded."
+                self._install_observation(stable, looking=True)
+        self.rejected_preview = ""
+        self.checked_option = None
+        return True
+
+    def _refresh_drift(self, updated, drift, *, history=None):
         motion_log.record("snapshot_drift", actual=drift.actual, expected=self.obs.q,
                           observed=updated.q, age_s=updated.taken-self.obs.taken)
-        arm.check_pose(drift.actual, self.obs.q, phase="Snapshot recovery", joint_limit=.006,
-                       grip_limit=.0001)
-        arm.check_limits(self.obs.q, path.joint_limits(), phase="Previous snapshot")
-        if self.snapshot_replanned:
-            raise RuntimeError(f"Repeated snapshot drift before verified goto. {drift}") from drift
-        self.snapshot_replanned = True
         self.notify((f"No motion · checking fresh feedback and views. {drift}", None))
         stable, warning = autonomy.stable_after_drift(
             self.obs, updated, drift, self.live, self.identity, self.stop)
+        if history is not None:
+            history.check_history()
+        arm.check_limits(self.obs.q, path.joint_limits(), phase="Previous snapshot")
+        if not self._can_replan_drift(updated):
+            raise drift
+        if self.snapshot_replanned:
+            raise RuntimeError(f"Repeated snapshot drift before verified goto. {drift}") from drift
+        self.snapshot_replanned = True
         arm.planning.check_route([np.asarray(stable.q)], None, self.stop.check)
         self.memory = PoseMemory(grip_goal=self.memory.grip_goal)
         self.approach = self.checked_option = None
@@ -758,7 +797,8 @@ class PiperSession(Session):
         arm.check_pose(arm.verify(stable), stable.q, phase="Refreshed snapshot",
                        joint_limit=.0003, grip_limit=.0001)
         motion_log.record("snapshot_replan", actual=stable.q, seq=self.seq)
-        raise CallFailed("NotExecuted", self.last_feedback) from drift
+        if history is None:
+            raise CallFailed("NotExecuted", self.last_feedback) from drift
 
     def execute(self, route, gentle, *, waypoint=False, intermediate=False, allow_refresh=False):
         self.stop.check()
@@ -766,13 +806,7 @@ class PiperSession(Session):
         try:
             warning = autonomy.preflight_recheck(self.obs, updated)
         except arm.SnapshotDrift as drift:
-            # Before the first jaw action the hand has no holding sensor. Only
-            # consider a near-closed start, or an independently verified release.
-            empty_start = (self.pickup.result == "idle" and self.last_jaw_direction == 0
-                           and self.obs.q[6] <= .001 and updated.q[6] <= .001)
-            released = self.pickup.result == "released" and self.pickup.holding is False
-            if (not allow_refresh or self.moved or self.endpoint_misses or self.refresh_reason
-                    or self.pickup.holding or self.pickup.stages or not (empty_start or released)):
+            if not allow_refresh or self.moved or self.refresh_reason:
                 raise
             self._refresh_drift(updated, drift)
         except (autonomy.SceneChanged, arm.SnapshotExpired) as exc:

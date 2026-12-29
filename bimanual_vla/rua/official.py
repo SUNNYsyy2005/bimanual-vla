@@ -9,7 +9,7 @@ from rua_harness.runtime.conversation import Conversation
 from rua_harness.runtime.episode import Episode, Settings
 from rua_harness.runtime.llm import Reply
 
-from . import autonomy, client, piper_tools
+from . import autonomy, client, inference_watch, piper_tools
 from .piper_session import MASK_USAGE, PiperSession, SYSTEM
 
 
@@ -29,8 +29,9 @@ def model_window(messages):
 
 
 class Dashboard:
-    def __init__(self, session):
+    def __init__(self, session, refreshed_prompt):
         self.session = session
+        self.refreshed_prompt = refreshed_prompt
         self.proposal = None
 
     def settings(self):
@@ -39,7 +40,7 @@ class Dashboard:
     def close(self):
         pass
 
-    def ask(self, messages, tools, *, deadline, stop):
+    def ask(self, messages, tools, *, deadline, stop, refreshed=False):
         s = self.session
         s.stop.check()
         url, token, model, _ = s.args
@@ -80,7 +81,14 @@ class Dashboard:
             s.stop.check()
             if stop() or time.monotonic() >= deadline:
                 raise RuntimeError("Late reply discarded")
-            msg = client._reply(url, token, payload, True)
+            msg, trace = inference_watch.request(
+                s.obs, s.stop, deadline, stop, url, token, payload, s.notify)
+            s.moved = False
+            if s.refresh_after_inference(trace):
+                self.proposal = None
+                if refreshed or len(tools) == 1:
+                    raise RuntimeError("Stale inference discarded. Cannot confirm current task state.")
+                return self.ask(self.refreshed_prompt(), tools, deadline=deadline, stop=stop, refreshed=True)
             s.stop.check()
             if stop() or time.monotonic() >= deadline:
                 raise RuntimeError("Late reply discarded")
@@ -93,7 +101,6 @@ class Dashboard:
                 # The malformed reply never enters the worker or the history.
                 payload = dict(payload, messages=[*window, {"role": "user", "content":
                     "Invalid tool format. Nothing executed. Return one valid python or finish tool call."}])
-        s.moved = False
         return Reply(str(msg.get("content") or ""), calls, "tool_calls" if calls else "stop", {})
 
     @staticmethod
@@ -137,7 +144,7 @@ class PiperEpisode(Episode):
     def _setup(self):
         session, cfg = self.session, self.s
         session.open(cfg, self.rec, self._attach)
-        self.gateway = Dashboard(session)
+        self.gateway = Dashboard(session, self._refreshed_prompt)
         self.tools = session.tools()
         self.conv = Conversation(SYSTEM, images_max=cfg.images_max, images_low=cfg.images_low,
                                  bytes_max=cfg.images_bytes_max, quality=cfg.jpeg_quality)
@@ -158,6 +165,18 @@ class PiperEpisode(Episode):
                               for name, img in session.start_pictures()])
         self.deadline = session.stop.deadline
         self.t_agent = time.monotonic()
+
+    def _refreshed_prompt(self):
+        # Keep picture numbering and records, discard stale model instructions.
+        session = self.session
+        self.conv.messages[1:] = []
+        text, self.used = session.card(self.s)
+        self.conv.user(text + "\n" + session.refresh_reason +
+                       " Replan from this frame. Do not reuse stale masks, coordinates or deltas.",
+                       [self._keep(self.conv.picture(img, name, kind=name))
+                        for name, img in session.start_pictures()])
+        self.conv.trim()
+        return self.conv.wire()
 
     def _cell(self, code):
         session = self.session

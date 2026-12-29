@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from . import client, episode, rgbd, right_arm as arm, segmentation
+from . import client, episode, motion_log, rgbd, right_arm as arm, segmentation
 
 MAX_STEPS = 256
 MAX_SECONDS = 1200
@@ -131,8 +131,8 @@ def stable_after_drift(old, first, drift, live, identity, stop):
             batch.append(np.asarray(current.after_capture))
         samples.extend(batch)
         for q in batch:
-            arm.check_pose(q, old.q, phase="Snapshot recovery", joint_limit=.006, grip_limit=.0001)
             arm.check_limits(q, arm.NOMINAL_JOINT_LIMITS_RAD, phase="Snapshot recovery")
+        motion_log.record("snapshot_resample", sample=i+1, actual=current.q, reference=old.q)
         if np.any(np.ptp(samples, axis=0) > np.array([.0003]*6 + [.0001])):
             raise RuntimeError("Unstable joint or jaw feedback during snapshot recovery")
         warnings.add(compare_views(previous, current))
@@ -140,6 +140,9 @@ def stable_after_drift(old, first, drift, live, identity, stop):
             warnings.add(compare_views(first, current))
         previous = current
     stop.check()
+    # The old-to-new delta restricts automatic continuation, never acquisition.
+    for q in samples:
+        arm.check_pose(q, old.q, phase="Snapshot recovery", joint_limit=.006, grip_limit=.0001)
     return current, "".join(sorted(warnings))
 
 
