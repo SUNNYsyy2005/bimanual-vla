@@ -1,7 +1,7 @@
 """Single-use right Piper plans. Only execute() opens the SDK command port."""
 from collections import deque
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -15,7 +15,7 @@ from scipy.spatial.transform import Rotation
 from bimanual_vla.collection.can_identity import resolve_can_selector
 from bimanual_vla.collection.home import competing_controller_processes
 from bimanual_vla.collection.output import require_can_interface_up
-from bimanual_vla.deployment.client import PiperContinuousIK, RAD_FACTOR, GRIPPER_FACTOR, connect_piper
+from bimanual_vla.deployment.client import PiperContinuousIK, RAD_FACTOR, GRIPPER_FACTOR, connect_piper as _connect_piper
 from .piper_limits import GRIPPER_MAX_M, check_limits, check_reference, check_inward, outside_limits
 from bimanual_vla.deployment.execution_defaults import DEFAULT_INFERENCE_SPEED_PCT
 from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD, effective_speed
@@ -50,6 +50,22 @@ class Plan:
     kind: str
     target: tuple
     summary: str
+
+
+def connect_piper(selector):
+    """Make SDK transmissions visible to the separate RUA echo monitor."""
+    driver = _connect_piper(selector)
+    try:
+        # piper_sdk 0.7.0a1 disables local loopback on its SocketCAN sender.
+        # Leave CAN_RAW_RECV_OWN_MSGS off. Only other sockets need echoes.
+        sender = driver.GetCanBus().send_bus.socket
+        sender.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_LOOPBACK, 1)
+        if sender.getsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_LOOPBACK) != 1:
+            raise RuntimeError("Cannot verify local Piper CAN loopback")
+        return driver
+    except BaseException:
+        driver.DisconnectPort()
+        raise
 
 
 def binding():
@@ -612,18 +628,24 @@ def _stream(step, arm, stop, *, collision_check=True):
             f"opening {final[6]*1000:.2f} mm. Reobserve before assuming task success.")
 
 
+_REVIEWED_START = ContextVar("manual_boundary_start", default=None)
+
+
 def recover_zero(obs, live, stop, *, collision_check, manual=False):
     """One low-speed boundary target. Never serialize an illegal ramp prefix."""
     from . import piper_path
     route = piper_path.zero_route(obs.q, stop.check)
-    confirm_arrival(obs, route[0], stop, recovery=True, manual=manual)
+    review = confirm_arrival(obs, route[0], stop, recovery=True, manual=manual,
+                             boundary=route[1] if manual and collision_check else None)
     stop.check()
     motion_log.record("zero_recovery", actual=route[0], target=route[1], depth=collision_check)
+    proof = _REVIEWED_START.set(review if isinstance(review, _ReturnStartReview) else None)
     token = piper_path.ZERO_RECOVERY.set(True)
     try:
         final = execute_route(obs, route, live, stop, gentle=True, collision_check=collision_check)
     finally:
         piper_path.ZERO_RECOVERY.reset(token)
+        _REVIEWED_START.reset(proof)
     check_limits(final, piper_path.joint_limits(), phase="Limit recovery feedback")
     check_pose(final, route[1], phase="Limit recovery", joint_limit=.0003, grip_limit=.0001)
     motion_log.record("zero_recovered", actual=final)
@@ -820,12 +842,46 @@ class _ReturnStartReview:
         self.samples = 0
         self.peak = np.zeros(6, dtype=int)
         self.reason = "no complete motor sample"
+        self.pending_since = None
+        self.anchor = None
+        self.loaded = False
+        self.used = False
 
-    def update(self, reader, frames, actual, status, dwell):
+    # Measured passive envelope at the supervised right-arm startup posture.
+    # This is a veto for a change in load, not a contact detector or motor rating.
+    def matches_start(self, obs, actual, sample):
+        if (obs.binding[0] != "serial:003C00365246570620323934" or not sample
+                or not 0 <= actual[6] <= .001):
+            return False
+        nominal = np.array([-86924, -124, 293, -4266, 20212, 5466])
+        if np.max(abs(actual[:6] * RAD_FACTOR - nominal)) > 300:
+            return False
+        _, speeds, currents, positions = zip(*sample)
+        baseline = np.array([-184, 607, -1226, -112, -1490, -74])
+        return (not any(speeds) and np.max(abs(currents - baseline)) <= 100
+                and np.max(abs(np.asarray(positions) - actual[:6]*1000)) <= 15)
+
+    def pending_ready(self, obs, boundary, stamp):
+        return (boundary is not None and self.stationary and self.pending_since is not None
+                and stamp - self.pending_since >= .75 and not self.loaded
+                and np.max(abs(boundary[:6]-np.asarray(obs.q)[:6])) <= math.radians(.3)
+                and boundary[6] == obs.q[6])
+
+    def consume(self, obs, actual, reader, command):
+        if self.used or self.obs is not obs or time.monotonic() - self.completed > 2.:
+            raise RuntimeError("Manual recovery review expired or already consumed")
+        self.used = True
+        if (not np.array_equal(command, self.boundary)
+                or not self.matches_start(obs, actual, reader.startup_sample())):
+            raise RuntimeError("Manual recovery load or boundary changed before dispatch")
+        motion_log.record("manual_boundary_dispatch", target=command, speed_pct=SPEED_PERCENT)
+
+    def update(self, reader, frames, actual, status, dwell, obs):
         if status not in (0, 1):
             raise RuntimeError(f"Invalid manual return motion status {status}")
         sample = reader.startup_sample()
         if sample is None:
+            self.pending_since = None
             self.reason = "missing or stale motor current feedback"
             self.since = self.last = None
             self.stationary = False
@@ -835,6 +891,14 @@ class _ReturnStartReview:
             raise RuntimeError("Repeated motor sample during manual return review")
         if any(abs(current) >= 32767 for current in currents):
             raise RuntimeError("Invalid or saturated motor current during manual return review")
+        if self.anchor is None:
+            self.anchor = (tuple(actual), positions)
+        if self.anchor != (tuple(actual), positions) or not self.matches_start(obs, actual, sample):
+            self.loaded = True
+        if status != 1 or not dwell.steady_sample:
+            self.pending_since = None
+        elif self.pending_since is None:
+            self.pending_since = reader.joint_time
         self.last = stamps
         self.samples += 1
         self.peak = np.maximum(self.peak, np.abs(currents))
@@ -868,7 +932,7 @@ class _ReturnStartReview:
                                f"{load}. No recovery command sent.")
 
 
-def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False):
+def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, boundary=None):
     """Do not open the SDK or publish a hold while waiting for arrival."""
     from . import piper_path
     name = obs.binding[1]
@@ -902,7 +966,7 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False):
                 deadline += 1.
                 motion_log.record("recovery_wait", motion_status=status, extra_s=1.)
             if review is not None:
-                review.update(reader, frames, actual, status, dwell)
+                review.update(reader, frames, actual, status, dwell, obs)
                 if not review.stationary:
                     continue
             if arrived and dwell.still:
@@ -913,6 +977,14 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False):
                     review.finish(obs, status, True)
                 return
     if review is not None:
+        if recovery and review.pending_ready(obs, boundary, reader.joint_time):
+            stop.check()
+            review.finish(obs, status, True)
+            review.obs, review.boundary = obs, boundary.copy()
+            review.completed = time.monotonic()
+            motion_log.record("manual_boundary_review", firmware_arrived=False, actual=actual,
+                              target=boundary, peak_ma=review.peak)
+            return review
         review.finish(obs, status, False)
     phase = "Before limit recovery" if recovery else "Arrival review"
     raise RuntimeError(f"{phase}: Firmware arrival not confirmed "
@@ -1028,12 +1100,15 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             while not done.is_set():
                 started = time.monotonic()
                 phase = ("capture", started)
-                views = live.fresh()
+                if completed and isinstance(live, rgbd.Stream):
+                    views = live.fresh(previous_pair=last_pair)
+                else:
+                    views = live.fresh()
+                last_pair = max(f.timestamp_s for f in views.frames.values())
                 received = time.monotonic()
                 phase = ("cloud", received)
                 if done.is_set():
                     return
-                rgbd.check_depth(views)
                 stamp = min(f.timestamp_s for f in views.frames.values())
                 if not segment_started <= stamp <= received or (completed and stamp <= completed[0]):
                     raise RuntimeError("Expected new depth for this segment")
@@ -1042,15 +1117,28 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     initial = feedback(name)
                     check_origin(initial, start, "Depth start", tx=origin_tx)
                     history.append((time.monotonic(), initial.copy()))
+                elif len(history) == 1:
+                    # The second pair can precede the sender's first CAN read.
+                    # Await that sample, retaining the original skew bound.
+                    until = time.monotonic() + .060
+                    while len(history) == 1 and time.monotonic() < until:
+                        if done.wait(.002):
+                            return
                 recent = tuple(history)
                 actual = recent[-1][1]
                 aligned = nearest_pose(recent, views.frames["Right wrist"].timestamp_s)
                 views.bind_wrist(obs.binding, eef(aligned))
-                # The next segment gets its own frames after endpoint verification.
-                cloud = scene_cloud(views)
-                built = time.monotonic()
-                phase = ("path", built)
-                planning.check_route([actual, path[-1]], cloud, stop.check)
+                worker = getattr(stop, "return_monitor", None)
+                if worker is not None:
+                    built = time.monotonic()
+                    phase = ("depth worker", built)
+                    worker(views, actual, path[-1])
+                else:
+                    rgbd.check_depth(views)
+                    cloud = scene_cloud(views)
+                    built = time.monotonic()
+                    phase = ("path", built)
+                    planning.check_route([actual, path[-1]], cloud, stop.check)
                 # Publish one consistent record only after the path passes.
                 # Freshness uses the older camera exposure, never completion time.
                 completed = (stamp, received-started, built-received, time.monotonic()-built)
@@ -1085,8 +1173,15 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                           depth=completed, target=planned)
         receiver = MotionFeedback(name)
         receiver.monitor_motors = not grip
+        proof = _REVIEWED_START.get()
+        if proof is not None:
+            if not (zero_recovery and collision_check and len(commands) == 1 and not grip):
+                raise RuntimeError("Invalid manual boundary dispatch")
+            receiver.review_start = True
         with receiver as reader:
-            reader.read()  # Prime both feedback rates before starting the clock.
+            primed = reader.read()  # Prime both feedback rates before starting the clock.
+            if collision_check:
+                history.append((time.monotonic(), _decode(primed)))
             last = start
             period = .02 if grip else 1 / config.hz
             clock = piper_servo.ServoClock(period, time.monotonic)
@@ -1132,7 +1227,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             raise RuntimeError("Limit recovery origin changed before first send")
                         if zero_recovery or (getattr(stop, "arrival_checked", False) is True and first):
                             speeds = reader.motor_speeds()
-                            if frames[0x2A1][4] != 0 or not piper_servo.motors_quiet(speeds):
+                            if proof is not None:
+                                proof.consume(obs, actual, reader, command)
+                            valid = frames[0x2A1][4] == 0 or (proof is not None and frames[0x2A1][4] == 1)
+                            if not valid or not piper_servo.motors_quiet(speeds):
                                 raise RuntimeError("Lost arrival or low-speed evidence before first send")
                     elif grip:
                         _check_jaw_tracking(actual, last, frames, start[6], planned[6], motion_phase)
@@ -1388,6 +1486,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         issue += " " + _jaw_feedback(frames, start[6], planned[6], final[6])
                     raise RuntimeError(issue)
         guard()
+        if watcher is not None and getattr(stop, "return_monitor", None) is not None:
+            done.set()
+            watcher.join()
+            guard()
         motion_log.record("settled", actual=final, target=planned, samples=sample,
                           elapsed_s=time.monotonic()-segment_started, depth=completed)
         if hold:

@@ -156,3 +156,11 @@ def test_partial_firmware_retry_uses_independent_batches(second):
         assert sock.call_count == 2
     for bus in buses:
         bus.sendall.assert_called_once_with(api._FRAME.pack(0x4AF, 8, b"\x01"))
+
+
+def test_mixed_stride_firmware_replies():
+    prefix, tail = bytes(4) + b"S-V1", b".9-12610"
+    assert api.parse_firmware_frames([prefix, tail, prefix, bytes(8), tail]) == "S-V1.9-1"
+    assert api.parse_firmware_frames([prefix, bytes(8), tail, prefix, tail]) == "S-V1.9-1"
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        api.parse_firmware_frames([prefix, tail, prefix, bytes(8), b".8-72610"])

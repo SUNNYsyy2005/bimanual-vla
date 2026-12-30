@@ -30,6 +30,21 @@ def parse_firmware_frames(frames):
         candidates.update(*streams)
         if all(streams) and sum(map(len, streams)) == markers:
             complete = True
+        # Each physical reply can independently advance by one or two
+        # frames. A duplicated prefix must not reuse a single suffix.
+        starts = [i for i, part in enumerate(frames) if re.search(rb"S-V[0-9]$", part)]
+        if len(starts) == markers:
+            used = set()
+            for i in starts:
+                for j in (i + 1, i + 2):
+                    if j >= len(frames) or j in used:
+                        continue
+                    value = frames[i][-4:] + frames[j][:4]
+                    if _VERSION.fullmatch(value):
+                        candidates.add(value)
+                        used.add(j)
+                        break
+            complete = len(used) == markers
     if len(candidates) > 1:
         raise RuntimeError("Conflicting Piper firmware versions")
     version = next(iter(candidates)).decode("ascii") if candidates else None

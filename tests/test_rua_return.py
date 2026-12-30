@@ -25,6 +25,8 @@ def test_saved_home_binding(tmp_path):
 
 @pytest.mark.parametrize("case", ["normal", "no depth", "stop", "miss", "busy", "wrong arm"])
 def test_return_sequence(case, monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    monkeypatch.setattr(home, "monitor", lambda limits, guard: nullcontext(Mock()))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(home.EpisodeWriter, "_read_limits", lambda *args: home.arm.NOMINAL_JOINT_LIMITS_RAD.copy())
     monkeypatch.setattr(home.arm, "binding", lambda: ID)
@@ -285,3 +287,115 @@ def test_return_command_cache_only_vetoes(stamp):
         with pytest.raises(RuntimeError, match="control traffic|Invalid MOVE_J"):
             home._check_command_cache(driver, 100.)
     driver.JointCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ok", "no_depth", "load", "drift", "foreign", "stale", "changed"])
+def test_manual_boundary_proof(monkeypatch, case):
+    from tests.rua_fakes import mock_motion_feedback
+    from types import SimpleNamespace
+    arm = home.arm
+    identity = ("serial:003C00365246570620323934" if case != "foreign" else "foreign", "can0", 3)
+    reader = mock_motion_feedback(monkeypatch)
+    monkeypatch.setattr(arm, "binding", lambda: identity)
+    monkeypatch.setattr(arm, "tx_count", lambda _: 1)
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: False)
+    monkeypatch.setattr(arm, "feedback", lambda _: START)
+    monkeypatch.setattr(arm, "time", SimpleNamespace(monotonic=lambda: reader.joint_time))
+    original = reader.read
+
+    def frames():
+        data = original()
+        data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    reader.read = frames
+    currents = [-184, 607, -1226, -112, -1490, -74]
+    positions = [-1517, 1, -2, -75, 342, 94]
+    def sample():
+        if case == "drift" and reader.joint_time > 2.:
+            positions[4] = 343
+        if case == "load":
+            currents[2] = -1800
+        return tuple((reader.joint_time, 0, c, p) for c, p in zip(currents, positions))
+    reader.startup_sample = sample
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
+    obs = arm.Observation(identity, 1., START, 1)
+    goal = home.piper_path.zero_route(START, stop.check)[1]
+    if case in ("load", "drift", "foreign", "no_depth"):
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            arm.confirm_arrival(obs, START, stop, recovery=True, manual=True,
+                                boundary=None if case == "no_depth" else goal)
+        return
+    proof = arm.confirm_arrival(obs, START, stop, recovery=True, manual=True, boundary=goal)
+    if case == "changed":
+        currents[3] = 400
+    if case == "stale":
+        reader.joint_time += 3.
+    if case == "ok":
+        proof.consume(obs, START, reader, goal)
+    with pytest.raises(RuntimeError, match="expired|consumed|changed"):
+        proof.consume(obs, START, reader, goal)
+
+
+@pytest.mark.parametrize("enabled", [0, 1])
+def test_rua_sdk_loopback_required(monkeypatch, enabled):
+    arm = home.arm
+    driver = Mock()
+    sender = driver.GetCanBus().send_bus.socket
+    sender.getsockopt.return_value = enabled
+    monkeypatch.setattr(arm, "_connect_piper", lambda _: driver)
+    if enabled:
+        assert arm.connect_piper(ID[0]) is driver
+    else:
+        with pytest.raises(RuntimeError, match="loopback"):
+            arm.connect_piper(ID[0])
+        driver.DisconnectPort.assert_called_once()
+    sender.setsockopt.assert_called_once_with(arm.socket.SOL_CAN_RAW, arm.socket.CAN_RAW_LOOPBACK, 1)
+    driver.JointCtrl.assert_not_called()
+
+
+def test_monitored_return_bounds_each_segment_and_preserves_goal():
+    q = START.copy()
+    q[1:3] = 0
+    route = home._joint_route(q, SAVED, monitored=True)
+    assert np.max(abs(np.diff(route[:, :6], axis=0))) <= .010
+    np.testing.assert_array_equal(route[-1, :6], SAVED[:6])
+    np.testing.assert_array_equal(route[:, 6], q[6])
+
+
+def test_return_depth_pair_gate_retains_startup_delay(monkeypatch):
+    from types import SimpleNamespace
+    from threading import Condition
+    stream = object.__new__(home.rgbd.Stream)
+    stream.cv = Condition()
+    stream.arm = ID[0]
+    stream.matrices = {"Overhead": np.eye(4)}
+    stream.wrist = np.eye(4)
+    monkeypatch.setattr(home.rgbd, "time", SimpleNamespace(monotonic=lambda: 10.))
+    stream._pair = Mock(return_value={name: SimpleNamespace(color_rgb=np.zeros((2, 2, 3), np.uint8))
+                                     for name in ("Overhead", "Right wrist")})
+    stream.fresh()
+    stream._pair.assert_called_with(10.075)
+    stream.fresh(previous_pair=9.8)
+    stream._pair.assert_called_with(10.)
+    stream.fresh(previous_pair=9.98)
+    stream._pair.assert_called_with(10.055)
+
+
+def test_return_depth_worker_rechecks_frames_and_path():
+    pytest.importorskip("pinocchio")
+    from types import SimpleNamespace
+    points = np.zeros((40, 40, 3), dtype=np.float32)
+    points[..., 2] = .85
+    views = SimpleNamespace(
+        frames={k: SimpleNamespace(points_xyz_m=points) for k in home.rgbd.LABELS.values()},
+        matrices={k: np.eye(4) for k in home.rgbd.LABELS.values()})
+    with home.monitor(home.arm.NOMINAL_JOINT_LIMITS_RAD, Mock()) as check:
+        check(views, TARGET, TARGET)
+        points.fill(0)
+        with pytest.raises(RuntimeError, match="insufficient depth"):
+            check(views, TARGET, TARGET)
+    points[..., 2] = .85
+    with home.monitor(home.arm.NOMINAL_JOINT_LIMITS_RAD, Mock()) as check:
+        with pytest.raises(RuntimeError, match="joint limits"):
+            check(views, TARGET, TARGET + [5, 0, 0, 0, 0, 0, 0])

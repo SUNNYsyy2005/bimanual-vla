@@ -200,11 +200,14 @@ class Stream:
             return None
         return {k: self.latest[k] for k in self.ids}
 
-    def fresh(self):
+    def fresh(self, *, previous_pair=None):
         started = time.monotonic()
+        # Skip in-flight frames at startup. During continuous monitoring the
+        # previous computation already consumed part of that interval. Require
+        # both cameras to advance and both receptions to follow this request.
+        since = started + .075 if previous_pair is None else max(started, previous_pair + .075)
         with self.cv:
-            # Skip any frame already in flight when the request arrived.
-            pair = self.cv.wait_for(lambda: self._pair(started + .075), timeout=2)
+            pair = self.cv.wait_for(lambda: self._pair(since), timeout=2)
         if not pair:
             raise RuntimeError("No fresh synchronized RGB-D frames")
         views = Views(pair, self.matrices)

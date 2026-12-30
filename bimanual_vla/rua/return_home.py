@@ -8,6 +8,7 @@ import numpy as np
 
 from . import autonomy, motion_log, piper_path, rgbd, right_arm as arm
 from .piper_servo import EpisodeWriter
+from .return_monitor import monitor
 
 
 def saved_target(path, identity):
@@ -38,10 +39,13 @@ def _observe(identity, stream):
     return obs
 
 
-def _joint_route(current, target):
+def _joint_route(current, target, *, monitored=False):
     span = np.max(abs(target[:6] - current[:6]))
     if span > .003:
-        steps = math.ceil(span / (.9 * arm.MAX_ANGLE))
+        # Short monitored legs bound the number of 1 mrad collision samples
+        # per fresh depth pair. Keep the normal unmonitored trajectory intact.
+        step = min(.010, .9 * arm.MAX_ANGLE) if monitored else .9 * arm.MAX_ANGLE
+        steps = math.ceil(span / step)
         return np.linspace(current, np.r_[target[:6], current[6]], steps + 1)
 
 
@@ -79,6 +83,9 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         connected_at = time.time()
         stop.writer.prepare_limits(stop)
         arm.check_limits(target, piper_path.joint_limits(), phase="Saved home")
+        if collision_check:
+            stop.return_monitor = stack.enter_context(monitor(piper_path.joint_limits(), stop))
+            stack.callback(delattr, stop, "return_monitor")
         stop.check()
         obs = _observe(identity, stream)
         current = np.asarray(obs.q)
@@ -87,7 +94,7 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
             if stop.writer.driver is not None:
                 stop.writer.pool.submit(_check_command_cache, stop.writer.driver, connected_at).result()
             boundary = piper_path.zero_route(current, stop.check)[-1]
-            preview = _joint_route(boundary, target)
+            preview = _joint_route(boundary, target, monitored=collision_check)
             if preview is not None:
                 piper_path.preview(preview, stop.check)
             report("Checking right arm standstill, drive load and previous target before return…")
@@ -96,7 +103,7 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
             obs = _observe(identity, stream)
             arm.verify_recovery(obs, recovered)
             current = np.asarray(obs.q)
-        route = _joint_route(current, target)
+        route = _joint_route(current, target, monitored=collision_check)
         if route is not None:
             report("Returning right arm to saved joints…")
             arm.execute_route(obs, route, stream, stop, gentle=True, collision_check=collision_check)
