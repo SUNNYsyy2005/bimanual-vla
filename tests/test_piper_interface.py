@@ -27,6 +27,8 @@ def test_query_is_only_one_version_frame():
     with patch.object(socket, "socket") as sock:
         sock.return_value.__enter__.return_value = bus
         assert api.probe_firmware("unused") == "S-V1.8-8"
+    bus.setsockopt.assert_called_once_with(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
+                                           struct.pack("=II", 0x4AF, 0xC00007FF))
     bus.sendall.assert_called_once_with(struct.pack("=IB3x8s", 0x4AF, 8, b"\x01"))
 
 

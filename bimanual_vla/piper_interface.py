@@ -34,8 +34,10 @@ def parse_firmware_frames(frames):
 def probe_firmware(can_name):
     """One bounded 0x4AF query on a control connection only."""
     with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
+        # CAN_ERR_FLAG in a Linux filter mask selects error frames.
+        mask = socket.CAN_EFF_FLAG | socket.CAN_RTR_FLAG | socket.CAN_SFF_MASK
         bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                       struct.pack("=II", 0x4AF, 0xFFFFFFFF))
+                       struct.pack("=II", 0x4AF, mask))
         bus.bind((can_name,))
         bus.settimeout(.5)
         bus.sendall(_FRAME.pack(0x4AF, 8, b"\x01"))

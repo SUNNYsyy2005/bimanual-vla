@@ -3579,3 +3579,67 @@ def test_initial_goto_replans_after_zero_recovery(sim, monkeypatch, preview):
         np.testing.assert_array_equal(first[-1, 1:3], [0, 0])
         xyz = piper_path.tcp(START)[:3, 3] + [0, 0, .04]
         np.testing.assert_allclose(piper_path.tcp(second[-1])[:3, 3], xyz, atol=.0005)
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_initial_preopen_after_limit_recovery(sim, monkeypatch, preview):
+    from tests.test_rua_return import START
+    sim.q = tuple(START)
+    monkeypatch.setattr(arm, "confirm_arrival", Mock())
+    sim.replies.side_effect = [reply(f"robot.goto('right', by=[0,0,.04], grip=.5, dry_run={preview})"),
+                               reply(status="stuck")]
+    sim.run(collision_check=False)
+    if preview:
+        sim.execute.assert_not_called()
+        arm.confirm_arrival.assert_not_called()
+        assert "Outside Piper" not in str(sim.replies.call_args_list)
+        return
+    recovery, jaw, move = (call.args[1] for call in sim.execute.call_args_list)
+    np.testing.assert_array_equal(recovery[-1, 1:3], [0, 0])
+    np.testing.assert_array_equal(recovery[:, 6], START[6])
+    np.testing.assert_array_equal(recovery[-1], jaw[0])
+    np.testing.assert_array_equal(jaw[-1], move[0])
+    assert jaw[-1, 6] == pytest.approx(.035)
+    target = piper_path.tcp(START)[:3, 3] + [0, 0, .04]
+    np.testing.assert_allclose(piper_path.tcp(move[-1])[:3, 3], target, atol=.0005)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_startup_wait_requires_actual_firmware_arrival(monkeypatch, pending):
+    from tests.test_rua_return import START
+    reader = mock_motion_feedback(monkeypatch)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", lambda _: 1)
+    monkeypatch.setattr(arm, "feedback", lambda _: START)
+    monkeypatch.setattr(arm, "time", SimpleNamespace(monotonic=lambda: reader.joint_time))
+    original = reader.read
+
+    def frames():
+        data = original()
+        if pending or reader.joint_time < 2.2:
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        return data
+
+    reader.read = frames
+    obs = arm.Observation(ID, 1., START, 1, scene())
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
+    if pending:
+        with pytest.raises(RuntimeError, match="Before limit recovery.*motion_status=1"):
+            arm.confirm_arrival(obs, START, stop, recovery=True)
+        assert 3. <= reader.joint_time < 3.02
+    else:
+        arm.confirm_arrival(obs, START, stop, recovery=True)
+        assert 2.4 <= reader.joint_time < 3.
+    reader.expect.assert_not_called()
+
+
+def test_no_preopen_while_recovery_unconfirmed(sim, monkeypatch):
+    from tests.test_rua_return import START
+    sim.q = tuple(START)
+    confirm = Mock(side_effect=RuntimeError("Firmware arrival not confirmed"))
+    monkeypatch.setattr(arm, "confirm_arrival", confirm)
+    sim.replies.return_value = reply("robot.goto('right', by=[0,0,.04], grip=.5)")
+    with pytest.raises(RuntimeError, match="Firmware arrival not confirmed"):
+        sim.run(collision_check=False)
+    confirm.assert_called_once()
+    sim.execute.assert_not_called()

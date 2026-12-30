@@ -555,19 +555,18 @@ class PiperSession(Session):
                 or type(gentle) is not bool or type(dry_run) is not bool):
             raise ValueError("Use auto, line or swing, separate gripper, no contact override")
         q = self.obs.q
-        free = (ordinary and grip is None and not self.pickup.holding
-                and not self.pickup.stages and self.last_jaw_direction >= 0
-                and self.pickup.result in ("idle", "released"))
-        opening = None
+        empty_move = (ordinary and not self.pickup.holding
+                      and not self.pickup.stages and self.last_jaw_direction >= 0
+                      and self.pickup.result in ("idle", "released"))
+        free = empty_move and grip is None
+        preopen = False
         if grip is not None:
             fraction = 1. if grip == "open" else ops.bounded(grip, 0, 1, "opening")
             width = fraction * arm.GRIPPER_MAX_M
             if width < q[6] - .0001 or self.pickup.holding or self.unverified_motion:
                 raise CallFailed("NotExecuted", "Only pre-opening is supported. Use a separate gripper command.")
-            if width > q[6] + .0001:
-                opening = motion.grip(q, fraction)
-                self.check_route(opening)
-                q = opening[-1]
+            preopen = width > q[6] + .0001
+        # Anchor relative targets before either recovery or pre-opening.
         pose = motion.tcp(q)
         if xyz is not None:
             pose[:3, 3] = motion.vector(xyz)
@@ -576,7 +575,11 @@ class PiperSession(Session):
         want, rotation, orientation_notes = self.memory.resolve(pose[:3, :3], pitch, yaw, roll)
         pose[:3, :3] = rotation
         allow_flip = roll is None and (yaw is not None or pitch is not None)
-        def prepare(origin):
+        def prepare(origin, *, open_first):
+            if open_first:
+                opening = motion.grip(origin, fraction)
+                self.check_route(opening)
+                origin = opening[-1]
             planned = planner.plan_goal(origin, pose, path, self.stop.check, self.check_route,
                                         self.start_q, absolute=by is None, allow_flip=allow_flip)
             for leg in planned:
@@ -586,12 +589,12 @@ class PiperSession(Session):
         prefix = None
         try:
             if arm.outside_limits(q, motion.joint_limits()):
-                if (not free or self.count or self.zero_attempted or not self._can_replan_drift(self.obs)):
+                if (not empty_move or self.count or self.zero_attempted or not self._can_replan_drift(self.obs)):
                     raise ValueError("Joint offset requires an ordinary empty-hand first goto")
                 prefix = motion.zero_route(q, self.stop.check)
                 ops.check_entry(prefix, getattr(self.det, "rims", ()), False)
                 orientation_notes.insert(0, "Separate joint limit recovery required before motion.")
-            legs = prepare(q if prefix is None else prefix[-1])
+            legs = prepare(q if prefix is None else prefix[-1], open_first=preopen)
             result = legs[-1]
             route = result.route
             if len(legs) > 1:
@@ -659,18 +662,22 @@ class PiperSession(Session):
             self._recover_start(prefix)
             # Rebuild from fresh feedback, retaining the original absolute TCP
             # target even for relative requests. Never replay the preview.
-            legs = prepare(self.obs.q)
+            legs = prepare(self.obs.q, open_first=preopen)
             if not np.allclose(legs[-1].goal, result.goal, atol=1e-8, rtol=0):
                 raise RuntimeError("Planned goal changed after limit recovery. Reobserve before motion.")
             result = legs[-1]
             route = result.route
             orientation_notes[0] = "joint limit recovery verified. Replanned from measured joints."
-        if not dry_run and opening is not None:
+        if not dry_run and preopen:
             self.gripper(side, fraction)
             if self.over or self.refresh_reason or self.obs.q[6] < width-arm.JAW_TOLERANCE_M:
                 raise CallFailed("NotExecuted", "Opening changed the observation. Replan remaining motion.")
             # Rebuild from the measured opening. The first preview used a hypothetical jaw.
-            return self.goto(side, xyz, by=by, pitch=pitch, yaw=yaw, roll=roll, path=path, gentle=gentle)
+            legs = prepare(self.obs.q, open_first=False)
+            if not np.allclose(legs[-1].goal, result.goal, atol=1e-8, rtol=0):
+                raise RuntimeError("Planned goal changed after pre-opening. Reobserve before motion.")
+            result = legs[-1]
+            route = result.route
         if not dry_run:
             waypoint = (path == "auto" and not self.unverified_motion
                         and np.array_equal(route, self.waypoint_route)

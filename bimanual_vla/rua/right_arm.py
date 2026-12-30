@@ -616,7 +616,7 @@ def recover_zero(obs, live, stop, *, collision_check):
     """One low-speed boundary target. Never serialize an illegal ramp prefix."""
     from . import piper_path
     route = piper_path.zero_route(obs.q, stop.check)
-    confirm_arrival(obs, route[0], stop)
+    confirm_arrival(obs, route[0], stop, recovery=True)
     stop.check()
     motion_log.record("zero_recovery", actual=route[0], target=route[1], depth=collision_check)
     token = piper_path.ZERO_RECOVERY.set(True)
@@ -810,7 +810,7 @@ class ArrivalPending(RuntimeError):
         self.actual = np.array(actual, copy=True)
 
 
-def confirm_arrival(obs, expected, stop):
+def confirm_arrival(obs, expected, stop, *, recovery=False):
     """Do not open the SDK or publish a hold while waiting for arrival."""
     from . import piper_path
     name = obs.binding[1]
@@ -820,6 +820,8 @@ def confirm_arrival(obs, expected, stop):
     receiver.monitor_motors = True
     dwell = piper_servo.EndpointDwell()
     deadline = time.monotonic() + 1.
+    extended = False
+    status = None
     with receiver as reader:
         while time.monotonic() < deadline:
             if stop.wait(.01):
@@ -833,12 +835,21 @@ def confirm_arrival(obs, expected, stop):
             arrived = dwell.update(reader.joint_time, actual, piper_path.tcp(actual), status, speeds)
             motion_log.record("arrival_check", actual=actual, motion_status=status,
                               motor_rad_s=speeds, still=dwell.still, arrived=arrived)
+            # At startup a previous target may still be pending. Wait once
+            # without transmitting or treating quiet motors as arrival.
+            if recovery and not extended and dwell.still and status == 1:
+                extended = True
+                deadline += 1.
+                motion_log.record("recovery_wait", motion_status=status, extra_s=1.)
             if arrived and dwell.still:
                 stop.check()
                 if binding() != obs.binding or tx_count(name) != obs.tx:
                     raise RuntimeError("CAN changed during arrival recheck")
                 return
-    raise RuntimeError("Firmware arrival not confirmed. No further motion sent.")
+    phase = "Before limit recovery" if recovery else "Arrival review"
+    raise RuntimeError(f"{phase}: Firmware arrival not confirmed "
+                       f"(motion_status={status}, motor quiet={dwell.quiet_ms:.0f} ms). "
+                       "Check controller target and arm status. No further motion sent.")
 
 
 class SettledHold(RuntimeError):
