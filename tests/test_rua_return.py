@@ -49,6 +49,7 @@ def test_return_sequence(case, monkeypatch, tmp_path):
         assert guard is stop and gentle and collision_check == depth
         np.testing.assert_array_equal(route[0], obs.q)
         home.piper_path.check_segments(route)
+        assert home.arm.MANUAL_HOME.get() == (None if route[0, 6] != route[-1, 6] else (ID, tuple(TARGET)))
         routes.append(route)
         if case == "repeat zero" or (case == "zero" and len(routes) == 1):
             raise home.arm.RestoredStart(actual, 1)
@@ -81,6 +82,7 @@ def test_return_sequence(case, monkeypatch, tmp_path):
         assert np.all(routes[0][:, 6] == .031)
         assert np.all(routes[1][:, :6] == TARGET[:6])
         np.testing.assert_allclose(actual, TARGET)
+    assert home.arm.MANUAL_HOME.get() is None
 
 
 # First snapshot in motion-1798594172832573521, in millidegrees.
@@ -458,3 +460,64 @@ def test_home_position_only_never_sends(monkeypatch, tmp_path, status, case):
     arm.execute_route.assert_not_called()
     arm.recover_zero.assert_not_called()
     reader.expect.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["home", "autonomous", "other_arm", "other_target", "moving"])
+def test_only_bound_manual_final_uses_saved_joints(monkeypatch, case):
+    """Recorded endpoint of motion-1798600490493993468, synthetic motor feedback."""
+    import time
+    from types import SimpleNamespace
+    from tests.rua_fakes import mock_motion_feedback
+
+    arm = home.arm
+    reader = mock_motion_feedback(monkeypatch)
+    target = np.array([-1.5299904346466064, .0013089969288557768, -.001117010717280209,
+                       0., .31209975481033325, .007470008917152882, .0010000000474974513])
+    actual = np.r_[np.array([-87643, 22, -109, 0, 17847, 508])/arm.RAD_FACTOR, .0005]
+    goal = np.r_[target[:6], actual[6]]
+    start = goal.copy()
+    start[0] += .004
+    tcp_delta = home.piper_path.tcp(actual)[:3, 3] - home.piper_path.tcp(goal)[:3, 3]
+    assert np.linalg.norm(tcp_delta)*1000 == pytest.approx(.764, abs=.001)
+    assert arm.at_home(actual, target)
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    monkeypatch.setattr(arm, "feedback", lambda _: actual if driver.JointCtrl.called else start)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda _: ID[2])
+    if case == "moving":
+        reader.motor_speeds = lambda: (.02,)*6
+    obs = arm.Observation(ID, time.monotonic(), tuple(start), 1)
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
+    binding = ("other", "can0", 3) if case == "other_arm" else ID
+    if case == "other_target":
+        target[0] += .001
+    token = arm.MANUAL_HOME.set(None if case == "autonomous" else (binding, tuple(target)))
+    try:
+        def send():
+            return arm._send_segment(obs, np.array([start, goal]), driver, None, stop,
+                                     start, [(0, goal)], SimpleNamespace(hz=100), collision_check=False)
+        if case == "home":
+            np.testing.assert_allclose(send(), actual)
+        elif case == "moving":
+            with pytest.raises(RuntimeError, match="unsettled"):
+                send()
+        else:
+            with pytest.raises(arm.SettledTCPMiss, match="0.50 mm"):
+                send()
+    finally:
+        arm.MANUAL_HOME.reset(token)
+    driver.JointCtrl.assert_called_once()
+    driver.GripperCtrl.assert_not_called()
+
+
+def test_motion_limit_diagnostic_keeps_rejection(monkeypatch):
+    arm = home.arm
+    log = Mock()
+    monkeypatch.setattr(arm.motion_log, "record", log)
+    start = np.deg2rad([-87.437, 0, -6.235, -4.212, 24.927, 5.091, 0])
+    last = np.deg2rad([-87.438, 0, -6.216, -4.199, 24.906, 5.077, 0])
+    actual = np.deg2rad([-87.437, -.102, -6.109, -4.212, 25.370, 5.091, 0])
+    with pytest.raises(ValueError, match=r"J2 -0.1020.*Tick 6.*J5.*\+0.443.*-0.021"):
+        arm._check_motion_limits(actual, arm.NOMINAL_JOINT_LIMITS_RAD, False, start, last, 6)
+    assert log.call_args.args == ("motion_limit_stop",)
+    assert log.call_args.kwargs["opposite_joints"] == [5]

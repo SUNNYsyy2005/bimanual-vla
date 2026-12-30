@@ -687,6 +687,15 @@ def _stream(step, arm, stop, *, collision_check=True):
 
 
 _REVIEWED_START = ContextVar("manual_boundary_start", default=None)
+MANUAL_HOME = ContextVar("manual_home", default=None)
+HOME_JOINT_RAD = .003
+HOME_JAW_UM = 500
+
+
+def at_home(q, target):
+    """Saved joint space pose. Compare the float32 opening in integer CAN units."""
+    return (np.max(abs(np.asarray(q)[:6] - target[:6])) <= HOME_JOINT_RAD
+            and abs(jaw_units(q[6]) - jaw_units(target[6])) <= HOME_JAW_UM)
 
 
 def recover_zero(obs, live, stop, *, collision_check, manual=False):
@@ -1142,6 +1151,24 @@ def _check_jaw_tracking(actual, last, frames, start, target, phase):
         raise RuntimeError(f"{exc}. " + _jaw_feedback(frames, start, target, actual[6])) from exc
 
 
+def _check_motion_limits(actual, limits, startup, start, last, tick):
+    try:
+        check_limits(actual, limits, measured=startup, phase="Motion feedback")
+    except ValueError as exc:
+        measured = np.rad2deg(actual[:6] - start[:6])
+        commanded = np.rad2deg(last[:6] - start[:6])
+        opposite = np.flatnonzero(measured * commanded < 0)
+        motion_log.record("motion_limit_stop", tick=tick, actual=actual, reference=last,
+                          start=start, measured_delta_deg=measured, reference_delta_deg=commanded,
+                          opposite_joints=(opposite + 1).tolist())
+        detail = ""
+        if len(opposite):
+            axis = opposite[np.argmax(abs(measured[opposite]))]
+            detail = (f" J{axis+1} change from segment start {measured[axis]:+.3f} deg,"
+                      f" commanded {commanded[axis]:+.3f} deg.")
+        raise ValueError(f"{exc}. Tick {tick}.{detail}") from exc
+
+
 def _review_motion_limit(reader, axis, limits, actual, last, command, tracking, guard, tick):
     """Keep the last command unchanged. The normal sender checks the second clean pose."""
     started = reader.joint_time
@@ -1351,7 +1378,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             frames, actual = _review_motion_limit(
                                 reader, axis, limits, actual, last, command, tracking, guard, tick)
                             clock.after_feedback_wait()
-                    check_limits(actual, limits, measured=startup, phase="Motion feedback")
+                    _check_motion_limits(actual, limits, startup, start, last, tick)
                     check_carry_width(actual)
                     check_inward(actual, previous_actual, "Motion feedback", feedback_limits)
                     previous_actual = actual
@@ -1448,6 +1475,11 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             empty = not grip and CARRIED_WIDTH.get() is None
             pause_review = empty and hold is not None and recovery is None and PAUSE_REVIEW.get()
             final_review = empty and hold is None and not intermediate
+            home = MANUAL_HOME.get()
+            home_endpoint = (home is not None and final_review and not zero_recovery
+                             and home[0] == obs.binding
+                             and np.array_equal(home[1][:6], planned[:6])
+                             and np.array_equal(planned[:6], path[-1][:6]))
             review = final_review or pause_review
             window = piper_servo.MotorWindow() if final_review and not zero_recovery else None
             target_tcp = piper_path.tcp(planned)
@@ -1537,10 +1569,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     check_pose(final, last if hold else path[-1],
                                phase="Pause point" if hold else (
                                    "Intermediate endpoint" if intermediate else "Final endpoint"))
-                    if not hold and not np.array_equal(planned, path[-1]):
+                    if home_endpoint:
+                        # The jaw has its own subsequent route if needed. Check
+                        # the latched opening here, then the saved one in run().
+                        if not at_home(final, planned):
+                            raise RuntimeError("Manual return joint or jaw tolerance not met")
+                    elif not hold and not np.array_equal(planned, path[-1]):
                         check_pose(final, planned, phase="Planned endpoint")
                         piper_path.verify_tcp(final, path[-1], intermediate=intermediate)
-                    piper_path.verify_tcp(final, planned, intermediate=intermediate or hold is not None)
+                    if not home_endpoint:
+                        piper_path.verify_tcp(final, planned, intermediate=intermediate or hold is not None)
                 except piper_path.TCPNearMiss as exc:
                     stable.clear()
                     issue = str(exc)
@@ -1645,6 +1683,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             watcher.join()
             guard()
         motion_log.record("settled", actual=final, target=planned, samples=sample,
+                          home_endpoint=home_endpoint, tcp_error_mm=tcp_mm,
                           elapsed_s=time.monotonic()-segment_started, depth=completed)
         if hold:
             motion_log.record("pause_verified", startup=recovery is not None, next_knot=next_knot)
