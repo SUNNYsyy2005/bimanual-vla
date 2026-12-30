@@ -9,6 +9,7 @@ import numpy as np
 from bimanual_vla.deployment.hardware_safety import query_limits
 from bimanual_vla.deployment.piper_execution import MoveJCommand, dwell, jaw_units, low_speed, publish_move_j
 from . import motion_log
+from .piper_limits import DRIVER_LIMITS, validated_limits
 
 
 def publish_right(driver, joints, opening, speed_pct, guard, reader=None):
@@ -223,11 +224,39 @@ class EpisodeWriter:
     def __init__(self, identity):
         self.identity = identity
         self.adaptive = AdaptiveSpeed()
+        self.limit_token = None
         self.busy = Lock()
         self.driver = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rua-servo")
         self.preview = None
         self.jaw = None
+
+    def _read_limits(self, stop):
+        from . import right_arm as arm
+        stop.check()
+        if arm.competing_controller_processes() or arm.binding() != self.identity:
+            raise RuntimeError("Right arm binding changed or another controller is active.")
+        if self.driver is None:
+            # connect_piper performs the first validated six-motor query.
+            self.driver = arm.connect_piper(self.identity[0])
+        else:
+            query_limits(self.driver)
+        stop.check()
+        if self.driver.GetCanName() != self.identity[1] or arm.binding() != self.identity:
+            raise RuntimeError("Writer binding changed during limit query")
+        return getattr(self.driver, "_vla_joint_limits", None)
+
+    def prepare_limits(self, stop):
+        """Pin an immutable copy before the first observation and CAN TX count."""
+        if self.limit_token is not None or DRIVER_LIMITS.get() is not None:
+            raise RuntimeError("Driver limits already active")
+        with self.busy:
+            limits = self.pool.submit(self._read_limits, stop).result()
+        limits = validated_limits(limits)
+        self.limit_token = DRIVER_LIMITS.set(limits)
+        motion_log.record("driver_config", limits=limits,
+                          firmware=str(getattr(self.driver, "_vla_firmware_version", "") or "unknown"),
+                          speed_unit_verified=bool(getattr(self.driver, "_vla_speed_unit_verified", False)))
 
     def checked(self, obs, route):
         self.preview = (obs, route.copy())
@@ -245,10 +274,11 @@ class EpisodeWriter:
             stop.check()
             if obs.binding != self.identity or arm.binding() != self.identity:
                 raise RuntimeError("Writer binding changed")
-            if self.driver is None:
-                self.driver = arm.connect_piper(self.identity[0])
-            else:
-                query_limits(self.driver)
+            pinned = DRIVER_LIMITS.get()
+            if pinned is None or self.limit_token is None:
+                raise RuntimeError("Driver limits missing before motion")
+            if not np.array_equal(validated_limits(self._read_limits(stop)), pinned):
+                raise RuntimeError("Driver joint limits changed since planning. No motion sent.")
             stop.check()
             result = arm._follow_route(obs, route, self.driver, live, stop, gentle,
                                        collision_check=collision_check)
@@ -268,6 +298,9 @@ class EpisodeWriter:
             if self.driver is not None:
                 self.pool.submit(self.driver.DisconnectPort).result()
         finally:
+            if self.limit_token is not None:
+                DRIVER_LIMITS.reset(self.limit_token)
+                self.limit_token = None
             self.pool.shutdown(wait=True)
             self.driver = None
 

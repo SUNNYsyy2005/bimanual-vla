@@ -1,26 +1,47 @@
-"""Separate measured zero offset from legal targets on this right-arm rig."""
+"""Separate measured startup offset from legal targets on this right-arm rig."""
+from contextvars import ContextVar
 import math
 import numpy as np
 
 from bimanual_vla.deployment.gripper_limits import GRIPPER_MAX_M
+from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD
 
-# Joint index, outward sign and maximum measured zero offset.
-ZERO_STOPS = ((1, -1, math.radians(.2)), (2, 1, math.radians(.5)))
-
-
-def outside_zero(q):
-    return q[1] < 0 or q[2] > 0
+START_OFFSET_RAD = math.radians(1.)
+DRIVER_LIMITS = ContextVar("rua_driver_limits", default=None)
 
 
-def inward(index, value, previous):
-    return any(i == index and 0 < sign*value <= sign*previous <= tolerance
-               for i, sign, tolerance in ZERO_STOPS)
+def validated_limits(values):
+    limits = np.array(values, dtype=float, copy=True)
+    if (limits.shape != (6, 2) or not np.isfinite(limits).all()
+            or np.any(abs(limits) > 2 * math.pi) or np.any(limits[:, 0] >= limits[:, 1])):
+        raise RuntimeError("Missing or invalid six-axis Piper driver limits")
+    limits.setflags(write=False)
+    return limits
 
 
-def check_inward(q, previous, phase):
-    for i, sign, _ in ZERO_STOPS:
-        if sign*q[i] > 0 and (previous is None or not inward(i, q[i], previous[i])):
-            raise ValueError(f"{phase}: J{i+1} moved outward or crossed back past zero")
+def feedback_limits():
+    current = DRIVER_LIMITS.get()
+    return NOMINAL_JOINT_LIMITS_RAD if current is None else current
+
+
+def outside_limits(q, limits=None):
+    if limits is None:
+        limits = feedback_limits()
+    return any(not low <= value <= high for value, (low, high) in zip(q[:6], limits))
+
+
+def inward(value, previous, low, high):
+    """Only permit an existing deviation on the same side to shrink or hold."""
+    return (low - START_OFFSET_RAD <= previous <= value < low
+            or high < value <= previous <= high + START_OFFSET_RAD)
+
+
+def check_inward(q, previous, phase, limits=None):
+    if limits is None:
+        limits = feedback_limits()
+    for i, (low, high) in enumerate(limits):
+        if not low <= q[i] <= high and (previous is None or not inward(q[i], previous[i], low, high)):
+            raise ValueError(f"{phase}: J{i+1} moved outward or crossed back past its limit")
 
 
 def check_limits(q, limits, *, measured=False, phase="Command"):
@@ -34,7 +55,7 @@ def check_limits(q, limits, *, measured=False, phase="Command"):
     for i, (low, high) in enumerate(limits):
         if low <= q[i] <= high:
             continue
-        if measured and ((low == 0 and q[i] < 0) or (high == 0 and q[i] > 0)) and inward(i, q[i], q[i]):
+        if measured and inward(q[i], q[i], low, high):
             continue
         offset = max(low-q[i], q[i]-high)
         raise ValueError(f"{phase}: J{i+1} {math.degrees(q[i]):.4f} deg outside "
@@ -44,11 +65,19 @@ def check_limits(q, limits, *, measured=False, phase="Command"):
 
 def check_reference(q, limits, previous, driver_limits, phase, *, actual=None):
     """Check the quantized command against both history and current feedback."""
-    check_limits(q, limits, measured=True, phase=phase)
-    if outside_zero(q):
-        check_inward(q, previous, phase)
+    check_limits(q, limits, measured=DRIVER_LIMITS.get() is None, phase=phase)
+    if outside_limits(q, limits):
+        # Preserve only the legacy driver-permitted J2/J3 quantized prefix.
+        # The general 1 degree allowance never extends command bounds.
+        for i, (low, high) in enumerate(limits):
+            if low <= q[i] <= high:
+                continue
+            if not ((i == 1 and low == 0 and -.2 <= math.degrees(q[i]) < 0)
+                    or (i == 2 and high == 0 and 0 < math.degrees(q[i]) <= .5)):
+                raise ValueError(f"{phase}: J{i+1} reference outside joint limits")
+        check_inward(q, previous, phase, limits)
         if actual is not None:
-            check_inward(q, actual, phase)
+            check_inward(q, actual, phase, limits)
         if driver_limits is None:
             raise ValueError(f"{phase}: missing driver limits for startup")
     if driver_limits is not None:

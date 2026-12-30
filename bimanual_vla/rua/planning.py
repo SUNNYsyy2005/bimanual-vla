@@ -262,23 +262,28 @@ def check_route(joints, cloud, check=None, *, startup=False):
     import pinocchio as pin
     model, geometry = robot()
     data, scene = model.createData(), geometry.createData()
-    from .piper_limits import ZERO_STOPS, inward
+    from .piper_limits import DRIVER_LIMITS, inward
     path = [configuration(q) for q in joints]
+    low, high = model.lowerPositionLimit.copy(), model.upperPositionLimit.copy()
+    driver = DRIVER_LIMITS.get()
+    if driver is not None:
+        # Keep both jaw sliders and the cached geometry untouched.
+        low[:6], high[:6] = driver.T
     for index, point in enumerate(path):
-        low, high = model.lowerPositionLimit, model.upperPositionLimit
         invalid = ~np.isfinite(point) | (point < low) | (point > high)
         if (startup or index == 0) and index < len(path)-1:
             # Only the measured start and the inward quantized prefix qualify.
             previous = path[index-1] if index else point
-            for i, sign, _ in ZERO_STOPS:
-                bound = low[i] if sign < 0 else high[i]
-                if bound == 0 and sign*path[-1][i] <= 0 and inward(i, point[i], previous[i]):
+            for i in np.flatnonzero(invalid[:6]):
+                if (low[i] <= path[-1][i] <= high[i]
+                        and inward(point[i], previous[i], low[i], high[i])):
                     invalid[i] = False
         invalid = np.flatnonzero(invalid)
         if len(invalid):
             # Pinocchio's vector of joint names only accepts Python int indices.
             j = int(invalid[0])
-            raise ValueError(f"Outside Piper/Pika URDF joint limits at waypoint {index}: "
+            source = "Piper driver" if driver is not None and j < 6 else "Piper/Pika URDF"
+            raise ValueError(f"Outside {source} joint limits at waypoint {index}: "
                              f"{model.names[j+1]}={point[j]:.5f}, expected [{low[j]:.5f}, {high[j]:.5f}]")
     def samples():
         yield path[0]

@@ -26,6 +26,7 @@ def test_saved_home_binding(tmp_path):
 @pytest.mark.parametrize("case", ["normal", "no depth", "stop", "miss", "busy", "wrong arm"])
 def test_return_sequence(case, monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(home.EpisodeWriter, "_read_limits", lambda *args: home.arm.NOMINAL_JOINT_LIMITS_RAD.copy())
     monkeypatch.setattr(home.arm, "binding", lambda: ID)
     monkeypatch.setattr(home.arm, "competing_controller_processes", lambda: case == "busy")
     stream = Mock(spec=home.rgbd.Stream)
@@ -78,7 +79,9 @@ SAVED = np.r_[np.array([-87664, 75, -64, 0, 17882, 428])/home.arm.RAD_FACTOR, .0
 
 @pytest.mark.parametrize("case", ["ok", "still_outside", "outward", "stop"])
 def test_saved_home_recovers_zero_before_interpolating(case, monkeypatch, tmp_path):
+    home.arm.planning.robot()  # Match the UI prewarm before starting the heartbeat.
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(home.EpisodeWriter, "_read_limits", lambda *args: home.arm.NOMINAL_JOINT_LIMITS_RAD.copy())
     monkeypatch.setattr(home.arm, "binding", lambda: ID)
     monkeypatch.setattr(home.arm, "competing_controller_processes", lambda: False)
     monkeypatch.setattr(home.arm, "confirm_arrival", Mock())
@@ -123,3 +126,103 @@ def test_saved_home_recovers_zero_before_interpolating(case, monkeypatch, tmp_pa
             home.run(*args, collision_check=False)
         assert len(routes) == 1
     assert not home.piper_path.ZERO_RECOVERY.get()
+
+
+@pytest.mark.parametrize("axis", range(6))
+@pytest.mark.parametrize("side", [0, 1])
+def test_recovery_both_limits_on_all_axes(monkeypatch, axis, side):
+    from bimanual_vla.rua.piper_limits import check_inward, check_limits, check_reference
+    limits = home.piper_path.joint_limits()
+    sign = 2 * side - 1
+    bound = limits[axis, side]
+    q = np.r_[np.zeros(6), .001]
+    q[1:3] = [.4, -.4]
+    q[axis] = bound + sign * np.deg2rad(1.)
+    check_limits(q, limits, measured=True)
+    with pytest.raises(ValueError, match=f"J{axis+1}"):
+        check_limits(q, limits)
+    with pytest.raises(ValueError, match="above tracking limit"):
+        home.piper_path.zero_route(q, lambda: None)
+    q[axis] += sign * np.deg2rad(.001)
+    with pytest.raises(ValueError, match=f"J{axis+1}"):
+        home.piper_path.zero_route(q, lambda: None)
+    q[axis] = bound + sign * np.deg2rad(.4)
+    closer = q.copy()
+    closer[axis] -= sign * .001
+    check_inward(closer, q, "test", limits)
+    with pytest.raises(ValueError, match=f"J{axis+1}"):
+        check_inward(q, closer, "test", limits)
+    with pytest.raises(ValueError):
+        check_reference(q, limits, q, limits, "test")
+    # Isolate rounding from table collisions at extreme synthetic poses.
+    preview = Mock()
+    monkeypatch.setattr(home.piper_path, "preview", preview)
+    route = home.piper_path.zero_route(q, lambda: None)
+    preview.assert_called_once()
+    np.testing.assert_array_equal(route[0], q)
+    check_limits(route[-1], limits)
+    assert abs(route[-1, axis] - bound) < 1 / home.arm.RAD_FACTOR
+    assert route[-1, 6] == q[6]
+    with pytest.raises(ValueError, match=f"J{axis+1}"):
+        check_inward(q, route[-1], "test", limits)
+
+
+def test_recovery_uses_stricter_driver_boundary(monkeypatch):
+    limits = home.piper_path.joint_limits()
+    limits[4, 1] = .300005
+    current = TARGET.copy()
+    current[4] = .305
+    monkeypatch.setattr(home.piper_path, "preview", Mock())
+    target = home.piper_path.zero_route(current, lambda: None, driver=limits)[1]
+    assert 0 <= limits[4, 1] - target[4] < 1 / home.arm.RAD_FACTOR
+
+
+@pytest.mark.parametrize("case", ["wider", "narrower", "missing", "changed", "invalid"])
+def test_driver_limits_pinned_before_planning_and_rechecked(monkeypatch, case):
+    from bimanual_vla.rua import piper_limits, piper_servo
+    arm = home.arm
+    limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
+    limits[5] = np.deg2rad([-170, 170])
+    if case == "narrower":
+        limits[4, 1] = .30
+    if case == "invalid":
+        limits[1, 0] = np.nan
+    driver = Mock()
+    driver._vla_joint_limits = None if case == "missing" else limits
+    driver.GetCanName.return_value = ID[1]
+    driver._vla_firmware_version = "S-V1.9-1"
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: False)
+    monkeypatch.setattr(arm, "connect_piper", lambda serial: driver)
+    monkeypatch.setattr(piper_servo, "query_limits", Mock())
+    monkeypatch.setattr(arm, "_follow_route", Mock(side_effect=AssertionError("unsafe send")))
+    stop = Mock()
+    writer = home.EpisodeWriter(ID)
+    try:
+        if case in ("invalid", "missing"):
+            with pytest.raises(RuntimeError, match="invalid"):
+                writer.prepare_limits(stop)
+            return
+        writer.prepare_limits(stop)
+        np.testing.assert_array_equal(home.piper_path.joint_limits(), limits)
+        if case == "changed":
+            limits[5, 1] -= .1
+            obs = arm.Observation(ID, 0., tuple(TARGET), 1)
+            with pytest.raises(RuntimeError, match="changed since planning"):
+                writer.run(obs, np.array([TARGET, TARGET]), None, stop, False, False)
+        if case == "wider":
+            q = np.array([-1.4, .6, -.9, .2, .5, np.deg2rad(140.), .001])
+            assert not arm.outside_limits(q)
+            arm.planning.check_route([q], None)
+            q[5] = np.deg2rad(170.4)
+            route = home.piper_path.zero_route(q, stop.check)
+            assert 0 <= limits[5, 1]-route[-1, 5] < 1/arm.RAD_FACTOR
+        if case == "narrower":
+            assert arm.outside_limits(TARGET)
+            with pytest.raises(ValueError, match="driver joint limits"):
+                arm.planning.check_route([TARGET], None)
+    finally:
+        writer.close()
+        assert piper_limits.DRIVER_LIMITS.get() is None
+        driver.JointCtrl.assert_not_called()
+        driver.GripperCtrl.assert_not_called()

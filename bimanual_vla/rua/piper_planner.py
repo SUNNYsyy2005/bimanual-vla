@@ -148,7 +148,7 @@ class Chain:
         first = self.grasp_pose(q[:6])
         for knot in route[1:]:
             self.check()
-            arm.check_limits(knot, arm.NOMINAL_JOINT_LIMITS_RAD)
+            arm.check_limits(knot, path.joint_limits())
             pose = self.grasp_pose(knot[:6])
             if (np.linalg.norm(pose[:3, 3] - first[:3, 3]) > path.MAX_REACH or
                     Rotation.from_matrix(first[:3, :3].T @ pose[:3, :3]).magnitude() > path.MAX_TURN):

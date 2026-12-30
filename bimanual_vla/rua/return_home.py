@@ -19,7 +19,10 @@ def saved_target(path, identity):
     target = np.asarray(data.get("qpos"), dtype=float)
     if target.shape != (7,) or not np.isfinite(target).all():
         raise ValueError("Invalid saved home")
-    arm.check_limits(target, arm.NOMINAL_JOINT_LIMITS_RAD, phase="Saved home")
+    # File selection precedes driver connection. Validate angles against the
+    # queried device in run(), before planning or any recovery command.
+    if not 0 <= target[6] <= arm.GRIPPER_MAX_M:
+        raise ValueError("Invalid saved gripper opening")
     return target
 
 
@@ -58,17 +61,18 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
                 raise ValueError("Return requires calibrated RGB-D cameras for this arm.")
         stop.writer = EpisodeWriter(identity)
         stack.callback(stop.writer.close)
+        stop.writer.prepare_limits(stop)
+        arm.check_limits(target, piper_path.joint_limits(), phase="Saved home")
         stop.check()
         obs = _observe(identity, stream)
         current = np.asarray(obs.q)
         motion_log.record("return_home", actual=current, target=target, depth=collision_check)
-        arm.check_limits(target, piper_path.joint_limits(), phase="Saved home")
-        if arm.outside_zero(current):
+        if arm.outside_limits(current, piper_path.joint_limits()):
             boundary = piper_path.zero_route(current, stop.check)[-1]
             preview = _joint_route(boundary, target)
             if preview is not None:
                 piper_path.preview(preview, stop.check)
-            report("Recovering right arm zero offset before return…")
+            report("Recovering right arm joint limit offset before return…")
             recovered = arm.recover_zero(obs, stream, stop, collision_check=collision_check)
             stop.check()
             obs = _observe(identity, stream)

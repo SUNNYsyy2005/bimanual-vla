@@ -37,6 +37,9 @@ def reply(code=None, status="completed"):
 
 @pytest.fixture
 def sim(monkeypatch, tmp_path):
+    from bimanual_vla.rua import piper_servo
+    simulated_limits = piper_path.joint_limits()
+    monkeypatch.setattr(piper_servo.EpisodeWriter, "_read_limits", lambda *args: simulated_limits)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     from contextlib import nullcontext
     state = SimpleNamespace(q=Q, stop=autonomy.RunGuard(), notify=Mock(), replies=Mock())
@@ -712,6 +715,7 @@ def test_collision_check_toggle_end_to_end(sim, monkeypatch):
     # 2) Disabled: run through REAL arm.execute_route (with stubbed CAN driver) without monitor thread.
     check_route.reset_mock()
     monkeypatch.undo()  # restore real arm.execute_route before re-applying stubs
+    monkeypatch.setattr(arm.piper_servo, "query_limits", Mock())
     mock_motion_feedback(monkeypatch)
     state_q = {"q": np.array(Q, dtype=float)}
     driver = MagicMock()
@@ -1710,7 +1714,7 @@ def test_j2_zero_offset_cannot_override_driver_limits(monkeypatch):
     arm.check_limits(q, limits, measured=True)
     with pytest.raises(ValueError, match="J2 -0.1130"):
         arm.check_limits(q, limits)
-    for joint, value in [(1, np.deg2rad(-.201)), (2, np.deg2rad(.501)), (6, .071)]:
+    for joint, value in [(1, np.deg2rad(-1.001)), (2, np.deg2rad(1.001)), (6, .071)]:
         wrong = q.copy()
         wrong[joint] = value
         with pytest.raises(ValueError):
@@ -1968,6 +1972,7 @@ def test_episode_writer_reuse_and_stationary_grip(monkeypatch, tmp_path):
     monkeypatch.setattr(piper_path, "preview", preview)
     with motion_log.session(stop):
         try:
+            writer.prepare_limits(stop)
             obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
             route = piper_path.grip(q, .022/arm.GRIPPER_MAX_M)
             preview(route, stop.check)
@@ -1990,7 +1995,7 @@ def test_episode_writer_reuse_and_stationary_grip(monkeypatch, tmp_path):
         finally:
             writer.close()
     connect.assert_called_once()
-    query.assert_called_once()
+    assert query.call_count == 2
     driver.DisconnectPort.assert_called_once()
     assert len(threads) == 1 and threading.get_ident() not in threads
     log = Path(stop.motion_log)

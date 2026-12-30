@@ -132,6 +132,7 @@ class PiperSession(Session):
     def open(self, settings, rec, attach):
         self.attach = attach
         self.stop.check()
+        self.stop.writer.prepare_limits(self.stop)
         self.targets = client.extract_targets(*self.args, self.live.fresh(), self.stop.check)
         if not self.targets:
             raise ValueError("No task objects identified")
@@ -220,10 +221,12 @@ class PiperSession(Session):
         close = np.flatnonzero(np.minimum(q - low, high - q) < np.deg2rad(1)) + 1
         if not len(close):
             return ""
-        if arm.outside_zero(q):
-            return (f"Measured J2 {np.degrees(q[1]):.4f} deg (min 0), "
-                    f"J3 {np.degrees(q[2]):.4f} deg (max 0). "
-                    "Use an empty-hand goto without grip first. A small measured zero offset "
+        if arm.outside_limits(q, np.column_stack((low, high))):
+            offsets = q - np.clip(q, low, high)
+            detail = ", ".join(f"J{i+1} {np.degrees(offsets[i]):+.4f} deg"
+                               for i in np.flatnonzero(offsets))
+            return (f"Measured offsets from joint limits: {detail}. "
+                    "Use an empty-hand goto without grip first. A small measured offset "
                     "requires a separate verified recovery before the route. Do not grip.")
         return (f"Joints {close.tolist()} within one degree of travel limits. "
                 "For a distant tabletop pick assess clearance before approaching. "
@@ -530,12 +533,12 @@ class PiperSession(Session):
         self.stop.check()
         fresh = autonomy.capture(self.live, self.identity)
         autonomy.preflight_recheck(self.obs, fresh)
-        arm.check_pose(fresh.q, prefix[0], phase="Zero recovery origin",
+        arm.check_pose(fresh.q, prefix[0], phase="Limit recovery origin",
                        joint_limit=.0003, grip_limit=.0001)
         if not self._can_replan_drift(fresh):
-            raise RuntimeError("Zero recovery requires a verified empty hand")
+            raise RuntimeError("Limit recovery requires a verified empty hand")
         self._review_entry(prefix, fresh, getattr(self.det, "rims", ()))
-        self.notify(("Recovering small J2/J3 zero offset before first goto", None))
+        self.notify(("Recovering small joint limit offset before first goto", None))
         self.zero_attempted = True
         final = arm.recover_zero(fresh, self.live, self.stop, collision_check=self.collision_check)
         self.moved = True
@@ -543,7 +546,7 @@ class PiperSession(Session):
         self.observe(expected=final)
         arm.verify_recovery(self.obs, final)
         if self.refresh_reason:
-            raise CallFailed("NotExecuted", "Zero recovered. Review new images before moving.")
+            raise CallFailed("NotExecuted", "Joint limits recovered. Review new images before moving.")
 
     def goto(self, side, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
              path="auto", dry_run=False, contact=False, gentle=False, ordinary=False):
@@ -582,12 +585,12 @@ class PiperSession(Session):
 
         prefix = None
         try:
-            if arm.outside_zero(q):
+            if arm.outside_limits(q, motion.joint_limits()):
                 if (not free or self.count or self.zero_attempted or not self._can_replan_drift(self.obs)):
-                    raise ValueError("Zero offset requires an ordinary empty-hand first goto")
+                    raise ValueError("Joint offset requires an ordinary empty-hand first goto")
                 prefix = motion.zero_route(q, self.stop.check)
                 ops.check_entry(prefix, getattr(self.det, "rims", ()), False)
-                orientation_notes.insert(0, "Separate J2/J3 zero recovery required before motion.")
+                orientation_notes.insert(0, "Separate joint limit recovery required before motion.")
             legs = prepare(q if prefix is None else prefix[-1])
             result = legs[-1]
             route = result.route
@@ -658,10 +661,10 @@ class PiperSession(Session):
             # target even for relative requests. Never replay the preview.
             legs = prepare(self.obs.q)
             if not np.allclose(legs[-1].goal, result.goal, atol=1e-8, rtol=0):
-                raise RuntimeError("Planned goal changed after zero recovery. Reobserve before motion.")
+                raise RuntimeError("Planned goal changed after limit recovery. Reobserve before motion.")
             result = legs[-1]
             route = result.route
-            orientation_notes[0] = "J2/J3 zero recovery verified. Replanned from measured joints."
+            orientation_notes[0] = "joint limit recovery verified. Replanned from measured joints."
         if not dry_run and opening is not None:
             self.gripper(side, fraction)
             if self.over or self.refresh_reason or self.obs.q[6] < width-arm.JAW_TOLERANCE_M:

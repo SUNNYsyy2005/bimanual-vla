@@ -1,6 +1,7 @@
 """Single-use right Piper plans. Only execute() opens the SDK command port."""
 from collections import deque
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -15,13 +16,13 @@ from bimanual_vla.collection.can_identity import resolve_can_selector
 from bimanual_vla.collection.home import competing_controller_processes
 from bimanual_vla.collection.output import require_can_interface_up
 from bimanual_vla.deployment.client import PiperContinuousIK, RAD_FACTOR, GRIPPER_FACTOR, connect_piper
-from .piper_limits import GRIPPER_MAX_M, check_limits, check_reference, check_inward, outside_zero
+from .piper_limits import GRIPPER_MAX_M, check_limits, check_reference, check_inward, outside_limits
 from bimanual_vla.deployment.execution_defaults import DEFAULT_INFERENCE_SPEED_PCT
 from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD, effective_speed
 from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
-from . import planning, rgbd, piper_servo, motion_log
+from . import planning, rgbd, piper_servo, motion_log, piper_limits
 from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
 from .piper_feedback import PAUSE_REVIEW, CARRIED_WIDTH, check_status, IdleJ4, IdleZero, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
@@ -141,9 +142,9 @@ def _decode(frames):
     opening = struct.unpack_from(">i", frames[0x2A8])[0] / GRIPPER_FACTOR
     q = np.r_[np.asarray(joints) / RAD_FACTOR, opening]
     try:
-        check_limits(q, NOMINAL_JOINT_LIMITS_RAD, measured=True, phase="CAN feedback")
+        check_limits(q, piper_limits.feedback_limits(), measured=True, phase="CAN feedback")
     except ValueError:
-        motion_log.record("feedback_limit", actual=q, limits=NOMINAL_JOINT_LIMITS_RAD)
+        motion_log.record("feedback_limit", actual=q, limits=piper_limits.feedback_limits())
         raise
     return q
 
@@ -205,7 +206,7 @@ class StartupOvershoot:
 
     @classmethod
     def detect(cls, start, last, actual, upcoming, tick, stamp):
-        if not 2 <= tick <= STARTUP_TICKS or outside_zero(actual) or outside_zero(start):
+        if not 2 <= tick <= STARTUP_TICKS or outside_limits(actual) or outside_limits(start):
             return None
         error = actual[:6]-last[:6]
         axes = np.flatnonzero(abs(error) > TRACKING_RAD)
@@ -623,16 +624,16 @@ def recover_zero(obs, live, stop, *, collision_check):
         final = execute_route(obs, route, live, stop, gentle=True, collision_check=collision_check)
     finally:
         piper_path.ZERO_RECOVERY.reset(token)
-    check_limits(final, piper_path.joint_limits(), phase="Zero recovery feedback")
-    check_pose(final, route[1], phase="Zero recovery", joint_limit=.0003, grip_limit=.0001)
+    check_limits(final, piper_path.joint_limits(), phase="Limit recovery feedback")
+    check_pose(final, route[1], phase="Limit recovery", joint_limit=.0003, grip_limit=.0001)
     motion_log.record("zero_recovered", actual=final)
     return final
 
 
 def verify_recovery(obs, final):
     from . import piper_path
-    check_limits(obs.q, piper_path.joint_limits(), phase="Reobserved zero recovery")
-    check_pose(obs.q, final, phase="Zero recovery drift", joint_limit=.0003, grip_limit=.0001)
+    check_limits(obs.q, piper_path.joint_limits(), phase="Reobserved limit recovery")
+    check_pose(obs.q, final, phase="Limit recovery drift", joint_limit=.0003, grip_limit=.0001)
 
 
 def execute_route(obs, path, live, stop, gentle=False, *, collision_check=True):
@@ -668,7 +669,7 @@ class StartDrift(RuntimeError):
 def check_origin(actual, expected, phase, *, tx=None):
     if tx is not None and np.max(abs(actual[:6]-expected[:6])) > .001:
         check_pose(actual, expected, phase=phase, joint_limit=.003, grip_limit=.0001)
-        if not outside_zero(actual) and not outside_zero(expected):
+        if not outside_limits(actual) and not outside_limits(expected):
             motion_log.record("start_drift", actual=actual, expected=expected, phase=phase)
             raise StartDrift(actual, tx)
     check_pose(actual, expected, phase=phase, joint_limit=.001, grip_limit=.0001)
@@ -714,23 +715,23 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         check_pose(current, start, phase="Initial stability", joint_limit=.0003, grip_limit=.0001)
     if piper_path.ZERO_RECOVERY.get():
         if grip or not gentle or CARRIED_WIDTH.get() is not None:
-            raise RuntimeError("Invalid zero recovery mode")
+            raise RuntimeError("Invalid limit recovery mode")
         # Rebuild against live driver bounds. Retain the true starting pose for
         # collision checks. No interpolation from an out-of-range reference.
         recovery = piper_path.zero_route(current, stop.check, driver=driver_limits)
         if (path.shape != (2, 7) or not np.array_equal(path[1], recovery[1])
                 or joint_units(current[:6]) != joint_units(path[0, :6])):
-            raise RuntimeError("Zero recovery origin changed before dispatch")
-        check_reference(recovery[1], limits, current, driver_limits, "Zero recovery")
-        if not np.allclose(current[:6], recovery[1, :6], atol=TRACKING_RAD, rtol=0):
-            raise RuntimeError("Zero recovery exceeds the tracking envelope")
+            raise RuntimeError("Limit recovery origin changed before dispatch")
+        check_reference(recovery[1], limits, current, driver_limits, "Limit recovery")
         return _send_segment(obs, recovery, driver, live, stop, current,
                              [(0, recovery[1])], config, collision_check=collision_check,
                              origin_tx=origin_tx)
-    if any(outside_zero(q) for q in (start, current, path[0])):
+    if any(outside_limits(q, limits) for q in (start, current, path[0])):
+        if piper_limits.DRIVER_LIMITS.get() is not None:
+            raise RuntimeError("Measured joint outside driver limits. Separate recovery required.")
         start = current.copy()
         if grip:
-            raise RuntimeError("Recover J2/J3 inside nominal limits before gripping.")
+            raise RuntimeError("Recover joints inside limits before gripping.")
         path = path.copy()
         path[0] = start
         path[:, 6] = start[6]
@@ -919,8 +920,11 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
     jaw_history = deque(maxlen=6)
     _, name, index = obs.binding
     limits = driver._vla_joint_limits
-    startup = first and not grip and outside_zero(start)
     zero_recovery = piper_path.ZERO_RECOVERY.get()
+    feedback_limits = piper_path.joint_limits(limits)
+    if zero_recovery:
+        limits = feedback_limits
+    startup = first and not grip and outside_limits(start, feedback_limits)
     previous_actual = start if startup else None
     history = deque(maxlen=80)
     done, ready = threading.Event(), threading.Event()
@@ -991,7 +995,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
 
     watcher = None
     if collision_check:
-        watcher = threading.Thread(target=monitor, daemon=True)
+        watcher = threading.Thread(target=copy_context().run, args=(monitor,), daemon=True)
         watcher.start()
     try:
         if collision_check and not ready.wait(2):
@@ -1038,7 +1042,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                       depth=completed, feedback_time=reader.joint_time)
                     check_limits(actual, limits, measured=startup, phase="Motion feedback")
                     check_carry_width(actual)
-                    check_inward(actual, previous_actual, "Motion feedback")
+                    check_inward(actual, previous_actual, "Motion feedback", feedback_limits)
                     previous_actual = actual
                     history.append((time.monotonic(), actual))
                     motion_phase = f"Motion tick {tick}/{len(commands)}"
@@ -1046,7 +1050,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         check_origin(actual, start, "Before first send", tx=origin_tx)
                         if zero_recovery and (joint_units(actual[:6]) != joint_units(start[:6])
                                               or abs(actual[6]-start[6]) > .0001):
-                            raise RuntimeError("Zero recovery origin changed before first send")
+                            raise RuntimeError("Limit recovery origin changed before first send")
                         if zero_recovery or (getattr(stop, "arrival_checked", False) is True and first):
                             speeds = reader.motor_speeds()
                             if frames[0x2A1][4] != 0 or not piper_servo.motors_quiet(speeds):
@@ -1099,7 +1103,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     quantized = command.copy()
                     quantized[:6] = np.asarray(joints) / RAD_FACTOR
                     check_limits(quantized, limits, phase="CAN command")
-                    check_reference(quantized, NOMINAL_JOINT_LIMITS_RAD, last,
+                    check_reference(quantized, piper_limits.feedback_limits(), last,
                                     limits, "CAN command", actual=actual)
                 if jaw_hold is not None and jaw_units(actual[6]) != jaw_hold:
                     jaw_hold = writer.jaw = None
@@ -1161,7 +1165,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
                 check_limits(final, limits, measured=zero_recovery)
                 check_carry_width(final)
-                check_inward(final, previous_actual, "Settling")
+                check_inward(final, previous_actual, "Settling", feedback_limits)
                 previous_actual = final
                 if grip:
                     _check_jaw_tracking(final, last, frames, start[6], planned[6], "Gripper settling")
@@ -1172,7 +1176,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 history.append((time.monotonic(), final))
                 if sample < 18:
                     continue
-                check_limits(final, NOMINAL_JOINT_LIMITS_RAD, phase="Settled endpoint")
+                check_limits(final, piper_limits.feedback_limits(), phase="Settled endpoint")
                 expired = sample >= (200 if extended else 50) or time.monotonic() >= deadline
                 if extended:
                     try:

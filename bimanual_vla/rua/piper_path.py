@@ -9,7 +9,7 @@ from bimanual_vla.deployment.client import ExecutionBlocked
 from bimanual_vla.deployment.piper_execution import joint_units
 from bimanual_vla.deployment.servo import RuckigJointPlanner, ServoConfig, ServoError
 from . import planning, right_arm as arm
-from .piper_limits import check_reference, outside_zero
+from .piper_limits import DRIVER_LIMITS, check_reference, outside_limits
 
 # Midpoint of the inner pad contact surfaces in the pinned Pika URDF, link6 frame.
 # RUA points along local X and closes along Y. Piper points along local Z.
@@ -34,7 +34,12 @@ class GoalLimit(ValueError):
 
 
 def joint_limits(driver=None):
-    """Restrict IK to the same joint ranges accepted by both preflight checks."""
+    """Use the verified driver for live episodes. Keep offline preview bounds."""
+    pinned = DRIVER_LIMITS.get()
+    if pinned is not None:
+        if driver is not None and not np.array_equal(driver, pinned):
+            raise RuntimeError("Driver joint limits changed since planning")
+        return pinned.copy()
     model, _ = planning.robot()
     low, high = arm.NOMINAL_JOINT_LIMITS_RAD.T
     limits = np.column_stack((np.maximum(low, model.lowerPositionLimit[:6]),
@@ -51,17 +56,26 @@ def joint_limits(driver=None):
 
 
 def zero_route(q, check, *, driver=None):
-    """Keep the measured origin. Only the nearest legal zero can be commanded."""
+    """Select the nearest CAN-representable position within all applicable limits."""
     start = np.asarray(q, dtype=float)
     limits = joint_limits(driver)
-    arm.check_limits(start, limits, measured=True, phase="Zero recovery start")
-    if not outside_zero(start):
-        raise ValueError("No measured zero offset to recover")
+    arm.check_limits(start, limits, measured=True, phase="Limit recovery start")
+    if not outside_limits(start, limits):
+        raise ValueError("No measured joint offset to recover")
+    low, high = limits.T
+    lower = np.ceil(low * arm.RAD_FACTOR)
+    upper = np.floor(high * arm.RAD_FACTOR)
+    if np.any(lower > upper):
+        raise ValueError("No representable CAN target within driver limits")
     goal = start.copy()
-    goal[1] = max(0., start[1])
-    goal[2] = min(0., start[2])
-    goal[:6] = np.asarray(joint_units(goal[:6])) / arm.RAD_FACTOR
-    arm.check_limits(goal, limits, phase="Zero recovery target")
+    goal[:6] = np.clip(joint_units(start[:6]), lower, upper) / arm.RAD_FACTOR
+    arm.check_limits(goal, limits, phase="Limit recovery target")
+    delta = abs(goal[:6] - start[:6])
+    index = int(np.argmax(delta))
+    if delta[index] > arm.TRACKING_RAD:
+        raise ValueError(f"J{index+1} recovery needs {math.degrees(delta[index]):.4f} deg, "
+                         f"above tracking limit {math.degrees(arm.TRACKING_RAD):.4f} deg. "
+                         "No command sent. Check encoder zero and joint limits.")
     route = np.array([start, goal])
     preview(route, check)
     return route
@@ -443,7 +457,7 @@ def checked_commands(path, speed, gentle, config, limits, check, *, driver_limit
                 Rotation.from_matrix(r.T @ rot).magnitude() > .003):
             raise ValueError("Smoothed reference deviates from the checked IK path")
         executed.append(q)
-    if outside_zero(path[0]):
+    if outside_limits(path[0], limits):
         check_segments(np.asarray(executed))
         planning.check_route(executed, None, check, startup=True)
     else:
