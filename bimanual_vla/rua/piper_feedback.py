@@ -231,6 +231,8 @@ class MotionFeedback:
         self.idle_zero = None
         self.monitor_motors = False
         self.motors = {}
+        self.review_start = False
+        self.motor_samples = {}
         self.frames = {}
         self.stamps = {}
         self.echoes = deque()
@@ -292,6 +294,12 @@ class MotionFeedback:
                 return
         if self.monitor_motors and key in MOTORS:
             self.motors[key] = stamp, struct.unpack_from(">h", data)[0] * .001
+            if self.review_start:
+                previous = self.motor_samples.get(key)
+                if previous and not 0 < stamp - previous[0] <= .015:
+                    raise RuntimeError(f"Motor feedback discontinuity on 0x{key:03X}")
+                # Same signed current decoding as the SDK high-speed parser.
+                self.motor_samples[key] = (stamp, *struct.unpack(">hhi", data))
             return
         check_status(key, data)
         if key in self.stamps and (stamp - self.stamps[key] > (.060 if key in DRIVERS else .015)
@@ -310,6 +318,14 @@ class MotionFeedback:
         if any(k not in self.motors or not 0 <= now - self.motors[k][0] <= .015 for k in MOTORS):
             return None
         return tuple(self.motors[k][1] for k in sorted(MOTORS))
+
+    def startup_sample(self):
+        """One complete, fresh six-motor snapshot. Never substitute zeros."""
+        now = time.time()
+        if any(k not in self.motor_samples or not 0 <= now - self.motor_samples[k][0] <= .015
+               for k in MOTORS):
+            return None
+        return tuple(self.motor_samples[k] for k in sorted(MOTORS))
 
     def _drain(self):
         for _ in range(512):

@@ -612,11 +612,11 @@ def _stream(step, arm, stop, *, collision_check=True):
             f"opening {final[6]*1000:.2f} mm. Reobserve before assuming task success.")
 
 
-def recover_zero(obs, live, stop, *, collision_check):
+def recover_zero(obs, live, stop, *, collision_check, manual=False):
     """One low-speed boundary target. Never serialize an illegal ramp prefix."""
     from . import piper_path
     route = piper_path.zero_route(obs.q, stop.check)
-    confirm_arrival(obs, route[0], stop, recovery=True)
+    confirm_arrival(obs, route[0], stop, recovery=True, manual=manual)
     stop.check()
     motion_log.record("zero_recovery", actual=route[0], target=route[1], depth=collision_check)
     token = piper_path.ZERO_RECOVERY.set(True)
@@ -810,7 +810,65 @@ class ArrivalPending(RuntimeError):
         self.actual = np.array(actual, copy=True)
 
 
-def confirm_arrival(obs, expected, stop, *, recovery=False):
+class _ReturnStartReview:
+    """Independent manual-start evidence, never a substitute for command feedback."""
+
+    def __init__(self):
+        self.last = None
+        self.since = None
+        self.stationary = False
+        self.samples = 0
+        self.peak = np.zeros(6, dtype=int)
+        self.reason = "no complete motor sample"
+
+    def update(self, reader, frames, actual, status, dwell):
+        if status not in (0, 1):
+            raise RuntimeError(f"Invalid manual return motion status {status}")
+        sample = reader.startup_sample()
+        if sample is None:
+            self.reason = "missing or stale motor current feedback"
+            self.since = self.last = None
+            self.stationary = False
+            return
+        stamps, speeds, currents, positions = zip(*sample)
+        if self.last is not None and any(t <= prev for t, prev in zip(stamps, self.last)):
+            raise RuntimeError("Repeated motor sample during manual return review")
+        if any(abs(current) >= 32767 for current in currents):
+            raise RuntimeError("Invalid or saturated motor current during manual return review")
+        self.last = stamps
+        self.samples += 1
+        self.peak = np.maximum(self.peak, np.abs(currents))
+        # 0x155..157 are commands, not a readback of the internal MOVE_J
+        # target. MotionFeedback rejects their presence during this review.
+        # Likewise 0x2AA..2AC reflect MOVE_P IK and can be stale in MOVE_J.
+        if not dwell.steady_sample or not piper_servo.motors_quiet(np.asarray(speeds) * .001):
+            self.since = None
+        elif self.since is None:
+            self.since = reader.joint_time
+        duration = 0. if self.since is None else reader.joint_time - self.since
+        self.stationary = dwell.still and dwell.pose_stable and duration >= .30
+        self.reason = "insufficient continuous standstill"
+        if self.stationary:
+            self.reason = ("stationary, previous MOVE_J target unconfirmed" if status == 1
+                           else "stationary, firmware arrival dwell incomplete")
+        motion_log.record("return_start_sample", current_ma=currents, motor_position_raw=positions,
+                          joint_rad=actual[:6], status_bytes=list(frames[0x2A1]),
+                          quiet_ms=duration*1000, stationary=self.stationary)
+
+    def finish(self, obs, status, ready):
+        if binding() != obs.binding or tx_count(obs.binding[1]) != obs.tx or competing_controller_processes():
+            raise RuntimeError("Control ownership changed during manual return review")
+        motion_log.record("return_start_review", samples=self.samples, stationary=self.stationary,
+                          peak_current_ma=self.peak if self.samples else None, motion_status=status,
+                          previous_move_j_target=None, ready=ready,
+                          reason="confirmed" if ready else self.reason)
+        if not ready:
+            load = f"peak |current| mA {self.peak.tolist()}" if self.samples else "load unknown"
+            raise RuntimeError(f"Manual return blocked: {self.reason}, motion_status={status}, "
+                               f"{load}. No recovery command sent.")
+
+
+def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False):
     """Do not open the SDK or publish a hold while waiting for arrival."""
     from . import piper_path
     name = obs.binding[1]
@@ -818,6 +876,8 @@ def confirm_arrival(obs, expected, stop, *, recovery=False):
         raise RuntimeError("CAN changed before arrival recheck")
     receiver = MotionFeedback(name)
     receiver.monitor_motors = True
+    receiver.review_start = manual
+    review = _ReturnStartReview() if manual else None
     dwell = piper_servo.EndpointDwell()
     deadline = time.monotonic() + 1.
     extended = False
@@ -841,11 +901,19 @@ def confirm_arrival(obs, expected, stop, *, recovery=False):
                 extended = True
                 deadline += 1.
                 motion_log.record("recovery_wait", motion_status=status, extra_s=1.)
+            if review is not None:
+                review.update(reader, frames, actual, status, dwell)
+                if not review.stationary:
+                    continue
             if arrived and dwell.still:
                 stop.check()
                 if binding() != obs.binding or tx_count(name) != obs.tx:
                     raise RuntimeError("CAN changed during arrival recheck")
+                if review is not None:
+                    review.finish(obs, status, True)
                 return
+    if review is not None:
+        review.finish(obs, status, False)
     phase = "Before limit recovery" if recovery else "Arrival review"
     raise RuntimeError(f"{phase}: Firmware arrival not confirmed "
                        f"(motion_status={status}, motor quiet={dwell.quiet_ms:.0f} ms). "

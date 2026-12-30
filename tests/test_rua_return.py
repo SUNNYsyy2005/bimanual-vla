@@ -226,3 +226,62 @@ def test_driver_limits_pinned_before_planning_and_rechecked(monkeypatch, case):
         assert piper_limits.DRIVER_LIMITS.get() is None
         driver.JointCtrl.assert_not_called()
         driver.GripperCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ready", "late", "pending", "missing", "owner", "fault", "moving", "saturated"])
+def test_manual_recovery_start_review(monkeypatch, case):
+    from types import SimpleNamespace
+    from tests.rua_fakes import mock_motion_feedback
+    arm = home.arm
+    reader = mock_motion_feedback(monkeypatch)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", lambda _: 1)
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: case == "owner")
+    monkeypatch.setattr(arm, "feedback", lambda _: START)
+    monkeypatch.setattr(arm, "time", SimpleNamespace(monotonic=lambda: reader.joint_time))
+    monkeypatch.setattr(arm, "execute_route", Mock(side_effect=AssertionError("sent motion")))
+    original = reader.read
+
+    def frames():
+        data = original()
+        if case == "pending" or (case == "late" and reader.joint_time < 2.2):
+            data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
+        if case == "fault":
+            data[0x2A1] = bytes([1, 7, 1, 0, 0, 0, 0, 0])
+        return data
+
+    reader.read = frames
+    def sample():
+        if case == "missing":
+            return None
+        return tuple((reader.joint_time, 0, 32767 if case == "saturated" else -5-i, i)
+                     for i in range(6))
+
+    reader.startup_sample = sample
+    if case == "moving":
+        reader.motor_speeds = lambda: (.05,)*6
+    obs = arm.Observation(ID, 1., START, 1)
+    stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
+    if case in ("ready", "late"):
+        arm.confirm_arrival(obs, START, stop, recovery=True, manual=True)
+        assert reader.joint_time >= (1.30 if case == "ready" else 2.4)
+    else:
+        error = {"pending": "stationary, previous MOVE_J target unconfirmed.*10",
+                 "missing": "missing or stale", "owner": "ownership",
+                 "fault": "collision", "moving": "insufficient continuous", "saturated": "saturated"}
+        with pytest.raises(RuntimeError, match=error[case]):
+            arm.recover_zero(obs, None, stop, collision_check=False, manual=True)
+    arm.execute_route.assert_not_called()
+    reader.expect.assert_not_called()
+
+
+@pytest.mark.parametrize("stamp", [0., 98., 100., float("nan")])
+def test_return_command_cache_only_vetoes(stamp):
+    driver = Mock()
+    driver.GetArmJointCtrl.return_value.time_stamp = stamp
+    if stamp < 100:
+        home._check_command_cache(driver, 100.)
+    else:
+        with pytest.raises(RuntimeError, match="control traffic|Invalid MOVE_J"):
+            home._check_command_cache(driver, 100.)
+    driver.JointCtrl.assert_not_called()

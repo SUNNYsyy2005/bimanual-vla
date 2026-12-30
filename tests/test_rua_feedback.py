@@ -272,3 +272,18 @@ def test_idle_zero_returns_on_25_ms_boundary():
             sample[5] = 0
         idle_cycle(rx, k, sample)
     assert rx.idle_zero.zero_frames == 5 and rx.idle_zero.settled
+
+
+def test_return_motor_samples_are_fresh_signed_and_complete(monkeypatch):
+    from bimanual_vla.rua import piper_feedback as feedback
+    rx = MotionFeedback("fake")
+    rx.monitor_motors = rx.review_start = True
+    monkeypatch.setattr(feedback.time, "time", lambda: 1.01)
+    for i in range(6):
+        assert rx.startup_sample() is None
+        rx.accept(0x251+i, struct.pack(">hhi", 0, -10-i, 200+i), 0, 1.)
+    assert rx.startup_sample()[5] == (1., 0, -15, 205)
+    monkeypatch.setattr(feedback.time, "time", lambda: 1.02)
+    assert rx.startup_sample() is None
+    with pytest.raises(RuntimeError, match="discontinuity"):
+        rx.accept(0x251, bytes(8), 0, 1.02)

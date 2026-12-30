@@ -45,6 +45,21 @@ def _joint_route(current, target):
         return np.linspace(current, np.r_[target[:6], current[6]], steps + 1)
 
 
+def _check_command_cache(driver, connected_at):
+    """Check for control traffic during SDK setup, before the raw monitor opens."""
+    # The aggregate does not timestamp all three joint pairs independently.
+    # A fresh packet is a veto, never evidence of a safe controller target.
+    msg = driver.GetArmJointCtrl()
+    stamp = float(msg.time_stamp)
+    if not math.isfinite(stamp) or stamp < 0:
+        raise RuntimeError("Invalid MOVE_J command timestamp")
+    recent = stamp > 0 and stamp >= connected_at
+    motion_log.record("return_command_cache", observed_since_connect=recent,
+                      timestamp=stamp or None, controller_target_known=False)
+    if recent:
+        raise RuntimeError("Joint control traffic detected during manual return connection")
+
+
 def run(identity, target, live, cameras, stop, report, *, collision_check):
     with ExitStack() as stack:
         stack.enter_context(motion_log.session(stop))
@@ -61,6 +76,7 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
                 raise ValueError("Return requires calibrated RGB-D cameras for this arm.")
         stop.writer = EpisodeWriter(identity)
         stack.callback(stop.writer.close)
+        connected_at = time.time()
         stop.writer.prepare_limits(stop)
         arm.check_limits(target, piper_path.joint_limits(), phase="Saved home")
         stop.check()
@@ -68,12 +84,14 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         current = np.asarray(obs.q)
         motion_log.record("return_home", actual=current, target=target, depth=collision_check)
         if arm.outside_limits(current, piper_path.joint_limits()):
+            if stop.writer.driver is not None:
+                stop.writer.pool.submit(_check_command_cache, stop.writer.driver, connected_at).result()
             boundary = piper_path.zero_route(current, stop.check)[-1]
             preview = _joint_route(boundary, target)
             if preview is not None:
                 piper_path.preview(preview, stop.check)
-            report("Recovering right arm joint limit offset before return…")
-            recovered = arm.recover_zero(obs, stream, stop, collision_check=collision_check)
+            report("Checking right arm standstill, drive load and previous target before return…")
+            recovered = arm.recover_zero(obs, stream, stop, collision_check=collision_check, manual=True)
             stop.check()
             obs = _observe(identity, stream)
             arm.verify_recovery(obs, recovered)
