@@ -36,3 +36,5 @@ monitoring_data/*
 artifacts/
 eval_artifacts/
 tmp_eval_videos/
+
+/.piper-v3/

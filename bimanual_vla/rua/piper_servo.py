@@ -255,6 +255,7 @@ class EpisodeWriter:
         limits = validated_limits(limits)
         self.limit_token = DRIVER_LIMITS.set(limits)
         motion_log.record("driver_config", limits=limits,
+                          protocol=str(getattr(self.driver, "_vla_protocol", "unknown")),
                           firmware=str(getattr(self.driver, "_vla_firmware_version", "") or "unknown"),
                           speed_unit_verified=bool(getattr(self.driver, "_vla_speed_unit_verified", False)))
 

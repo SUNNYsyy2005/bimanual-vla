@@ -37,10 +37,7 @@ from bimanual_vla.data.contract import (
     gripper_opening_m,
     next_observation_timestamps,
 )
-try:
-    from piper_sdk import C_PiperInterface_V2
-except ModuleNotFoundError:  # Allow contract tooling/tests off the robot host.
-    C_PiperInterface_V2 = None  # type: ignore[assignment]
+from bimanual_vla.piper_interface import create_interface
 from bimanual_vla.collection.trajectory import TrajectoryRecorder
 
 DEFAULT_LEFT_MASTER = "can0"
@@ -60,7 +57,7 @@ _RAD_FACTOR = 57295.7795
 _M_FACTOR = 1_000_000.0
 
 
-def _read_7d(arm: C_PiperInterface_V2) -> np.ndarray:
+def _read_7d(arm) -> np.ndarray:
     """Read six measured joint radians plus v3 opening fraction."""
     joints_message = arm.GetArmJointMsgs().joint_state
     gripper_message = arm.GetArmGripperMsgs().gripper_state
@@ -79,7 +76,7 @@ def _read_7d(arm: C_PiperInterface_V2) -> np.ndarray:
     return np.append(joints, gripper_opening_fraction(opening_m)).astype(np.float32)
 
 
-def _read_eef_10d(arm: C_PiperInterface_V2) -> tuple[np.ndarray, np.ndarray]:
+def _read_eef_10d(arm) -> tuple[np.ndarray, np.ndarray]:
     """Read measured absolute EEF state and diagnostic 7D joint state."""
     qpos = _read_7d(arm)
     pose = arm.GetArmEndPoseMsgs().end_pose
@@ -91,7 +88,7 @@ def _read_eef_10d(arm: C_PiperInterface_V2) -> tuple[np.ndarray, np.ndarray]:
     return build_delivery_state(xyz_m, rotation, gripper_opening_m(qpos[6])), qpos
 
 
-def _send_7d(arm: C_PiperInterface_V2, target: np.ndarray):
+def _send_7d(arm, target: np.ndarray):
     """Send v3 absolute joint target with opening fraction gripper."""
     values = np.asarray(target, dtype=np.float64)
     if values.shape != (7,):
@@ -154,7 +151,7 @@ class KeyListener:
         return "q"
 
 
-def _reset_one_arm(arm: C_PiperInterface_V2, current: np.ndarray, target: np.ndarray):
+def _reset_one_arm(arm, current: np.ndarray, target: np.ndarray):
     steps = max(1, int(RESET_DURATION_S * RESET_HZ))
     arm.ModeCtrl(0x01, 0x01, RESET_SPEED_PCT, 0x00)
     time.sleep(0.05)
@@ -219,10 +216,8 @@ def auto_reset_all(lm, ls, rm, rs, start_14d: np.ndarray):
     print(" done.")
 
 
-def connect_arm(can_name: str, role: str) -> C_PiperInterface_V2:
-    if C_PiperInterface_V2 is None:
-        raise RuntimeError("piper_sdk is not installed; run teleop on the Piper host")
-    arm = C_PiperInterface_V2(can_name, judge_flag=False, can_auto_init=False)
+def connect_arm(can_name: str, role: str):
+    arm = create_interface(can_name)
     arm.ConnectPort(can_init=True, piper_init=True)
     time.sleep(0.3)
     print(f"  {role} ({can_name}) connected.")

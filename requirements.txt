@@ -23,7 +23,7 @@ torchcodec==0.5
 safetensors==0.8.0
 
 # Piper hardware and Policy transport
-piper_sdk==0.6.1
+piper_sdk==0.7.0a1
 # Local state-to-state S curves; optional servo is enabled in the robot GUI.
 ruckig==0.12.2
 python-can==4.6.1

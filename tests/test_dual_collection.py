@@ -186,7 +186,7 @@ def test_physical_arm_label_must_agree_with_wrist():
 
 def test_old_20hz_and_new_30hz_keep_their_own_rate(tmp_path):
     from bimanual_vla.collection.session import CollectionConfig
-    assert CollectionConfig().capture_fps == CollectionConfig().camera_fps == 30
+    assert CollectionConfig(can_name="mock0").capture_fps == CollectionConfig(can_name="mock0").camera_fps == 30
     for fps in (20, 30):
         source = tmp_path / f"raw_{fps}"
         source.mkdir()
@@ -240,7 +240,7 @@ def test_actual_session_dual_capture_uses_camera_paced_30hz_and_sdk_stamps(tmp_p
         state = build_delivery_state([step*.01, 0, .2], np.eye(3), step*.1*.07)
         return RobotStateSample(state, qpos, timestamp, {"left_joint":timestamp-.002,"left_eef":timestamp,"left_gripper":timestamp-.001})
     robot = SimpleNamespace(DisconnectPort=lambda: None)
-    session = CollectionSession(CollectionConfig(output_dir=tmp_path, arm_side="left", record_both=True),
+    session = CollectionSession(CollectionConfig(can_name="mock0", output_dir=tmp_path, arm_side="left", record_both=True),
         robot_connect=lambda _:robot, camera_factory=Cameras, state_reader=read_state,
         camera_verifier=lambda cameras,fps:{}, gripper_command_reader=lambda robot:(None,None))
     session.connect()
@@ -260,10 +260,11 @@ def test_actual_session_dual_capture_uses_camera_paced_30hz_and_sdk_stamps(tmp_p
 def test_single_collection_inherits_side_specific_wrist_selector(side):
     from bimanual_vla.collection.session import CollectionConfig
     from bimanual_vla.collection.output import _camera_devices
-    config = CollectionConfig(arm_side=side, cam_left_wrist_device="left-camera",
+    config = CollectionConfig(can_name="mock0", arm_side=side, cam_high_device="auto",
+                              cam_wrist_device="auto", cam_left_wrist_device="left-camera",
                               cam_right_wrist_device="right-camera")
     assert config.camera_devices == {"cam_high": "auto", f"cam_{side}_wrist": f"{side}-camera"}
     assert _camera_devices(config, EpisodeContract(arm_side=side)) == config.camera_devices
-    override = CollectionConfig(arm_side=side, cam_wrist_device="explicit-camera",
+    override = CollectionConfig(can_name="mock0", arm_side=side, cam_wrist_device="explicit-camera",
                                 cam_left_wrist_device="left-camera", cam_right_wrist_device="right-camera")
     assert override.camera_devices[f"cam_{side}_wrist"] == "explicit-camera"

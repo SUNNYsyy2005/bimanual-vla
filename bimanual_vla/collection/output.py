@@ -54,10 +54,7 @@ except ModuleNotFoundError:
         def __init__(self):
             raise RuntimeError("teleop/piper_sdk is not installed in this environment")
 
-try:
-    from piper_sdk import C_PiperInterface_V2
-except ModuleNotFoundError:  # Allows schema/tests to run without the hardware SDK.
-    C_PiperInterface_V2 = None  # type: ignore[assignment]
+from bimanual_vla.piper_interface import create_interface
 
 
 RAD_FACTOR = 57295.7795  # Piper unit: 0.001 degree -> rad
@@ -407,19 +404,11 @@ def reset_robot_arms(
         raise RuntimeError(f"failed to reset bimanual output arms: {failures[0]}") from failures[0]
 
 
-def connect(can_name: str) -> Any:
+def connect(can_name: str, *, probe_version: bool = False) -> Any:
     """Subscribe to feedback without changing the arm's control mode."""
-    if C_PiperInterface_V2 is None:
-        raise RuntimeError("piper_sdk is not installed; run this collector in the Piper hardware environment")
     can_name = resolve_can_selector(can_name)
     require_can_interface_up(can_name)
-    piper = C_PiperInterface_V2(can_name, judge_flag=False, can_auto_init=False)
-    piper.CreateCanBus(
-        can_name=can_name,
-        bustype="socketcan",
-        expected_bitrate=1_000_000,
-        judge_flag=False,
-    )
+    piper = create_interface(can_name, passive=not probe_version)
     try:
         # Feedback is broadcast by the powered arm. Initialization and ModeCtrl
         # writes are unnecessary for recording and can interrupt teleoperation.

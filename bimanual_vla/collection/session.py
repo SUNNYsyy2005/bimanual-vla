@@ -6,6 +6,7 @@ from bimanual_vla.collection.can_identity import resolve_can_pair
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 import tempfile
 from typing import Any, Callable
@@ -154,7 +155,7 @@ class CollectionSession:
     def __init__(
         self,
         config: CollectionConfig,
-        robot_connect: Callable[[str], Any] = connect,
+        robot_connect: Callable[[str], Any] | None = None,
         camera_factory: Callable[..., CameraCapture] = CameraCapture,
         state_reader: Callable[[Any], RobotStateSample | tuple[Any, Any]] | None = None,
         gripper_command_reader: Callable[[Any], Any | None] | None = None,
@@ -163,7 +164,8 @@ class CollectionSession:
         quest_controller_factory: Callable[..., Any] | None = None,
     ):
         self.config = config
-        self._robot_connect = robot_connect
+        self._robot_connect = (robot_connect if robot_connect is not None else
+                               partial(connect, probe_version=config.control_source == "quest_vr"))
         self._camera_factory = camera_factory
         self._state_reader = state_reader or (
             lambda robot: read_robot_sample(

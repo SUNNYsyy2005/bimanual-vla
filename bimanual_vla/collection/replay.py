@@ -242,7 +242,7 @@ class PiperReplayHardware:
                 self.locks.append(lock)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.monitors[side] = RemoteCommandMonitor(interfaces[side])
-                self.arms[side] = connect(self.selectors[side])
+                self.arms[side] = connect(self.selectors[side], probe_version=True)
         except BaseException:
             self.close()
             raise

@@ -114,11 +114,20 @@ def query_limits(piper, timeout=2.0):
         # The SDK exposes a shared aggregate, updated one motor at a time.
         # Its timestamp and prefilled motor numbers do not prove all six
         # replies have arrived. Copy values and wait for stable valid data.
-        snapshot = tuple((motors[i].motor_num, motors[i].min_angle_limit,
-                          motors[i].max_angle_limit, motors[i].max_joint_spd)
-                         for i in range(1, 7))
-        if msg.time_stamp >= started and all(row[0] == i for i, row in enumerate(snapshot, 1)):
+        rows = tuple(motors[i] for i in range(1, 7))
+        snapshot = tuple((m.motor_num, m.min_angle_limit, m.max_angle_limit, m.max_joint_spd)
+                         for m in rows)
+        fresh = msg.time_stamp >= started
+        if getattr(piper, "_vla_per_motor_timestamps", False) is True:
+            fresh = fresh and all(getattr(m, "_vla_received_at", 0) >= started for m in rows)
+        if fresh and all(row[0] == i for i, row in enumerate(snapshot, 1)):
             firmware = firmware_reader() if callable(firmware_reader) else None
+            detected = getattr(piper, "_vla_detected_firmware", None)
+            if isinstance(detected, str) and detected:
+                if (joint_speed_unit(firmware) is not None
+                        and _firmware_text(firmware).removeprefix("S-") != detected.removeprefix("S-")):
+                    raise RuntimeError("Piper firmware changed during driver query")
+                firmware = detected
             firmware_text = _firmware_text(firmware)
             unit = joint_speed_unit(firmware)
             if unit is None and callable(firmware_reader):

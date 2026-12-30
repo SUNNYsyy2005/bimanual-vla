@@ -14,7 +14,7 @@ Default: left_can="can0", right_can="can1". Verify with `ip link show` or `ls /s
 import math
 import time
 import numpy as np
-from piper_sdk import C_PiperInterface_V2
+from bimanual_vla.piper_interface import create_interface
 
 from bimanual_vla.data.action_conventions import NEW_GRIPPER_SEMANTICS
 from bimanual_vla.data.contract import LEGACY_GRIPPER_OPENING_METRES_SEMANTICS
@@ -95,15 +95,15 @@ def _gripper_mm01_to_m(gripper_state) -> float:
 
 
 class SingleArm:
-    """Wraps one C_PiperInterface_V2 instance."""
+    """Wraps one Piper SDK instance."""
 
     def __init__(self, can_name: str, speed_pct: int = 30):
-        # judge_flag=False: skip CAN port validation (needed when can0/can1 not yet up)
-        # can_auto_init=False: defer CAN init to connect()
-        self._arm = C_PiperInterface_V2(can_name, judge_flag=False, can_auto_init=False)
+        self._can_name = can_name
+        self._arm = None
         self._speed_pct = speed_pct
 
     def connect(self):
+        self._arm = create_interface(self._can_name)
         self._arm.ConnectPort(can_init=True, piper_init=True)
         time.sleep(0.5)
         try:
@@ -121,6 +121,8 @@ class SingleArm:
         time.sleep(0.05)
 
     def disconnect(self):
+        if self._arm is None:
+            return
         try:
             self._arm.DisablePiper()
         finally:
@@ -164,7 +166,7 @@ class SingleArm:
         self._arm.ModeCtrl(0x01, 0x01, pct, 0x00)
 
     @property
-    def raw(self) -> C_PiperInterface_V2:
+    def raw(self):
         return self._arm
 
 

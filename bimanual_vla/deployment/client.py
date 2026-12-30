@@ -573,17 +573,11 @@ def resolve_client_runtime_rates(
 
 def connect_piper(can_name: str) -> Any:
     """Connect for feedback; this alone does not enable or command the arm."""
-    from piper_sdk import C_PiperInterface_V2
+    from bimanual_vla.piper_interface import create_interface
 
     can_name = resolve_can_selector(can_name)
     require_can_interface_up(can_name)
-    piper = C_PiperInterface_V2(can_name, judge_flag=False, can_auto_init=False)
-    piper.CreateCanBus(
-        can_name=can_name,
-        bustype="socketcan",
-        expected_bitrate=1_000_000,
-        judge_flag=False,
-    )
+    piper = create_interface(can_name)
     piper.ConnectPort(can_init=True, piper_init=True)
     time.sleep(0.5)
     try:

@@ -80,7 +80,8 @@ import pyarrow
 import scipy
 from PIL import Image
 from openpi_client import websocket_client_policy
-from piper_sdk import C_PiperInterface_V2
+import bimanual_vla
+from piper_sdk import C_PiperInterface_V2, C_PiperInterface_V3
 
 print("Python dependencies: OK")
 PY
@@ -301,11 +302,13 @@ environment and rollout commands.
 
 ### `ModuleNotFoundError: piper_sdk`
 
-Confirm the active environment and reinstall the pinned SDK:
+Run from the checkout root in an environment with python-can and typing_extensions.
+The launcher and Python modules prefer the checkout-local SDK. This keeps
+the V3 pre-release separate from other projects. Restart the GUI after installing.
 
 ```bash
 conda activate dual_arm
-python -m pip install piper_sdk==0.6.1
+python -m pip install --no-deps --target .piper-v3 piper_sdk==0.7.0a1
 ```
 
 ### `No such device: can0`

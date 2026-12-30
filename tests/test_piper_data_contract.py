@@ -240,11 +240,11 @@ class RobotStateReaderTest(unittest.TestCase):
         from bimanual_vla.collection.output import connect
         piper = Mock()
         with patch("bimanual_vla.collection.output.require_can_interface_up"), patch(
-            "bimanual_vla.collection.output.C_PiperInterface_V2", return_value=piper
-        ):
+            "bimanual_vla.collection.output.create_interface", return_value=piper
+        ) as factory:
             self.assertIs(connect("can0"), piper)
+        factory.assert_called_once_with("can0", passive=True)
         self.assertEqual(piper.method_calls, [
-            call.CreateCanBus(can_name="can0", bustype="socketcan", expected_bitrate=1_000_000, judge_flag=False),
             call.ConnectPort(can_init=True, piper_init=False),
         ])
 
@@ -253,7 +253,7 @@ class RobotStateReaderTest(unittest.TestCase):
         piper = Mock()
         piper.ConnectPort.side_effect = RuntimeError("connection failed")
         with patch("bimanual_vla.collection.output.require_can_interface_up"), patch(
-            "bimanual_vla.collection.output.C_PiperInterface_V2", return_value=piper
+            "bimanual_vla.collection.output.create_interface", return_value=piper
         ), self.assertRaisesRegex(RuntimeError, "connection failed"):
             connect("can0")
         piper.DisconnectPort.assert_called_once()
@@ -443,7 +443,7 @@ class CollectionSessionTest(unittest.TestCase):
             def fail_validation(path, target_fps):
                 raise ValueError("synthetic validation failure")
             session = CollectionSession(
-                CollectionConfig(output_dir=output_dir), robot_connect=lambda can_name: FakePiper(), camera_factory=FakeCameras,
+                CollectionConfig(output_dir=output_dir, can_name="mock0"), robot_connect=lambda can_name: FakePiper(), camera_factory=FakeCameras,
                 state_reader=lambda robot: (state, np.zeros(7, dtype=np.float32)), camera_verifier=lambda cameras, fps: {}, episode_validator=fail_validation,
             )
             session.connect(); session.start_episode("pick_cube", "pick up the cube"); session.capture_once(); session.stop_episode()

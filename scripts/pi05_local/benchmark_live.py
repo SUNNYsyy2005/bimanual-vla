@@ -31,7 +31,7 @@ def main():
     configure(args.source)
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import cv2
-    from piper_sdk import C_PiperInterface_V2
+    from bimanual_vla.piper_interface import create_interface
     from bimanual_vla.collection.camera import CameraCapture
     from bimanual_vla.deployment.client import (read_output_qpos, policy_observation_state,
                                               validate_policy_metadata)
@@ -75,8 +75,7 @@ def main():
     started = time.monotonic()
     try:
         for side, can_name in [('left', args.left_can), ('right', args.right_can)]:
-            arm = C_PiperInterface_V2(can_name, judge_flag=False, can_auto_init=False)
-            arm.CreateCanBus(can_name=can_name, bustype='socketcan', expected_bitrate=1000000, judge_flag=False)
+            arm = create_interface(can_name, passive=True)
             # Receive and parse only: skip SDK initialization queries and all enable/control commands.
             arm.ConnectPort(can_init=True, piper_init=False)
             pipers[side] = arm

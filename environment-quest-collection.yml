@@ -16,7 +16,7 @@ dependencies:
       # Resolve saved RealSense identities to V4L2 nodes (USB IDs can differ).
       - pyrealsense2==2.59.1.11053
       - pyarrow==25.0.0
-      - piper_sdk==0.6.1
+      - piper_sdk==0.7.0a1
       - python-can==4.6.1
       # Existing hardware replay only; Quest collection does not call Ruckig.
       - ruckig==0.12.2
