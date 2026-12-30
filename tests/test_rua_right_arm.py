@@ -348,3 +348,23 @@ def test_execute_route_enabled_runs_monitor_and_joins(monkeypatch, far_rows):
     assert live.fresh.called
     assert np.allclose(final, q1, atol=1e-4)
     assert threading.active_count() <= threads_before
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_feedback_timeout_identifies_bus_and_missing_frames(monkeypatch, partial):
+    import struct
+    from unittest.mock import MagicMock
+    fake = MagicMock()
+    reader = fake.return_value.__enter__.return_value
+    packets = [(struct.pack("=IB3x8s", 0x2A1, 8, bytes(8)), [], 0, None)] if partial else []
+    reader.recvmsg.side_effect = packets + [r.socket.timeout("timed out")]
+    monkeypatch.setattr(r.socket, "socket", fake)
+    record = MagicMock()
+    monkeypatch.setattr(r.motion_log, "record", record)
+    with pytest.raises(RuntimeError, match="CAN feedback timed out on canFake") as error:
+        r.feedback("canFake")
+    assert ("Missing" if partial else "No CAN traffic") in str(error.value)
+    missing = [f"0x{k:03X}" for k in sorted(r.FRAME_IDS) if not partial or k != 0x2A1]
+    record.assert_called_once_with("feedback_timeout", interface="canFake",
+                                   packets=int(partial), missing=missing)
+    reader.send.assert_not_called()

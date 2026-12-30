@@ -93,15 +93,32 @@ def idle_feedback(obs):
 def feedback(name):
     """Fresh V2 frames only. No SDK initialization or transmit during preview."""
     frames = {}
+    received = 0
+
+    def timeout_error():
+        missing = [f"0x{k:03X}" for k in sorted(FRAME_IDS - frames.keys())]
+        motion_log.record("feedback_timeout", interface=name, packets=received, missing=missing)
+        if not received:
+            detail = "No CAN traffic. Check right arm power and CAN cable."
+        elif missing:
+            detail = "Missing " + ", ".join(missing)
+        else:
+            detail = "Feedback arrived too late."
+        return RuntimeError(f"Right arm CAN feedback timed out on {name} (60 ms). {detail}")
+
     deadline = time.monotonic() + .06
     with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
         bus.bind((name,))
         while frames.keys() != FRAME_IDS:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError("Incomplete right arm feedback.")
+                raise timeout_error()
             bus.settimeout(remaining)
-            packet, _, flags, _ = bus.recvmsg(16)
+            try:
+                packet, _, flags, _ = bus.recvmsg(16)
+            except socket.timeout as exc:
+                raise timeout_error() from exc
+            received += 1
             key, size, data = struct.unpack("=IB3x8s", packet)
             if 0x150 <= key <= 0x159:
                 # SocketCAN marks local traffic, but cannot identify which
@@ -112,7 +129,7 @@ def feedback(name):
             if key in FRAME_IDS and size == 8:
                 frames[key] = data
     if time.monotonic() > deadline:
-        raise RuntimeError("Right feedback timed out.")
+        raise timeout_error()
     return _decode(frames)
 
 
