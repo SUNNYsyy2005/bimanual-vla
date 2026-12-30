@@ -1139,6 +1139,34 @@ def _check_jaw_tracking(actual, last, frames, start, target, phase):
         raise RuntimeError(f"{exc}. " + _jaw_feedback(frames, start, target, actual[6])) from exc
 
 
+def _review_motion_limit(reader, axis, limits, actual, last, command, tracking, guard, tick):
+    """Keep the last command unchanged. The normal sender checks the second clean pose."""
+    started = reader.joint_time
+    deadline = time.monotonic() + .020
+    sent = reader.command_time
+    motion_log.record("limit_review", joint=axis+1, tick=tick, actual=actual, reference=last)
+    reader.review_limits = limits
+    try:
+        for count in (1, 2):
+            guard()
+            if not tracking.ready(actual, last, reader, "Limit review"):
+                raise RuntimeError("Tracking deviation during limit review")
+            previous = reader.joint_time
+            frames = reader.read()
+            guard()
+            if (reader.command_time != sent or not previous < reader.joint_time <= started + .020
+                    or time.monotonic() > deadline):
+                raise RuntimeError("Late or inconsistent feedback during limit review")
+            actual = _decode(frames)
+            check_limits(actual, limits, phase="Limit review")
+            check_pose(actual, command, tracking=True, phase="Limit review", joint_limit=MAX_LEAD_RAD)
+            motion_log.record("limit_review_sample", joint=axis+1, tick=tick, sample=count,
+                              feedback_time=reader.joint_time, actual=actual)
+        return frames, actual
+    finally:
+        reader.review_limits = None
+
+
 def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                   first=True, collision_check=True, planned=None, intermediate=False, origin_tx=None):
     import threading
@@ -1290,6 +1318,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             recovery = None
             hold = None
             tick = 0
+            limit_reviewed = False
             for tick, (_, command) in enumerate(commands, 1):
                 while True:
                     guard()
@@ -1309,6 +1338,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                       torque_nm=_torque(frames), command_time=reader.command_time,
                                       jaw_time=getattr(reader, "jaw_time", None),
                                       depth=completed, feedback_time=reader.joint_time)
+                    if (not limit_reviewed and last is not start and not grip and not startup
+                            and not zero_recovery and not pauses and jaw_hold is None
+                            and CARRIED_WIDTH.get() is None and piper_limits.DRIVER_LIMITS.get() is not None
+                            and outside_limits(actual, limits)):
+                        axis = piper_limits.inward_feedback_axis(actual, last, command, planned, limits)
+                        if axis is not None:
+                            limit_reviewed = True
+                            frames, actual = _review_motion_limit(
+                                reader, axis, limits, actual, last, command, tracking, guard, tick)
+                            clock.after_feedback_wait()
                     check_limits(actual, limits, measured=startup, phase="Motion feedback")
                     check_carry_width(actual)
                     check_inward(actual, previous_actual, "Motion feedback", feedback_limits)

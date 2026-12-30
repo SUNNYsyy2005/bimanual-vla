@@ -5,6 +5,7 @@ import numpy as np
 
 from bimanual_vla.deployment.gripper_limits import GRIPPER_MAX_M
 from bimanual_vla.deployment.hardware_safety import NOMINAL_JOINT_LIMITS_RAD
+from bimanual_vla.deployment.piper_execution import RAD_FACTOR, joint_units
 
 START_OFFSET_RAD = math.radians(1.)
 DRIVER_LIMITS = ContextVar("rua_driver_limits", default=None)
@@ -28,6 +29,25 @@ def outside_limits(q, limits=None):
     if limits is None:
         limits = feedback_limits()
     return any(not low <= value <= high for value, (low, high) in zip(q[:6], limits))
+
+
+def inward_feedback_axis(actual, last, upcoming, goal, limits):
+    """One feedback count only. No tolerance is applied to a target."""
+    axes = [i for i, (low, high) in enumerate(limits) if not low <= actual[i] <= high]
+    if len(axes) != 1:
+        return None
+    i = axes[0]
+    low, high = limits[i]
+    sign, edge = (1, low) if actual[i] < low else (-1, high)
+    if abs(actual[i] - edge) > 1 / RAD_FACTOR + 1e-12:
+        return None
+    for q in (last, upcoming, goal):
+        check_limits(q, limits, phase="Limit review target")
+    next_angle = joint_units(upcoming[:6])[i] / RAD_FACTOR
+    if (sign * (last[i] - edge) <= 0 or sign * (next_angle - last[i]) < 0
+            or sign * (goal[i] - last[i]) < 0):
+        return None
+    return i
 
 
 def inward(value, previous, low, high):

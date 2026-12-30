@@ -5,7 +5,7 @@ import socket
 import struct
 import time
 
-from bimanual_vla.deployment.piper_execution import firmware_fault
+from bimanual_vla.deployment.piper_execution import firmware_fault, RAD_FACTOR
 
 from . import motion_log
 
@@ -305,6 +305,7 @@ class MotionFeedback:
         self.j4 = None
         self.idle_zero = None
         self.zero_review = None
+        self.review_limits = None
         self.monitor_motors = False
         self.motors = {}
         self.review_start = False
@@ -366,6 +367,15 @@ class MotionFeedback:
             raise RuntimeError(f"Unexpected control frame 0x{key:03X} on {self.name} ({source})")
         if self.zero_review is not None:
             self.zero_review.accept(key, data, stamp)
+        if self.review_limits is not None and 0x2A5 <= key <= 0x2A7:
+            # A later good packet in the same socket drain must not hide a
+            # second excursion. Reject duplicate timestamps as evidence too.
+            if stamp <= self.stamps[key]:
+                raise RuntimeError("Repeated joint packet during limit review")
+            for i, raw in enumerate(struct.unpack(">ii", data), 2*(key-0x2A5)):
+                low, high = self.review_limits[i]
+                if not low <= raw / RAD_FACTOR <= high:
+                    raise RuntimeError(f"J{i+1} outside driver limits during limit review")
         if self.idle_zero is not None:
             self.idle_zero.accept(key, data, stamp)
             if key in MOTORS and not (self.j4 is not None and key == 0x254):

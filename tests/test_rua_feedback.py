@@ -380,3 +380,98 @@ def test_review_returns_new_raw_sample_and_checks_tx(monkeypatch):
     result = arm._review_zero("fake", reference, sample, "test", lambda: None, reader=rx)
     assert result[2] == pytest.approx(-64/arm.RAD_FACTOR)
     assert rx.zero_review is None and sample[2] == 0 and rx.joint_time > 1.2
+
+
+@pytest.mark.parametrize("axis", range(6))
+@pytest.mark.parametrize("side", [-1, 1])
+def test_feedback_boundary_one_count_only(axis, side):
+    import numpy as np
+    from bimanual_vla.rua import right_arm as arm
+    limits = np.tile([-1., 1.], (6, 1))
+    limits[axis, int(side > 0)] = 0.
+    actual, last, upcoming, goal = np.zeros((4, 7))
+    actual[axis] = side / arm.RAD_FACTOR
+    last[axis] = -side * 34 / arm.RAD_FACTOR
+    upcoming[axis] = -side * 38 / arm.RAD_FACTOR
+    goal[axis] = -side * 64 / arm.RAD_FACTOR
+    review = arm.piper_limits.inward_feedback_axis
+    assert review(actual, last, upcoming, goal, limits) == axis
+    assert review(actual, last, last/2, goal, limits) is None
+    assert review(actual, last, upcoming, last/2, limits) is None
+    assert review(actual*2, last, upcoming, goal, limits) is None
+    assert review(actual*63, last, upcoming, goal, limits) is None
+    actual[(axis+1) % 6] = 1.00001
+    assert review(actual, last, upcoming, goal, limits) is None
+
+
+def test_limit_review_checks_every_packet_in_a_batch():
+    from bimanual_vla.rua import right_arm as arm
+    rx = MotionFeedback("fake")
+    feed(rx, 1., FAST | DRIVERS)
+    rx.review_limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    with pytest.raises(RuntimeError, match="J3 outside"):
+        rx.accept(0x2A6, struct.pack(">ii", 1, 0), 0, 1.005)
+    with pytest.raises(RuntimeError, match="Repeated"):
+        rx.accept(0x2A6, bytes(8), 0, 1.)
+
+
+@pytest.mark.parametrize("case", ["clean", "persistent", "second", "larger", "stop",
+                                  "clock", "tracking", "repeat", "outward", "missing"])
+def test_sender_millidegree_review(monkeypatch, case):
+    from types import SimpleNamespace
+    import time
+    import numpy as np
+    from tests.rua_fakes import mock_motion_feedback
+    from bimanual_vla.rua import right_arm as arm
+    # J3 values from motion-1798598446262084077, followed by synthetic samples.
+    reader = mock_motion_feedback(monkeypatch)
+    limits = arm.NOMINAL_JOINT_LIMITS_RAD
+    start = np.array([-1.525505, 0., 0., -.00991347, .31758, .0167, .0005])
+    def pose(raw):
+        q = start.copy()
+        q[2] = raw / arm.RAD_FACTOR
+        return q
+    samples = [0, 0, 1, 0, -1, 1]
+    if case == "persistent":
+        samples[3] = 1
+    if case == "second":
+        samples[4] = 1
+    if case == "larger":
+        samples[2] = 63
+    sent, reads = [], []
+    def feedback(name):
+        reads.append(len(sent))
+        if len(reads) == 4 and case == "missing":
+            raise RuntimeError("missing CAN")
+        if len(reads) == 4 and case == "clock":
+            reader.joint_time += .03
+        q = pose(samples[len(reads)-1])
+        if len(reads) == 4 and case == "tracking":
+            q[4] += .05
+        return q
+    def publish(driver, joints, opening, speed, guard, rx):
+        sent.append(joints[2])
+        rx.command_time = rx.joint_time + .001
+        if len(sent) == 2 and case == "clean":
+            raise RuntimeError("finished test")
+    stop = SimpleNamespace(wait=lambda _: False)
+    def check():
+        if case == "stop" and len(reads) == 4:
+            raise RuntimeError("operator stop")
+    stop.check = check
+    monkeypatch.setattr(arm, "feedback", feedback)
+    monkeypatch.setattr(arm.piper_servo, "publish_right", publish)
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda _: 3)
+    obs = arm.Observation(("fake", "fake", 3), time.monotonic(), tuple(start), 1)
+    driver = SimpleNamespace(_vla_joint_limits=limits)
+    commands = [(0, pose(j)) for j in [-34, -30 if case == "outward" else -38, -42]]
+    token = arm.piper_limits.DRIVER_LIMITS.set(limits)
+    try:
+        with pytest.raises((RuntimeError, ValueError)):
+            arm._send_segment(obs, np.array([start, pose(-64)]), driver, None, stop,
+                              start, commands, SimpleNamespace(hz=100), collision_check=False)
+    finally:
+        arm.piper_limits.DRIVER_LIMITS.reset(token)
+    assert sent == ([-34, -38] if case in ("clean", "repeat") else [-34])
+    if case in ("clean", "repeat"):
+        assert reads[:5] == [0, 0, 1, 1, 1]
