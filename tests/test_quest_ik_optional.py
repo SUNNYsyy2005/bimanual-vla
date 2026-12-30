@@ -15,7 +15,7 @@ pytest.importorskip("casadi")
 def solver():
     if not (DEFAULT_MODEL_DIR / "meshes/link2.STL").exists():
         pytest.skip("download the pinned Quest model first")
-    limits = np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-100, 100], [-70, 70], [-180, 180]])
+    limits = np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-100, 100], [-70, 70], [-170, 170]])
     return QuestIK(DEFAULT_MODEL_DIR, limits)
 
 
@@ -69,6 +69,51 @@ def test_real_solver_continuous_small_teleop_targets(solver):
 
 
 def test_model_mesh_paths_are_portable(solver):
-    xml = portable_urdf(DEFAULT_MODEL_DIR)
+    xml = portable_urdf(DEFAULT_MODEL_DIR, solver.limits)
     assert str(DEFAULT_MODEL_DIR / "meshes/link2.STL") in xml
     assert 'filename="/home/robot' not in xml
+
+
+def test_model_limits_are_per_arm_and_preserve_cached_asset(solver):
+    source = DEFAULT_MODEL_DIR / "urdf/piper_description.urdf"
+    before = source.read_bytes()
+    np.testing.assert_array_equal(solver.full.model.upperPositionLimit[:6], solver.limits[:, 1])
+    np.testing.assert_allclose(np.rad2deg(solver.limits[5]), [-170, 170])
+    other = solver.limits.copy()
+    other[5] = np.deg2rad([-105, 110])
+    model = solver.pin.buildModelFromXML(portable_urdf(DEFAULT_MODEL_DIR, other))
+    np.testing.assert_array_equal(model.lowerPositionLimit[:6], other[:, 0])
+    np.testing.assert_array_equal(model.upperPositionLimit[:6], other[:, 1])
+    np.testing.assert_array_equal(model.upperPositionLimit[6:], solver.full.model.upperPositionLimit[6:])
+    assert source.read_bytes() == before
+    for invalid in (None, other[:5], np.zeros_like(other), other * np.nan, other * 10):
+        with pytest.raises(ValueError, match="invalid driver limits"):
+            portable_urdf(DEFAULT_MODEL_DIR, invalid)
+
+
+def test_quest_flange_matches_both_arms_recorded_feedback(solver):
+    import json
+    import tarfile
+    from pathlib import Path
+
+    archive = Path(__file__).resolve().parents[1] / "analysis/real_robot_runs_20261210/eef_085731.tar.gz"
+    if not archive.is_file():
+        pytest.skip("archived dual-arm telemetry unavailable")
+    with tarfile.open(archive) as recording:
+        trajectory = next(m for m in recording if m.name.endswith("/trajectory.jsonl"))
+        rows = [json.loads(line) for line in recording.extractfile(trajectory)]
+    pin = solver.pin
+    for side in (0, 1):
+        q = np.array([r["qpos"][7*side:7*side+6] for r in rows])
+        xyz = np.array([r["delivery_state"][10*side:10*side+3] for r in rows])
+        quiet = np.max(np.abs(np.diff(q, axis=0)), axis=1) < .001
+        indices = np.flatnonzero(quiet[:-1] & quiet[1:]) + 1
+        assert len(indices) >= 70
+        for model in (solver.model, solver.full.model):
+            data = model.createData()
+            joint = model.getJointId("joint6")
+            errors = []
+            for i in indices:
+                pin.forwardKinematics(model, data, np.r_[q[i], np.zeros(model.nq - 6)])
+                errors.append(np.linalg.norm(data.oMi[joint].translation - xyz[i]))
+            assert np.percentile(errors, 95) < .0001

@@ -19,10 +19,35 @@ class IKRejected(RuntimeError):
         self.diagnostics = diagnostics
 
 
-def portable_urdf(model_dir):
-    """Upstream URDF embeds a developer's absolute mesh paths."""
+def portable_urdf(model_dir, driver_limits):
+    """Build a per-arm model without modifying the shared Quest checkout."""
+    limits = np.asarray(driver_limits, dtype=float)
+    if (limits.shape != (6, 2) or not np.isfinite(limits).all()
+            or np.any(np.abs(limits) > 2 * np.pi) or np.any(limits[:, 0] >= limits[:, 1])):
+        raise ValueError("invalid driver limits")
     root = Path(model_dir).expanduser().resolve()
     tree = ET.parse(root / "urdf/piper_description.urdf")
+    # The pinned Quest asset uses the original DH zeros. In this URDF's
+    # frame convention SDK dh_is_offset=1 changes J2 pitch and J3 yaw.
+    offsets = {
+        2: ([1.5708, -.10095, -3.1416], [np.pi / 2, np.deg2rad(-7.78), -np.pi]),
+        3: ([0., 0., -1.759], [0., 0., np.deg2rad(-102.78)]),
+    }
+    for i, (lower, upper) in enumerate(limits, 1):
+        joint = tree.find(f"./joint[@name='joint{i}']")
+        if joint is None or joint.get("type") != "revolute" or joint.find("limit") is None:
+            raise ValueError(f"unexpected Quest joint{i} definition")
+        bound = joint.find("limit")
+        bound.set("lower", str(float(lower)))
+        bound.set("upper", str(float(upper)))
+        if i in offsets:
+            origin = joint.find("origin")
+            old, corrected = offsets[i]
+            rpy = [float(x) for x in origin.get("rpy", "").split()] if origin is not None else []
+            if len(rpy) != 3 or not any(np.allclose(rpy, ref, rtol=0, atol=5e-5)
+                                        for ref in (old, corrected)):
+                raise ValueError(f"unrecognized Quest joint{i} origin")
+            origin.set("rpy", " ".join(map(str, corrected)))
     for mesh in tree.iter("mesh"):
         name = Path(mesh.attrib["filename"]).name
         path = root / "meshes" / name
@@ -44,7 +69,7 @@ class QuestIK:
         # Only the temporary rewritten URDF is needed; meshes use absolute paths.
         with tempfile.TemporaryDirectory(prefix="quest-model-") as tmp:
             urdf = Path(tmp) / "piper.urdf"
-            urdf.write_text(portable_urdf(model_dir))
+            urdf.write_text(portable_urdf(model_dir, driver_limits))
             self.full = pin.RobotWrapper.BuildFromURDF(str(urdf))
         self.robot = self.full.buildReducedRobot(["joint7", "joint8"], np.zeros(self.full.model.nq))
         self.model = self.robot.model
@@ -58,13 +83,9 @@ class QuestIK:
         self.model.addFrame(pin.Frame("ee", self.model.getJointId("joint6"), tool, pin.FrameType.OP_FRAME))
         self.frame = self.model.getFrameId("ee")
         self.data = self.model.createData()
-        limits = np.asarray(driver_limits, dtype=float)
-        if limits.shape != (6, 2) or not np.isfinite(limits).all():
-            raise ValueError("invalid driver limits")
-        self.limits = np.column_stack((np.maximum(limits[:, 0], self.model.lowerPositionLimit),
-                                      np.minimum(limits[:, 1], self.model.upperPositionLimit)))
-        if np.any(self.limits[:, 0] >= self.limits[:, 1]):
-            raise ValueError("driver and model limits do not overlap")
+        self.limits = np.column_stack((self.model.lowerPositionLimit, self.model.upperPositionLimit))
+        if not np.array_equal(self.limits, driver_limits):
+            raise ValueError("Quest model did not preserve driver limits")
         self.geometry = self.full.collision_model
         # Upstream checks distal links/gripper against base/proximal links.
         if len(self.geometry.geometryObjects) < 9:
