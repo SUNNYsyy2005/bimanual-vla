@@ -10,29 +10,50 @@ _VERSION = re.compile(rb"S-V[0-9]\.[0-9]-[0-9]")
 _MIN_V3 = (1, 8, 8)
 
 
+class _IncompleteReply(RuntimeError):
+    def __init__(self, candidate):
+        super().__init__("Incomplete Piper firmware reply")
+        self.candidate = candidate
+
+
 def parse_firmware_frames(frames):
-    """Decode standard replies and two interleaved streams of 8-byte frames.
-
-    The fixed-width version can be immediately followed by a date. Never
-    concatenate across NUL padding or infer a version from one split stream.
-    """
-    def versions(parts):
-        return set(_VERSION.findall(b"".join(parts)))
-
-    direct = versions(frames)
-    if len(direct) > 1:
+    """Accept complete sequential or paired replies, never vote away a conflict."""
+    raw = b"".join(frames)
+    direct = _VERSION.findall(raw)
+    markers = raw.count(b"S-V")
+    candidates = set(direct)
+    complete = len(direct) == markers
+    if markers >= 2:
+        # Two replies can alternate or arrive back-to-back. A sequential
+        # reply may already account for every marker regardless of parity.
+        streams = [_VERSION.findall(b"".join(frames[i::2])) for i in (0, 1)]
+        candidates.update(*streams)
+        if all(streams) and sum(map(len, streams)) == markers:
+            complete = True
+    if len(candidates) > 1:
         raise RuntimeError("Conflicting Piper firmware versions")
-    if sum(part.count(b"S-V") for part in frames) >= 2:
-        first, second = versions(frames[::2]), versions(frames[1::2])
-        if first or second:
-            if first != second or len(first | second | direct) != 1:
-                raise RuntimeError("Inconsistent Piper firmware streams")
-            return next(iter(first)).decode("ascii")
-    return next(iter(direct)).decode("ascii") if direct else None
+    version = next(iter(candidates)).decode("ascii") if candidates else None
+    if markers >= 2 and not complete:
+        raise _IncompleteReply(version)
+    return version
 
 
 def probe_firmware(can_name):
-    """One bounded 0x4AF query on a control connection only."""
+    """Retry a partial reply once on a fresh socket, never merge frame batches."""
+    try:
+        return _query_firmware(can_name)
+    except _IncompleteReply as exc:
+        candidate = exc.candidate
+    logging.warning("Incomplete Piper firmware reply on %s, retrying once", can_name)
+    version = _query_firmware(can_name)
+    if not version:
+        raise RuntimeError("Incomplete Piper firmware reply after retry")
+    if candidate and version != candidate:
+        raise RuntimeError("Conflicting Piper firmware versions across queries")
+    return version
+
+
+def _query_firmware(can_name):
     with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
         # CAN_ERR_FLAG in a Linux filter mask selects error frames.
         mask = socket.CAN_EFF_FLAG | socket.CAN_RTR_FLAG | socket.CAN_SFF_MASK
@@ -55,7 +76,10 @@ def probe_firmware(can_name):
             if length != 8 or len(frames) >= 64:
                 raise RuntimeError("Unexpected Piper firmware response")
             frames.append(payload)
-        return parse_firmware_frames(frames)
+        version = parse_firmware_frames(frames)
+        if frames and version is None:
+            raise _IncompleteReply(None)
+        return version
 
 
 def create_interface(can_name, *, passive=False):

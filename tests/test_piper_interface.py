@@ -127,3 +127,32 @@ def test_collection_protocol_selection(tmp_path, source, passive):
         CollectionSession(config)._robot_connect("can0")
         factory.assert_called_once_with("can0", passive=passive)
         factory.return_value.ConnectPort.assert_called_once_with(can_init=True, piper_init=False)
+
+
+def test_matching_complete_versions_need_not_alternate():
+    prefix, tail = bytes(4) + b"S-V1", b".9-12610"
+    assert api.parse_firmware_frames([prefix, tail, b"S-V1.9-1"]) == "S-V1.9-1"
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        api.parse_firmware_frames([prefix, tail, b"S-V1.8-7"])
+
+
+@pytest.mark.parametrize("second", ["matched", "conflict", "partial", "empty"])
+def test_partial_firmware_retry_uses_independent_batches(second):
+    prefix, tail = bytes(4) + b"S-V1", b".9-12610"
+    partial = [prefix, prefix, tail]
+    retry = {"matched": [prefix, prefix, tail, tail], "conflict": [b"S-V1.8-7"],
+             "partial": partial, "empty": []}[second]
+    buses = [Mock(), Mock()]
+    for bus, frames in zip(buses, (partial, retry)):
+        bus.recvmsg.side_effect = [(api._FRAME.pack(0x4AF, 8, f), [], 0, None)
+                                   for f in frames] + [socket.timeout()]
+    with patch.object(socket, "socket") as sock:
+        sock.return_value.__enter__.side_effect = buses
+        if second == "matched":
+            assert api.probe_firmware("unused") == "S-V1.9-1"
+        else:
+            with pytest.raises(RuntimeError, match="Conflicting" if second == "conflict" else "Incomplete"):
+                api.probe_firmware("unused")
+        assert sock.call_count == 2
+    for bus in buses:
+        bus.sendall.assert_called_once_with(api._FRAME.pack(0x4AF, 8, b"\x01"))
