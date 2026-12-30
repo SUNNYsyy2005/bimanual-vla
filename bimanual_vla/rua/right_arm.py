@@ -611,6 +611,30 @@ def _stream(step, arm, stop, *, collision_check=True):
             f"opening {final[6]*1000:.2f} mm. Reobserve before assuming task success.")
 
 
+def recover_zero(obs, live, stop, *, collision_check):
+    """One low-speed boundary target. Never serialize an illegal ramp prefix."""
+    from . import piper_path
+    route = piper_path.zero_route(obs.q, stop.check)
+    confirm_arrival(obs, route[0], stop)
+    stop.check()
+    motion_log.record("zero_recovery", actual=route[0], target=route[1], depth=collision_check)
+    token = piper_path.ZERO_RECOVERY.set(True)
+    try:
+        final = execute_route(obs, route, live, stop, gentle=True, collision_check=collision_check)
+    finally:
+        piper_path.ZERO_RECOVERY.reset(token)
+    check_limits(final, piper_path.joint_limits(), phase="Zero recovery feedback")
+    check_pose(final, route[1], phase="Zero recovery", joint_limit=.0003, grip_limit=.0001)
+    motion_log.record("zero_recovered", actual=final)
+    return final
+
+
+def verify_recovery(obs, final):
+    from . import piper_path
+    check_limits(obs.q, piper_path.joint_limits(), phase="Reobserved zero recovery")
+    check_pose(obs.q, final, phase="Zero recovery drift", joint_limit=.0003, grip_limit=.0001)
+
+
 def execute_route(obs, path, live, stop, gentle=False, *, collision_check=True):
     """Validate the whole robot path, then check live depth at each segment."""
     from . import piper_path
@@ -688,6 +712,21 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         current = feedback(name)
         check_limits(current, limits, measured=True, phase="Initial stability")
         check_pose(current, start, phase="Initial stability", joint_limit=.0003, grip_limit=.0001)
+    if piper_path.ZERO_RECOVERY.get():
+        if grip or not gentle or CARRIED_WIDTH.get() is not None:
+            raise RuntimeError("Invalid zero recovery mode")
+        # Rebuild against live driver bounds. Retain the true starting pose for
+        # collision checks. No interpolation from an out-of-range reference.
+        recovery = piper_path.zero_route(current, stop.check, driver=driver_limits)
+        if (path.shape != (2, 7) or not np.array_equal(path[1], recovery[1])
+                or joint_units(current[:6]) != joint_units(path[0, :6])):
+            raise RuntimeError("Zero recovery origin changed before dispatch")
+        check_reference(recovery[1], limits, current, driver_limits, "Zero recovery")
+        if not np.allclose(current[:6], recovery[1, :6], atol=TRACKING_RAD, rtol=0):
+            raise RuntimeError("Zero recovery exceeds the tracking envelope")
+        return _send_segment(obs, recovery, driver, live, stop, current,
+                             [(0, recovery[1])], config, collision_check=collision_check,
+                             origin_tx=origin_tx)
     if any(outside_zero(q) for q in (start, current, path[0])):
         start = current.copy()
         if grip:
@@ -881,6 +920,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
     _, name, index = obs.binding
     limits = driver._vla_joint_limits
     startup = first and not grip and outside_zero(start)
+    zero_recovery = piper_path.ZERO_RECOVERY.get()
     previous_actual = start if startup else None
     history = deque(maxlen=80)
     done, ready = threading.Event(), threading.Event()
@@ -974,7 +1014,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 tracking.adaptive = adaptive
             # Never infer a grasp command from encoder position or reapply
             # force across a gap. Only maintain an exactly verified opening.
-            jaw_hold = (writer.jaw if writer is not None and not grip else None)
+            jaw_hold = (writer.jaw if writer is not None and not grip and not zero_recovery else None)
             if jaw_hold is not None and jaw_hold != jaw_units(start[6]):
                 jaw_hold = writer.jaw = None
             pauses = 0
@@ -1004,7 +1044,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     motion_phase = f"Motion tick {tick}/{len(commands)}"
                     if last is start:
                         check_origin(actual, start, "Before first send", tx=origin_tx)
-                        if getattr(stop, "arrival_checked", False) is True and first:
+                        if zero_recovery and (joint_units(actual[:6]) != joint_units(start[:6])
+                                              or abs(actual[6]-start[6]) > .0001):
+                            raise RuntimeError("Zero recovery origin changed before first send")
+                        if zero_recovery or (getattr(stop, "arrival_checked", False) is True and first):
                             speeds = reader.motor_speeds()
                             if frames[0x2A1][4] != 0 or not piper_servo.motors_quiet(speeds):
                                 raise RuntimeError("Lost arrival or low-speed evidence before first send")
@@ -1061,8 +1104,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if jaw_hold is not None and jaw_units(actual[6]) != jaw_hold:
                     jaw_hold = writer.jaw = None
                 opening = jaw_units(command[6]) if grip else jaw_hold
-                piper_servo.publish_right(driver, joints, opening, DEFAULT_INFERENCE_SPEED_PCT,
-                                          guard, reader)
+                speed_pct = SPEED_PERCENT if zero_recovery else DEFAULT_INFERENCE_SPEED_PCT
+                piper_servo.publish_right(driver, joints, opening, speed_pct, guard, reader)
                 last = command.copy()
                 if not grip or hold_arm:
                     last[:6] = np.asarray(joints) / RAD_FACTOR
@@ -1089,7 +1132,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             pause_review = empty and hold is not None and recovery is None and PAUSE_REVIEW.get()
             final_review = empty and hold is None and not intermediate
             review = final_review or pause_review
-            window = piper_servo.MotorWindow() if final_review else None
+            window = piper_servo.MotorWindow() if final_review and not zero_recovery else None
             target_tcp = piper_path.tcp(planned)
             for sample in range(1, 201):
                 if stop.wait(.01):
@@ -1116,7 +1159,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                   pose_stable=dwell.pose_stable, quiet_ms=dwell.quiet_ms,
                                   torque_nm=_torque(frames), feedback_time=reader.joint_time,
                                   command_time=reader.command_time, jaw_time=getattr(reader, "jaw_time", None))
-                check_limits(final, limits)
+                check_limits(final, limits, measured=zero_recovery)
                 check_carry_width(final)
                 check_inward(final, previous_actual, "Settling")
                 previous_actual = final
@@ -1195,7 +1238,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         issue = "Endpoint not stable for three consecutive readings"
                 if expired:
                     errors = abs(final - planned)
-                    can_reobserve = (final_review and dwell.still and status in (0, 1)
+                    can_reobserve = (final_review and not zero_recovery and dwell.still and status in (0, 1)
                                      and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
                                      and np.max(errors[:6]) <= REVIEW_RAD and errors[6] <= .0001)
                     if review:

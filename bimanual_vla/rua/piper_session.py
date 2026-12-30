@@ -80,6 +80,7 @@ class PiperSession(Session):
         self.collision_check = bool(collision_check)
         self.count = self.seq = 0
         self.fault = ""
+        self.zero_attempted = False
         self.obs = None
         self.moved = False
         self.refresh_reason = ""
@@ -222,8 +223,8 @@ class PiperSession(Session):
         if arm.outside_zero(q):
             return (f"Measured J2 {np.degrees(q[1]):.4f} deg (min 0), "
                     f"J3 {np.degrees(q[2]):.4f} deg (max 0). "
-                    "Only inward targets can be considered. If the first command is out of range, "
-                    "stop and request an encoder and driver limit check. Do not grip.")
+                    "Use an empty-hand goto without grip first. A small measured zero offset "
+                    "requires a separate verified recovery before the route. Do not grip.")
         return (f"Joints {close.tolist()} within one degree of travel limits. "
                 "For a distant tabletop pick assess clearance before approaching. "
                 "Consider a short vertical lift first if appropriate, preserving orientation. "
@@ -525,6 +526,25 @@ class PiperSession(Session):
             raise Stop(self.fault) from exc
         return n
 
+    def _recover_start(self, prefix):
+        self.stop.check()
+        fresh = autonomy.capture(self.live, self.identity)
+        autonomy.preflight_recheck(self.obs, fresh)
+        arm.check_pose(fresh.q, prefix[0], phase="Zero recovery origin",
+                       joint_limit=.0003, grip_limit=.0001)
+        if not self._can_replan_drift(fresh):
+            raise RuntimeError("Zero recovery requires a verified empty hand")
+        self._review_entry(prefix, fresh, getattr(self.det, "rims", ()))
+        self.notify(("Recovering small J2/J3 zero offset before first goto", None))
+        self.zero_attempted = True
+        final = arm.recover_zero(fresh, self.live, self.stop, collision_check=self.collision_check)
+        self.moved = True
+        self.stop.check()
+        self.observe(expected=final)
+        arm.verify_recovery(self.obs, final)
+        if self.refresh_reason:
+            raise CallFailed("NotExecuted", "Zero recovered. Review new images before moving.")
+
     def goto(self, side, xyz=None, *, by=None, pitch=None, yaw=None, roll=None, grip=None,
              path="auto", dry_run=False, contact=False, gentle=False, ordinary=False):
         from . import piper_path as motion
@@ -553,12 +573,22 @@ class PiperSession(Session):
         want, rotation, orientation_notes = self.memory.resolve(pose[:3, :3], pitch, yaw, roll)
         pose[:3, :3] = rotation
         allow_flip = roll is None and (yaw is not None or pitch is not None)
-        try:
-            # Live depth monitoring is an execution setting, independent of IK and path selection.
-            legs = planner.plan_goal(q, pose, path, self.stop.check, self.check_route,
-                                     self.start_q, absolute=by is None, allow_flip=allow_flip)
-            for leg in legs:
+        def prepare(origin):
+            planned = planner.plan_goal(origin, pose, path, self.stop.check, self.check_route,
+                                        self.start_q, absolute=by is None, allow_flip=allow_flip)
+            for leg in planned:
                 ops.check_entry(leg.route, getattr(self.det, "rims", ()), self.pickup.holding)
+            return planned
+
+        prefix = None
+        try:
+            if arm.outside_zero(q):
+                if (not free or self.count or self.zero_attempted or not self._can_replan_drift(self.obs)):
+                    raise ValueError("Zero offset requires an ordinary empty-hand first goto")
+                prefix = motion.zero_route(q, self.stop.check)
+                ops.check_entry(prefix, getattr(self.det, "rims", ()), False)
+                orientation_notes.insert(0, "Separate J2/J3 zero recovery required before motion.")
+            legs = prepare(q if prefix is None else prefix[-1])
             result = legs[-1]
             route = result.route
             if len(legs) > 1:
@@ -622,6 +652,16 @@ class PiperSession(Session):
                                actual.at, actual.angles, path=path, dry_run=True, notes=[reason], alternatives=alternatives,
                                steps_left=self.step_limit-self.count)
             raise
+        if not dry_run and prefix is not None:
+            self._recover_start(prefix)
+            # Rebuild from fresh feedback, retaining the original absolute TCP
+            # target even for relative requests. Never replay the preview.
+            legs = prepare(self.obs.q)
+            if not np.allclose(legs[-1].goal, result.goal, atol=1e-8, rtol=0):
+                raise RuntimeError("Planned goal changed after zero recovery. Reobserve before motion.")
+            result = legs[-1]
+            route = result.route
+            orientation_notes[0] = "J2/J3 zero recovery verified. Replanned from measured joints."
         if not dry_run and opening is not None:
             self.gripper(side, fraction)
             if self.over or self.refresh_reason or self.obs.q[6] < width-arm.JAW_TOLERANCE_M:

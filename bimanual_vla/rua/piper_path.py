@@ -16,6 +16,7 @@ from .piper_limits import check_reference, outside_zero
 TOOL = np.array([[0., 0., -1., -.0005], [0., 1., 0., 0.],
                  [1., 0., 0., .1727], [0., 0., 0., 1.]])
 # Propagated into EpisodeWriter by copy_context(). No global profile changes.
+ZERO_RECOVERY = ContextVar("piper_zero_recovery", default=False)
 TCP_SPEED = ContextVar("piper_tcp_speed", default=None)
 MAX_REACH = .20
 MAX_TURN = math.radians(45)
@@ -47,6 +48,23 @@ def joint_limits(driver=None):
     if not np.isfinite(limits).all() or np.any(limits[:, 0] >= limits[:, 1]):
         raise ValueError("Invalid Piper/Pika IK joint limits")
     return limits
+
+
+def zero_route(q, check, *, driver=None):
+    """Keep the measured origin. Only the nearest legal zero can be commanded."""
+    start = np.asarray(q, dtype=float)
+    limits = joint_limits(driver)
+    arm.check_limits(start, limits, measured=True, phase="Zero recovery start")
+    if not outside_zero(start):
+        raise ValueError("No measured zero offset to recover")
+    goal = start.copy()
+    goal[1] = max(0., start[1])
+    goal[2] = min(0., start[2])
+    goal[:6] = np.asarray(joint_units(goal[:6])) / arm.RAD_FACTOR
+    arm.check_limits(goal, limits, phase="Zero recovery target")
+    route = np.array([start, goal])
+    preview(route, check)
+    return route
 
 
 def translation_preview(q, goal):

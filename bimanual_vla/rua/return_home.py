@@ -35,6 +35,13 @@ def _observe(identity, stream):
     return obs
 
 
+def _joint_route(current, target):
+    span = np.max(abs(target[:6] - current[:6]))
+    if span > .003:
+        steps = math.ceil(span / (.9 * arm.MAX_ANGLE))
+        return np.linspace(current, np.r_[target[:6], current[6]], steps + 1)
+
+
 def run(identity, target, live, cameras, stop, report, *, collision_check):
     with ExitStack() as stack:
         stack.enter_context(motion_log.session(stop))
@@ -55,15 +62,26 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         obs = _observe(identity, stream)
         current = np.asarray(obs.q)
         motion_log.record("return_home", actual=current, target=target, depth=collision_check)
-        span = np.max(abs(target[:6] - current[:6]))
-        if span > .003:
+        arm.check_limits(target, piper_path.joint_limits(), phase="Saved home")
+        if arm.outside_zero(current):
+            boundary = piper_path.zero_route(current, stop.check)[-1]
+            preview = _joint_route(boundary, target)
+            if preview is not None:
+                piper_path.preview(preview, stop.check)
+            report("Recovering right arm zero offset before return…")
+            recovered = arm.recover_zero(obs, stream, stop, collision_check=collision_check)
+            stop.check()
+            obs = _observe(identity, stream)
+            arm.verify_recovery(obs, recovered)
+            current = np.asarray(obs.q)
+        route = _joint_route(current, target)
+        if route is not None:
             report("Returning right arm to saved joints…")
-            steps = math.ceil(span / (.9 * arm.MAX_ANGLE))
-            route = np.linspace(current, np.r_[target[:6], current[6]], steps + 1)
             arm.execute_route(obs, route, stream, stop, gentle=True, collision_check=collision_check)
             stop.check()
             obs = _observe(identity, stream)
         # Never start jaw motion after an interrupted or unverified joint return.
+        arm.check_limits(obs.q, piper_path.joint_limits(), phase="Returned joints")
         arm.check_pose(obs.q, target, phase="Saved joints", grip_limit=arm.GRIPPER_MAX_M)
         stop.check()
         if abs(obs.q[6] - target[6]) >= .0001:

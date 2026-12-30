@@ -44,7 +44,7 @@ def sim(monkeypatch, tmp_path):
     def capture(*a):
         return arm.Observation(ID, time.monotonic(), state.q, 1, scene())
 
-    def execute(obs, route, *a, collision_check=True):
+    def execute(obs, route, *a, gentle=False, collision_check=True):
         state.q = tuple(route[-1])
         return route[-1]
 
@@ -3508,3 +3508,69 @@ def test_pause_budget_and_completion(sim, case):
     with pytest.raises(RuntimeError, match=reason):
         sim.run()
     assert sim.execute.call_count == attempts
+
+
+@pytest.mark.parametrize("case", ["ok", "outward", "driver", "stalled", "busy"])
+def test_zero_recovery_one_legal_reference(monkeypatch, case):
+    from tests.test_rua_return import START
+    reader = mock_motion_feedback(monkeypatch)
+    q = START.copy()
+    driver = Mock()
+    driver._vla_joint_limits = arm.NOMINAL_JOINT_LIMITS_RAD.copy()
+    driver.GetCanName.return_value = ID[1]
+    if case == "driver":
+        driver._vla_joint_limits[1, 0] = .001
+    if case == "busy":
+        reader.motor_speeds = lambda: (.05,)*6
+
+    def send(*raw):
+        if case != "stalled":
+            q[:6] = np.array(raw)/arm.RAD_FACTOR
+        if case == "outward":
+            q[1] = START[1] - .0001
+
+    driver.JointCtrl.side_effect = send
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "tx_count", lambda name: 1)
+    monkeypatch.setattr(arm, "feedback", lambda name: q.copy())
+    monkeypatch.setattr(arm.socket, "if_nametoindex", lambda _: ID[2])
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: False)
+    monkeypatch.setattr(arm, "connect_piper", lambda serial: driver)
+    monkeypatch.setattr(arm, "effective_speed", lambda *a, **kw: 1.2)
+    stop = autonomy.RunGuard()
+    monkeypatch.setattr(stop, "wait", lambda _: False)
+    obs = arm.Observation(ID, time.monotonic(), tuple(q), 1, scene())
+    if case == "ok":
+        final = arm.recover_zero(obs, None, stop, collision_check=False)
+        np.testing.assert_array_equal(final[1:3], [0, 0])
+    else:
+        with pytest.raises((ValueError, RuntimeError)):
+            arm.recover_zero(obs, None, stop, collision_check=False)
+    assert not piper_path.ZERO_RECOVERY.get()
+    if case in ("driver", "busy"):
+        driver.JointCtrl.assert_not_called()
+    else:
+        driver.JointCtrl.assert_called_once_with(-86924, 0, 0, -4266, 20212, 5466)
+        driver.ModeCtrl.assert_called_once_with(1, 1, 5, 0)
+    driver.GripperCtrl.assert_not_called()
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_initial_goto_replans_after_zero_recovery(sim, monkeypatch, preview):
+    from tests.test_rua_return import START
+    sim.q = tuple(START)
+    monkeypatch.setattr(arm, "confirm_arrival", Mock())
+    sim.replies.side_effect = [reply(f"robot.goto('right', by=[0,0,.04], dry_run={preview})"),
+                               reply(status="stuck")]
+    result = sim.run(collision_check=False)
+    if preview:
+        sim.execute.assert_not_called()
+        assert "0 verified" in result
+    else:
+        assert "1 verified" in result
+        assert sim.execute.call_count == 2
+        first, second = (c.args[1] for c in sim.execute.call_args_list)
+        np.testing.assert_array_equal(first[-1], second[0])
+        np.testing.assert_array_equal(first[-1, 1:3], [0, 0])
+        xyz = piper_path.tcp(START)[:3, 3] + [0, 0, .04]
+        np.testing.assert_allclose(piper_path.tcp(second[-1])[:3, 3], xyz, atol=.0005)
