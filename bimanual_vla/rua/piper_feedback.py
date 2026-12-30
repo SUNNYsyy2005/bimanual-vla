@@ -140,6 +140,33 @@ class IdleJ4:
             raise RuntimeError(f"Inconsistent idle J4 feedback: {self.invalid}")
 
 
+# Shared eligibility and evidence thresholds. The inference listener also
+# requires a full pre-event dwell because it owns a continuous CAN history.
+ZERO_POSE_RAD = .0003
+ZERO_JAW_M = .0001
+ZERO_MAX_RAD = .007
+ZERO_RETURN_S = .025
+ZERO_GAP_S = .015
+ZERO_STILL_S = .2
+ZERO_SPEED_MRAD_S = 10
+
+
+def near_zero(value):
+    return ZERO_POSE_RAD < abs(value) <= ZERO_MAX_RAD
+
+
+def zero_axis(reference, sample):
+    """Only a single exact zero with an otherwise unchanged pose is reviewable."""
+    if abs(reference[6] - sample[6]) > ZERO_JAW_M:
+        return None
+    changed = [i for i in range(6) if abs(reference[i] - sample[i]) > ZERO_POSE_RAD]
+    if len(changed) == 1:
+        i = changed[0]
+        if sample[i] == 0 and near_zero(reference[i]):
+            return i
+    return None
+
+
 class IdleZero:
     """Read-only evidence for one brief run of zero packets near the encoder origin.
 
@@ -164,15 +191,15 @@ class IdleZero:
     def accept(self, key, data, stamp):
         if key not in FAST and key not in MOTORS:
             return
-        if self.started is not None and self.returned is None and stamp > self.started + .025:
+        if self.started is not None and self.returned is None and stamp > self.started + ZERO_RETURN_S:
             raise RuntimeError(f"Idle J{self.axis+1} did not return within 25 ms")
         previous = self.stamps.get(key)
         self.stamps[key] = stamp
-        if previous is not None and not 0 < stamp - previous <= .015:
+        if previous is not None and not 0 < stamp - previous <= ZERO_GAP_S:
             self.quiet_since = None
         if key in MOTORS:
             speed, _, position = struct.unpack(">hhi", data)
-            if abs(speed) >= 10:
+            if abs(speed) >= ZERO_SPEED_MRAD_S:
                 self.moving.add(key)
             else:
                 self.moving.discard(key)
@@ -185,16 +212,16 @@ class IdleZero:
             else:
                 self.moving.discard(key)
         elif key == 0x2A8:
-            if abs(struct.unpack_from(">i", data)[0] / self.grip_factor - self.q[6]) > .0001:
+            if abs(struct.unpack_from(">i", data)[0] / self.grip_factor - self.q[6]) > ZERO_JAW_M:
                 self.invalid = "gripper changed"
         else:
             for i, raw in enumerate(struct.unpack(">ii", data), 2 * (key - 0x2A5)):
                 error = abs(raw / self.rad_factor - self.q[i])
-                if error <= .0003:
+                if error <= ZERO_POSE_RAD:
                     if self.axis == i and self.returned is None:
                         self.returned = stamp
                     continue
-                if (raw != 0 or not .003 < error <= .007
+                if (raw != 0 or not near_zero(error)
                         or (i == 3 and self.legacy_j4)):
                     self.invalid = f"J{i+1} changed outside isolated zero"
                     continue
@@ -205,23 +232,71 @@ class IdleZero:
                     raise RuntimeError(f"Repeated or multi-axis idle zero at J{i+1}")
                 self.axis, self.started = i, stamp
                 motion_log.record("idle_zero", joint=i+1, expected_rad=self.q[i], stamp=stamp)
-                if self.quiet_since is None or stamp - self.quiet_since < .2:
+                if self.quiet_since is None or stamp - self.quiet_since < ZERO_STILL_S:
                     self.invalid = "missing 200 ms of stationary motor and firmware feedback"
 
         # Require all eleven streams to stay current, even while the HTTP
         # response is pending. A later fault invalidates a completed dwell.
         complete = len(self.stamps) == len(FAST) + len(MOTORS)
-        fresh = complete and stamp - min(self.stamps.values()) <= .015
+        fresh = complete and stamp - min(self.stamps.values()) <= ZERO_GAP_S
         if not fresh or self.moving:
             self.quiet_since = None
         if self.axis is not None:
             if self.invalid or self.quiet_since is None:
                 reason = self.invalid or "motor, firmware or feedback continuity changed"
                 raise RuntimeError(f"Idle J{self.axis+1} zero unverified: {reason}")
-            if self.returned is not None and min(self.stamps.values()) - self.returned >= .2:
+            if self.returned is not None and min(self.stamps.values()) - self.returned >= ZERO_STILL_S:
                 self.settled = True
         elif fresh and not self.moving and self.quiet_since is None:
             self.quiet_since = stamp
+
+
+class ZeroReview:
+    """Requalify a stationary pose after a suspect sample, inspecting every packet."""
+
+    def __init__(self, reference, axis, stamp, rad_factor, grip_factor):
+        self.reference = tuple(reference)
+        self.axis = axis
+        self.start = stamp
+        self.rad_factor, self.grip_factor = rad_factor, grip_factor
+        self.stamps, self.positions = {}, {}
+        self.restored = self.since = None
+        self.ready = False
+
+    def accept(self, key, data, stamp):
+        if key not in FAST and key not in MOTORS:
+            return
+        if (stamp < self.start or (key in self.stamps and not 0 < stamp-self.stamps[key] <= ZERO_GAP_S)
+                or (self.restored is None and stamp > self.start + ZERO_RETURN_S)):
+            raise RuntimeError("Missing fresh feedback or persistent zero during joint review")
+        self.stamps[key] = stamp
+        if key in MOTORS:
+            speed, _, pos = struct.unpack(">hhi", data)
+            if abs(speed) >= ZERO_SPEED_MRAD_S or self.positions.setdefault(key, pos) != pos:
+                raise RuntimeError("Motor moved during joint zero review")
+        elif key == 0x2A1:
+            if data[4] != 0:
+                raise RuntimeError("Firmware unsettled during joint zero review")
+        elif key == 0x2A8:
+            if abs(struct.unpack_from(">i", data)[0]/self.grip_factor-self.reference[6]) > ZERO_JAW_M:
+                raise RuntimeError("Jaw changed during joint zero review")
+        else:
+            for i, raw in enumerate(struct.unpack(">ii", data), 2*(key-0x2A5)):
+                if i == self.axis and raw == 0:
+                    if self.restored is not None:
+                        raise RuntimeError("Repeated joint zero during review")
+                    continue
+                if abs(raw/self.rad_factor-self.reference[i]) > ZERO_POSE_RAD:
+                    raise RuntimeError(f"J{i+1} drift during joint zero review")
+                if i == self.axis and self.restored is None:
+                    self.restored = stamp
+        if self.restored is not None and len(self.stamps) == len(FAST)+len(MOTORS):
+            oldest = min(self.stamps.values())
+            if stamp-oldest > ZERO_GAP_S:
+                raise RuntimeError("Stale joint zero review evidence")
+            if self.since is None:
+                self.since = stamp
+            self.ready = oldest-self.since >= ZERO_STILL_S
 
 
 class MotionFeedback:
@@ -229,6 +304,7 @@ class MotionFeedback:
         self.name = name
         self.j4 = None
         self.idle_zero = None
+        self.zero_review = None
         self.monitor_motors = False
         self.motors = {}
         self.review_start = False
@@ -288,6 +364,8 @@ class MotionFeedback:
                     return
             source = "local host" if local else "bus RX"
             raise RuntimeError(f"Unexpected control frame 0x{key:03X} on {self.name} ({source})")
+        if self.zero_review is not None:
+            self.zero_review.accept(key, data, stamp)
         if self.idle_zero is not None:
             self.idle_zero.accept(key, data, stamp)
             if key in MOTORS and not (self.j4 is not None and key == 0x254):

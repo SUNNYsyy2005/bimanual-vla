@@ -431,3 +431,24 @@ def test_heartbeat_is_a_separate_tk_timer_and_stops_on_render_failure(monkeypatc
         assert not panel.busy and panel.stop_event is None
     finally:
         root.destroy()
+
+
+@pytest.mark.parametrize("case", ["restored", "repeated", "changed", "drift", "stale"])
+def test_joint_zero_recapture_is_bounded(monkeypatch, case):
+    reference = (0., .6, -.0011, .2, .5, .1, .02)
+    old = arm.Observation(IDENTITY, 1., reference, 3, scene())
+    error = arm.RecaptureZero(old, reference, reference)
+    views = scene()
+    after = list(reference)
+    if case == "drift":
+        after[2] = 0.
+    new = arm.Observation(IDENTITY, 1. if case == "stale" else 2., reference,
+                          4 if case == "changed" else 3, views, tuple(after))
+    capture = Mock(side_effect=[error, error if case == "repeated" else (views, new)])
+    monkeypatch.setattr(arm, "capture", capture)
+    if case == "restored":
+        assert auto.capture(Mock(), IDENTITY) is new
+    else:
+        with pytest.raises(RuntimeError):
+            auto.capture(Mock(), IDENTITY)
+    assert capture.call_count == 2

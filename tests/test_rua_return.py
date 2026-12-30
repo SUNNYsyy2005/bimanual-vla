@@ -23,7 +23,7 @@ def test_saved_home_binding(tmp_path):
             home.saved_target(file, ID)
 
 
-@pytest.mark.parametrize("case", ["normal", "no depth", "stop", "miss", "busy", "wrong arm"])
+@pytest.mark.parametrize("case", ["normal", "no depth", "stop", "miss", "busy", "wrong arm", "zero", "repeat zero"])
 def test_return_sequence(case, monkeypatch, tmp_path):
     from contextlib import nullcontext
     monkeypatch.setattr(home, "monitor", lambda limits, guard: nullcontext(Mock()))
@@ -43,13 +43,15 @@ def test_return_sequence(case, monkeypatch, tmp_path):
 
     def observe(identity, live):
         assert identity == ID and live is (stream if depth else None)
-        return home.arm.Observation(ID, 0, tuple(actual), 1)
+        return home.arm.Observation(ID, len(routes), tuple(actual), 1)
 
     def execute(obs, route, live, guard, *, gentle, collision_check):
         assert guard is stop and gentle and collision_check == depth
         np.testing.assert_array_equal(route[0], obs.q)
         home.piper_path.check_segments(route)
         routes.append(route)
+        if case == "repeat zero" or (case == "zero" and len(routes) == 1):
+            raise home.arm.RestoredStart(actual, 1)
         if case == "stop":
             stop.set()
         if case != "miss":
@@ -62,12 +64,19 @@ def test_return_sequence(case, monkeypatch, tmp_path):
     def run():
         return home.run(ID, TARGET, stream, ({}, 30), stop, Mock(), collision_check=depth)
 
-    if case in ("stop", "miss", "busy", "wrong arm"):
+    if case == "repeat zero":
+        with pytest.raises(home.arm.RestoredStart):
+            run()
+        assert len(routes) == 2
+    elif case in ("stop", "miss", "busy", "wrong arm"):
         with pytest.raises((RuntimeError, ValueError)):
             run()
         assert len(routes) == (0 if case in ("busy", "wrong arm") else 1)
     else:
         assert "verified" in run()
+        if case == "zero":
+            assert routes[0] is not routes[1]
+            routes.pop(0)
         assert len(routes) == 2
         assert np.all(routes[0][:, 6] == .031)
         assert np.all(routes[1][:, :6] == TARGET[:6])

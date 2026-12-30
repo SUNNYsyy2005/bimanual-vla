@@ -1,6 +1,6 @@
 """Single-use right Piper plans. Only execute() opens the SDK command port."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import math
@@ -23,6 +23,7 @@ from bimanual_vla.deployment.trajectory import smootherstep
 from bimanual_vla.hardware_config import load_hardware_config, role_selector
 from .client import snapshot, strict_json
 from . import planning, rgbd, piper_servo, motion_log, piper_limits
+from .piper_feedback import ZeroReview, zero_axis
 from bimanual_vla.deployment.piper_execution import anchor_drift, jaw_units, joint_units, match_joints
 from .piper_feedback import PAUSE_REVIEW, CARRIED_WIDTH, check_status, IdleJ4, IdleZero, MotionFeedback, FAST, DRIVERS, nearest_pose, check_carry_width
 
@@ -392,11 +393,63 @@ def fresh(obs):
         raise SnapshotExpired("Snapshot expired. Capture again.")
 
 
+def _review_zero(name, reference, actual, phase, check, *, reader=None, deadline=None):
+    """Read only. A fresh return to the legal reference is required, never fill a zero."""
+    axis = zero_axis(reference, actual)
+    if axis is None:
+        return None
+    began = time.monotonic()
+    stamp = time.time() if reader is None else reader.stamps[0x2A5+axis//2]
+    motion_log.record("joint_zero_suspect", phase=phase, joint=axis+1,
+                      actual=actual, reference=reference)
+    check_limits(reference, piper_limits.feedback_limits(), phase=phase)
+    check_limits(actual, piper_limits.feedback_limits(), phase=phase)
+    if CARRIED_WIDTH.get() is not None:
+        raise RuntimeError("Joint zero while carrying")
+    tx = tx_count(name)
+    review = ZeroReview(reference, axis, stamp, RAD_FACTOR, GRIPPER_FACTOR)
+    with ExitStack() as stack:
+        if reader is None:
+            receiver = MotionFeedback(name)
+            receiver.monitor_motors = True
+            reader = stack.enter_context(receiver)
+        reader.zero_review = review
+        stack.callback(setattr, reader, "zero_review", None)
+        while True:
+            check()
+            now = time.monotonic()
+            if now-began >= .35 or (deadline is not None and now >= deadline):
+                raise RuntimeError(f"{phase}: J{axis+1} zero review expired")
+            measured = _decode(reader.read())
+            check_limits(measured, piper_limits.feedback_limits(), phase=phase)
+            if review.ready:
+                break
+            time.sleep(.005)
+    check()
+    if tx_count(name) != tx or (deadline is not None and time.monotonic() >= deadline):
+        raise RuntimeError(f"{phase}: CAN activity or timeout during joint review")
+    check_pose(measured, reference, phase=phase, joint_limit=.0003, grip_limit=.0001)
+    motion_log.record("joint_zero_restored", phase=phase, joint=axis+1, actual=measured)
+    return measured
+
+
+class RecaptureZero(SnapshotDrift):
+    """An image may have been aligned with an unreliable joint sample."""
+
+    def __init__(self, observation, reference, measured):
+        super().__init__("Joint zero invalidated camera pair. Recapture required.", measured)
+        self.observation = observation
+        self.reference = reference
+
+
 def verify(obs):
     fresh(obs)
     if binding() != obs.binding or tx_count(obs.binding[1]) != obs.tx:
         raise RuntimeError("CAN binding or activity changed. Capture again.")
     actual = feedback(obs.binding[1])
+    if zero_axis(obs.q, actual) is not None:
+        restored = _review_zero(obs.binding[1], obs.q, actual, "Snapshot", lambda: fresh(obs))
+        raise RecaptureZero(obs, obs.q, restored)
     check_pose(actual, obs.q)
     return actual
 
@@ -412,6 +465,11 @@ def capture(selectors, fps, *, live=None):
     else:
         images = snapshot({k: selectors[k] for k in ("cam_high", "cam_right_wrist")}, fps)
     after = verify(obs)
+    if zero_axis(after, before) is not None:
+        # No trustworthy pre-exposure reference. Never promote the later
+        # sample to a replacement pose for this image.
+        check_limits(after, piper_limits.feedback_limits(), phase="After exposure")
+        raise RecaptureZero(obs, after, after)
     if isinstance(images, rgbd.Views):
         pose = nearest_pose([(obs.taken, before), (time.monotonic(), after)],
                             images.frames["Right wrist"].timestamp_s)
@@ -688,6 +746,10 @@ class StartDrift(RuntimeError):
         self.tx = tx
 
 
+class RestoredStart(StartDrift):
+    """Fresh raw feedback recovered before any command in this route."""
+
+
 def check_origin(actual, expected, phase, *, tx=None):
     if tx is not None and np.max(abs(actual[:6]-expected[:6])) > .001:
         check_pose(actual, expected, phase=phase, joint_limit=.003, grip_limit=.0001)
@@ -725,8 +787,15 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
     # SDK startup/limit queries can increment tx. From here through a drift
     # refresh no other transmissions are expected.
     origin_tx = tx_count(name) if not grip and vars(stop).get("writer") is not None else None
+    def review_origin(reference, sample, phase):
+        if origin_tx is not None and not piper_path.ZERO_RECOVERY.get():
+            restored = _review_zero(name, reference, sample, phase, stop.check)
+            if restored is not None:
+                raise RestoredStart(restored, origin_tx)
+
     start = feedback(name)
     check_limits(start, limits, measured=True, phase="Driver feedback")
+    review_origin(path[0], start, "After preflight")
     check_origin(start, path[0], "After preflight", tx=origin_tx)
     # Healthy, stationary feedback must precede any first command, including a
     # recovery from a calibrated zero offset. Never clip the observed start.
@@ -734,6 +803,7 @@ def _follow_route(obs, path, driver, live, stop, gentle, *, collision_check=True
         stop.check()
         current = feedback(name)
         check_limits(current, limits, measured=True, phase="Initial stability")
+        review_origin(start, current, "Initial stability")
         check_pose(current, start, phase="Initial stability", joint_limit=.0003, grip_limit=.0001)
     if piper_path.ZERO_RECOVERY.get():
         if grip or not gentle or CARRIED_WIDTH.get() is not None:
@@ -946,6 +1016,7 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, bounda
     deadline = time.monotonic() + 1.
     extended = False
     status = None
+    reviewed_zero = False
     with receiver as reader:
         while time.monotonic() < deadline:
             if stop.wait(.01):
@@ -953,6 +1024,14 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, bounda
             stop.check()
             frames = reader.read()
             actual = _decode(frames)
+            if zero_axis(expected, actual) is not None:
+                if recovery or reviewed_zero or not dwell.still or not dwell.pose_stable:
+                    raise RuntimeError("Arrival drift: unverified joint zero")
+                _review_zero(name, expected, actual, "Arrival", stop.check,
+                             reader=reader, deadline=deadline)
+                reviewed_zero = True
+                dwell = piper_servo.EndpointDwell()
+                continue
             check_pose(actual, expected, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
             speeds = reader.motor_speeds()
             status = frames[0x2A1][4]
@@ -1115,6 +1194,11 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 if not history:
                     # No motion is allowed until the first depth check completes.
                     initial = feedback(name)
+                    if not grip and not zero_recovery and zero_axis(start, initial) is not None:
+                        restored = _review_zero(name, start, initial, "Depth start", stop.check)
+                        if first and origin_tx is not None:
+                            raise RestoredStart(restored, origin_tx)
+                        raise RuntimeError("Joint zero invalidated segment depth alignment")
                     check_origin(initial, start, "Depth start", tx=origin_tx)
                     history.append((time.monotonic(), initial.copy()))
                 elif len(history) == 1:
@@ -1181,7 +1265,13 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
         with receiver as reader:
             primed = reader.read()  # Prime both feedback rates before starting the clock.
             if collision_check:
-                history.append((time.monotonic(), _decode(primed)))
+                initial = _decode(primed)
+                if zero_axis(start, initial) is not None:
+                    if first and origin_tx is not None and not zero_recovery and not grip:
+                        restored = _review_zero(name, start, initial, "Depth alignment", guard, reader=reader)
+                        raise RestoredStart(restored, origin_tx)
+                    raise RuntimeError("Joint zero invalidated wrist alignment")
+                history.append((time.monotonic(), initial))
             last = start
             period = .02 if grip else 1 / config.hz
             clock = piper_servo.ServoClock(period, time.monotonic)
@@ -1210,6 +1300,11 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         guard()
                         clock.after_feedback_wait()
                     actual = _decode(frames)
+                    if last is start and zero_axis(start, actual) is not None:
+                        if first and origin_tx is not None and not zero_recovery and not grip:
+                            restored = _review_zero(name, start, actual, "Before send", guard, reader=reader)
+                            raise RestoredStart(restored, origin_tx)
+                        raise RuntimeError("Joint zero before segment start")
                     motion_log.record("tick", actual=actual, reference=last, tick=tick,
                                       torque_nm=_torque(frames), command_time=reader.command_time,
                                       jaw_time=getattr(reader, "jaw_time", None),
@@ -1315,6 +1410,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
             review = final_review or pause_review
             window = piper_servo.MotorWindow() if final_review and not zero_recovery else None
             target_tcp = piper_path.tcp(planned)
+            settling_review = None
             for sample in range(1, 201):
                 if stop.wait(.01):
                     raise RuntimeError("Stopped before feedback verification")
@@ -1324,13 +1420,33 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     guard()
                 final = _decode(frames)
                 status = frames[0x2A1][4]
+                if (empty and not hold and not zero_recovery and dwell.pose_stable
+                        and zero_axis(dwell.anchor, final) is not None):
+                    if settling_review is not None or not dwell.still or status != 0 or extended:
+                        raise RuntimeError("Unverified joint zero during settling")
+                    check_limits(final, limits, phase="Settling")
+                    axis = zero_axis(dwell.anchor, final)
+                    settling_review = ZeroReview(dwell.anchor, axis, reader.stamps[0x2A5+axis//2],
+                                                 RAD_FACTOR, GRIPPER_FACTOR)
+                    reader.zero_review = settling_review
+                    motion_log.record("joint_zero_suspect", phase="Settling", joint=axis+1,
+                                      actual=final, reference=dwell.anchor)
+                    dwell = piper_servo.EndpointDwell()
+                    window = piper_servo.MotorWindow() if final_review else None
+                    stable.clear()
+                    near.clear()
+                if settling_review is not None and settling_review.restored is None:
+                    if time.monotonic() >= deadline or sample == 200:
+                        raise RuntimeError("Joint zero during settling did not recover")
+                    continue
                 speeds = None if grip else reader.motor_speeds()
                 measured_tcp = piper_path.tcp(final)
                 tcp_mm = float(np.linalg.norm(measured_tcp[:3, 3] - target_tcp[:3, 3]) * 1000)
                 angle_deg = math.degrees(Rotation.from_matrix(
                     measured_tcp[:3, :3] @ target_tcp[:3, :3].T).magnitude())
                 arrived = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
-                settled = (arrived and (not review or dwell.still)
+                settled = (arrived and (settling_review is None or settling_review.ready)
+                           and (not review or dwell.still)
                            and (not pause_review or dwell.pose_stable))
                 if window is not None:
                     window.update(reader.joint_time, final, status, speeds, dwell)
@@ -1418,6 +1534,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     else:
                         issue = "Endpoint not stable for three consecutive readings"
                 if expired:
+                    if settling_review is not None and not settling_review.ready:
+                        raise RuntimeError("Insufficient stationary evidence after joint zero")
                     errors = abs(final - planned)
                     can_reobserve = (final_review and not zero_recovery and dwell.still and status in (0, 1)
                                      and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M

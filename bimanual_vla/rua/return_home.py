@@ -106,7 +106,27 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         route = _joint_route(current, target, monitored=collision_check)
         if route is not None:
             report("Returning right arm to saved joints…")
-            arm.execute_route(obs, route, stream, stop, gentle=True, collision_check=collision_check)
+            try:
+                arm.execute_route(obs, route, stream, stop, gentle=True, collision_check=collision_check)
+            except arm.RestoredStart as exc:
+                # Raised only before the first command. Never retry a recovery,
+                # partial segment, jaw operation or unmonitored return.
+                if stream is None:
+                    raise
+                stop.check()
+                fresh = _observe(identity, stream)
+                if fresh.tx != exc.tx or fresh.taken <= obs.taken:
+                    raise RuntimeError("Return binding or CAN changed after zero review")
+                arm.check_limits(fresh.q, piper_path.joint_limits(), phase="Restored return")
+                arm.check_pose(fresh.q, exc.actual, phase="Restored return",
+                               joint_limit=.0003, grip_limit=.0001)
+                arm.check_pose(fresh.q, route[0], phase="Return origin",
+                               joint_limit=.0003, grip_limit=.0001)
+                route = _joint_route(np.asarray(fresh.q), target, monitored=True)
+                if route is None:
+                    raise
+                report("Joint feedback restored · checking a fresh return path…")
+                arm.execute_route(fresh, route, stream, stop, gentle=True, collision_check=True)
             stop.check()
             obs = _observe(identity, stream)
         # Never start jaw motion after an interrupted or unverified joint return.

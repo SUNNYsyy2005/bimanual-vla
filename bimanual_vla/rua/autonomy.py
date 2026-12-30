@@ -68,7 +68,20 @@ class RunGuard:
 
 
 def capture(live, identity):
-    views, obs = arm.capture({}, 0, live=live)
+    try:
+        views, obs = arm.capture({}, 0, live=live)
+    except arm.RecaptureZero as exc:
+        views, obs = arm.capture({}, 0, live=live)
+        if (obs.binding != exc.observation.binding or obs.tx != exc.observation.tx
+                or obs.taken <= exc.observation.taken):
+            raise RuntimeError("CAN changed or stale capture after joint zero")
+        arm.check_limits(obs.q, arm.piper_limits.feedback_limits(), phase="Reacquired snapshot")
+        arm.check_pose(np.asarray(obs.q), exc.reference, phase="Reacquired snapshot",
+                       joint_limit=.0003, grip_limit=.0001)
+        if obs.after_capture is not None:
+            arm.check_limits(obs.after_capture, arm.piper_limits.feedback_limits(), phase="After recapture")
+            arm.check_pose(np.asarray(obs.after_capture), exc.reference, phase="After recapture",
+                           joint_limit=.0003, grip_limit=.0001)
     if obs.binding != identity or not isinstance(views, rgbd.Views) or obs.scene is not views:
         raise ValueError("Right arm or RGB-D binding changed")
     rgbd.check_depth(views)
