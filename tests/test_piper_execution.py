@@ -36,13 +36,13 @@ def test_match_uses_a_complete_reference_and_ignores_future_commands():
     assert ex.match_joints(q, [(1., a, (0,))], 1., .05)[0] == 0.
 
 
-@pytest.mark.parametrize("cause", ["joint", "linear", "rotation", "status", "gap", "duplicate"])
+@pytest.mark.parametrize("cause", ["joint", "linear", "rotation", "missing", "gap", "duplicate"])
 def test_endpoint_dwell_restarts_on_motion_or_stale_feedback(cause):
     check = EndpointDwell()
     q = np.zeros(7)
     tcp = np.eye(4)
     for i in range(20):
-        assert not check.update(i * .01, q, tcp, 0)
+        assert not check.update(i * .01, q, tcp, (0.,)*6)
     if cause == "joint":
         q[0] = .0002
     if cause == "linear":
@@ -50,10 +50,10 @@ def test_endpoint_dwell_restarts_on_motion_or_stale_feedback(cause):
     if cause == "rotation":
         tcp[:3, :3] = Rotation.from_rotvec([0., .0003, 0.]).as_matrix()
     now = {"gap": .28, "duplicate": .19}.get(cause, .20)
-    assert not check.update(now, q, tcp, int(cause == "status"))
+    assert not check.update(now, q, tcp, None if cause == "missing" else (0.,)*6)
     for i in range(1, 21):
-        assert not check.update(now + i * .01, q, tcp, 0)
-    assert check.update(now + .22, q, tcp, 0)
+        assert not check.update(now + i * .01, q, tcp, (0.,)*6)
+    assert check.update(now + .22, q, tcp, (0.,)*6)
 
 
 def test_dual_arm_anchor_keeps_each_opening_and_copies_joints():

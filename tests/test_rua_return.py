@@ -129,9 +129,10 @@ def test_saved_home_recovers_zero_before_interpolating(case, monkeypatch, tmp_pa
     args = (ID, SAVED, None, None, stop, Mock())
     if case == "ok":
         assert "verified" in home.run(*args, collision_check=False)
-        assert len(routes) == 3
+        assert len(routes) == 2
         assert (routes[1][:, 1] >= 0).all() and (routes[1][:, 2] <= 0).all()
-        np.testing.assert_allclose(q, SAVED)
+        np.testing.assert_allclose(q[:6], SAVED[:6])
+        assert q[6] == START[6]  # already within 500 micrometres
     else:
         with pytest.raises((RuntimeError, ValueError)):
             home.run(*args, collision_check=False)
@@ -273,15 +274,14 @@ def test_manual_recovery_start_review(monkeypatch, case):
         reader.motor_speeds = lambda: (.05,)*6
     obs = arm.Observation(ID, 1., START, 1)
     stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
-    if case in ("ready", "late"):
+    if case in ("ready", "late", "pending"):
         arm.confirm_arrival(obs, START, stop, recovery=True, manual=True)
-        assert reader.joint_time >= (1.30 if case == "ready" else 2.4)
+        assert 1.30 <= reader.joint_time < 1.4
     else:
-        error = {"pending": "stationary, previous MOVE_J target unconfirmed.*10",
-                 "missing": "missing or stale", "owner": "ownership",
+        error = {"missing": "missing or stale", "owner": "ownership",
                  "fault": "collision", "moving": "insufficient continuous", "saturated": "saturated"}
         with pytest.raises(RuntimeError, match=error[case]):
-            arm.recover_zero(obs, None, stop, collision_check=False, manual=True)
+            arm.confirm_arrival(obs, START, stop, recovery=True, manual=True)
     arm.execute_route.assert_not_called()
     reader.expect.assert_not_called()
 
@@ -298,7 +298,7 @@ def test_return_command_cache_only_vetoes(stamp):
     driver.JointCtrl.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["ok", "no_depth", "load", "drift", "foreign", "stale", "changed"])
+@pytest.mark.parametrize("case", ["ok", "load", "drift", "foreign", "stale", "changed"])
 def test_manual_boundary_proof(monkeypatch, case):
     from tests.rua_fakes import mock_motion_feedback
     from types import SimpleNamespace
@@ -330,10 +330,10 @@ def test_manual_boundary_proof(monkeypatch, case):
     stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
     obs = arm.Observation(identity, 1., START, 1)
     goal = home.piper_path.zero_route(START, stop.check)[1]
-    if case in ("load", "drift", "foreign", "no_depth"):
-        with pytest.raises(RuntimeError, match="unconfirmed"):
+    if case in ("load", "drift", "foreign"):
+        with pytest.raises(RuntimeError, match="load or posture"):
             arm.confirm_arrival(obs, START, stop, recovery=True, manual=True,
-                                boundary=None if case == "no_depth" else goal)
+                                boundary=goal)
         return
     proof = arm.confirm_arrival(obs, START, stop, recovery=True, manual=True, boundary=goal)
     if case == "changed":
@@ -408,3 +408,53 @@ def test_return_depth_worker_rechecks_frames_and_path():
     with home.monitor(home.arm.NOMINAL_JOINT_LIMITS_RAD, Mock()) as check:
         with pytest.raises(RuntimeError, match="joint limits"):
             check(views, TARGET, TARGET + [5, 0, 0, 0, 0, 0, 0])
+
+
+@pytest.mark.parametrize("status", [0, 1, 255])
+@pytest.mark.parametrize("case", ["edge", "inside", "moving", "fault", "missing", "drift"])
+def test_home_position_only_never_sends(monkeypatch, tmp_path, status, case):
+    from types import SimpleNamespace
+    from tests.rua_fakes import mock_motion_feedback
+    arm = home.arm
+    reader = mock_motion_feedback(monkeypatch)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(home.EpisodeWriter, "_read_limits", lambda *args: arm.NOMINAL_JOINT_LIMITS_RAD)
+    monkeypatch.setattr(arm, "binding", lambda: ID)
+    monkeypatch.setattr(arm, "competing_controller_processes", lambda: False)
+    monkeypatch.setattr(arm, "tx_count", lambda _: 0)
+    monkeypatch.setattr(arm, "time", SimpleNamespace(monotonic=lambda: reader.joint_time))
+    monkeypatch.setattr(home, "time", SimpleNamespace(monotonic=lambda: reader.joint_time, time=lambda: 0.))
+    monkeypatch.setattr(arm, "execute_route", Mock(side_effect=AssertionError("sent motion")))
+    monkeypatch.setattr(arm, "recover_zero", Mock(side_effect=AssertionError("sent correction")))
+    # Recorded start from motion-1798599429583260327 with synthetic feedback.
+    q = np.r_[np.array([-87540, 8, 1 if case == "edge" else 0, 0, 17989, 575])/arm.RAD_FACTOR, .0005]
+    target = SAVED.astype(np.float32).astype(float)
+    original = reader.read
+
+    def frames():
+        if case == "drift":
+            q[4] += .001
+        data = original()
+        data[0x2A1] = bytes([1, 7 if case == "fault" else 0, 1, 0, status, 0, 0, 0])
+        return data
+
+    reader.read = frames
+    if case in ("moving", "missing"):
+        reader.motor_speeds = lambda: (.02,)*6 if case == "moving" else None
+    monkeypatch.setattr(arm, "feedback", lambda _: q.copy())
+    stop = home.autonomy.RunGuard()
+    monkeypatch.setattr(stop, "wait", lambda dt: False)
+
+    def run():
+        return home.run(ID, target, None, None, stop, Mock(), collision_check=False)
+
+    if case in ("inside", "edge"):
+        result = run()
+        assert ("driver limit warning" if case == "edge" else "home verified") in result
+        assert 1.21 <= reader.joint_time < 1.3
+    else:
+        with pytest.raises(RuntimeError, match="Stationary|collision|drift"):
+            run()
+    arm.execute_route.assert_not_called()
+    arm.recover_zero.assert_not_called()
+    reader.expect.assert_not_called()

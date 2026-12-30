@@ -694,7 +694,7 @@ def recover_zero(obs, live, stop, *, collision_check, manual=False):
     from . import piper_path
     route = piper_path.zero_route(obs.q, stop.check)
     review = confirm_arrival(obs, route[0], stop, recovery=True, manual=manual,
-                             boundary=route[1] if manual and collision_check else None)
+                             boundary=route[1] if manual else None)
     stop.check()
     motion_log.record("zero_recovery", actual=route[0], target=route[1], depth=collision_check)
     proof = _REVIEWED_START.set(review if isinstance(review, _ReturnStartReview) else None)
@@ -914,21 +914,28 @@ class _ReturnStartReview:
         self.reason = "no complete motor sample"
         self.pending_since = None
         self.anchor = None
+        self.initial_currents = None
         self.loaded = False
         self.used = False
 
     # Measured passive envelope at the supervised right-arm startup posture.
     # This is a veto for a change in load, not a contact detector or motor rating.
     def matches_start(self, obs, actual, sample):
-        if (obs.binding[0] != "serial:003C00365246570620323934" or not sample
-                or not 0 <= actual[6] <= .001):
-            return False
-        nominal = np.array([-86924, -124, 293, -4266, 20212, 5466])
-        if np.max(abs(actual[:6] * RAD_FACTOR - nominal)) > 300:
+        if not sample or not obs.binding[0].startswith("serial:"):
             return False
         _, speeds, currents, positions = zip(*sample)
-        baseline = np.array([-184, 607, -1226, -112, -1490, -74])
-        return (not any(speeds) and np.max(abs(currents - baseline)) <= 100
+        currents = np.asarray(currents)
+        if self.initial_currents is None:
+            self.initial_currents = currents.copy()
+        # Relative stability cannot establish absolute load. Also enforce the
+        # measured load veto for the rig and posture where one is available.
+        nominal = np.array([-86924, -124, 293, -4266, 20212, 5466])
+        if (obs.binding[0] == "serial:003C00365246570620323934"
+                and np.max(abs(actual[:6] * RAD_FACTOR - nominal)) <= 300):
+            baseline = np.array([-184, 607, -1226, -112, -1490, -74])
+            if np.max(abs(currents - baseline)) > 100:
+                return False
+        return (not any(speeds) and np.max(abs(currents - self.initial_currents)) <= 100
                 and np.max(abs(np.asarray(positions) - actual[:6]*1000)) <= 15)
 
     def pending_ready(self, obs, boundary, stamp):
@@ -946,9 +953,7 @@ class _ReturnStartReview:
             raise RuntimeError("Manual recovery load or boundary changed before dispatch")
         motion_log.record("manual_boundary_dispatch", target=command, speed_pct=SPEED_PERCENT)
 
-    def update(self, reader, frames, actual, status, dwell, obs):
-        if status not in (0, 1):
-            raise RuntimeError(f"Invalid manual return motion status {status}")
+    def update(self, reader, frames, actual, dwell, obs):
         sample = reader.startup_sample()
         if sample is None:
             self.pending_since = None
@@ -965,7 +970,7 @@ class _ReturnStartReview:
             self.anchor = (tuple(actual), positions)
         if self.anchor != (tuple(actual), positions) or not self.matches_start(obs, actual, sample):
             self.loaded = True
-        if status != 1 or not dwell.steady_sample:
+        if not dwell.steady_sample:
             self.pending_since = None
         elif self.pending_since is None:
             self.pending_since = reader.joint_time
@@ -983,8 +988,7 @@ class _ReturnStartReview:
         self.stationary = dwell.still and dwell.pose_stable and duration >= .30
         self.reason = "insufficient continuous standstill"
         if self.stationary:
-            self.reason = ("stationary, previous MOVE_J target unconfirmed" if status == 1
-                           else "stationary, firmware arrival dwell incomplete")
+            self.reason = "manual start load or posture not verified"
         motion_log.record("return_start_sample", current_ma=currents, motor_position_raw=positions,
                           joint_rad=actual[:6], status_bytes=list(frames[0x2A1]),
                           quiet_ms=duration*1000, stationary=self.stationary)
@@ -1003,7 +1007,7 @@ class _ReturnStartReview:
 
 
 def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, boundary=None):
-    """Do not open the SDK or publish a hold while waiting for arrival."""
+    """Require fresh physical standstill evidence without publishing a hold."""
     from . import piper_path
     name = obs.binding[1]
     if binding() != obs.binding or tx_count(name) != obs.tx:
@@ -1035,18 +1039,17 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, bounda
             check_pose(actual, expected, phase="Arrival drift", joint_limit=.0003, grip_limit=.0001)
             speeds = reader.motor_speeds()
             status = frames[0x2A1][4]
-            arrived = dwell.update(reader.joint_time, actual, piper_path.tcp(actual), status, speeds)
+            arrived = dwell.update(reader.joint_time, actual, piper_path.tcp(actual), speeds)
             motion_log.record("arrival_check", actual=actual, motion_status=status,
                               motor_rad_s=speeds, still=dwell.still, arrived=arrived)
-            # At startup a previous target may still be pending. Wait once
-            # without transmitting or treating quiet motors as arrival.
-            if recovery and not extended and dwell.still and status == 1:
+            # Recovery has one extra read-only window for the load review.
+            if recovery and not extended and dwell.still and review is not None:
                 extended = True
                 deadline += 1.
                 motion_log.record("recovery_wait", motion_status=status, extra_s=1.)
             if review is not None:
-                review.update(reader, frames, actual, status, dwell, obs)
-                if not review.stationary:
+                review.update(reader, frames, actual, dwell, obs)
+                if not review.stationary or boundary is not None:
                     continue
             if arrived and dwell.still:
                 stop.check()
@@ -1054,19 +1057,19 @@ def confirm_arrival(obs, expected, stop, *, recovery=False, manual=False, bounda
                     raise RuntimeError("CAN changed during arrival recheck")
                 if review is not None:
                     review.finish(obs, status, True)
-                return
+                return actual
     if review is not None:
         if recovery and review.pending_ready(obs, boundary, reader.joint_time):
             stop.check()
             review.finish(obs, status, True)
             review.obs, review.boundary = obs, boundary.copy()
             review.completed = time.monotonic()
-            motion_log.record("manual_boundary_review", firmware_arrived=False, actual=actual,
+            motion_log.record("manual_boundary_review", motion_status=status, actual=actual,
                               target=boundary, peak_ma=review.peak)
             return review
         review.finish(obs, status, False)
     phase = "Before limit recovery" if recovery else "Arrival review"
-    raise RuntimeError(f"{phase}: Firmware arrival not confirmed "
+    raise RuntimeError(f"{phase}: Stationary feedback not confirmed "
                        f"(motion_status={status}, motor quiet={dwell.quiet_ms:.0f} ms). "
                        "Check controller target and arm status. No further motion sent.")
 
@@ -1284,10 +1287,10 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
         motion_log.record("preflight", wait_s=time.monotonic()-segment_started,
                           depth=completed, target=planned)
         receiver = MotionFeedback(name)
-        receiver.monitor_motors = not grip
+        receiver.monitor_motors = True
         proof = _REVIEWED_START.get()
         if proof is not None:
-            if not (zero_recovery and collision_check and len(commands) == 1 and not grip):
+            if not (zero_recovery and len(commands) == 1 and not grip):
                 raise RuntimeError("Invalid manual boundary dispatch")
             receiver.review_start = True
         with receiver as reader:
@@ -1363,9 +1366,8 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                             speeds = reader.motor_speeds()
                             if proof is not None:
                                 proof.consume(obs, actual, reader, command)
-                            valid = frames[0x2A1][4] == 0 or (proof is not None and frames[0x2A1][4] == 1)
-                            if not valid or not piper_servo.motors_quiet(speeds):
-                                raise RuntimeError("Lost arrival or low-speed evidence before first send")
+                            if not piper_servo.motors_quiet(speeds):
+                                raise RuntimeError("Lost low-speed evidence before first send")
                     elif grip:
                         _check_jaw_tracking(actual, last, frames, start[6], planned[6], motion_phase)
                         jaw_history.append(actual[6])
@@ -1461,7 +1463,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 status = frames[0x2A1][4]
                 if (empty and not hold and not zero_recovery and dwell.pose_stable
                         and zero_axis(dwell.anchor, final) is not None):
-                    if settling_review is not None or not dwell.still or status != 0 or extended:
+                    if settling_review is not None or not dwell.still or extended:
                         raise RuntimeError("Unverified joint zero during settling")
                     check_limits(final, limits, phase="Settling")
                     axis = zero_axis(dwell.anchor, final)
@@ -1478,17 +1480,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                     if time.monotonic() >= deadline or sample == 200:
                         raise RuntimeError("Joint zero during settling did not recover")
                     continue
-                speeds = None if grip else reader.motor_speeds()
+                speeds = reader.motor_speeds()
                 measured_tcp = piper_path.tcp(final)
                 tcp_mm = float(np.linalg.norm(measured_tcp[:3, 3] - target_tcp[:3, 3]) * 1000)
                 angle_deg = math.degrees(Rotation.from_matrix(
                     measured_tcp[:3, :3] @ target_tcp[:3, :3].T).magnitude())
-                arrived = grip or dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
+                arrived = dwell.update(reader.joint_time, final, measured_tcp, speeds)
                 settled = (arrived and (settling_review is None or settling_review.ready)
-                           and (not review or dwell.still)
-                           and (not pause_review or dwell.pose_stable))
+                           and dwell.still)
                 if window is not None:
-                    window.update(reader.joint_time, final, status, speeds, dwell)
+                    window.update(reader.joint_time, final, speeds, dwell)
                 motion_log.record("settle", actual=final, target=planned, sample=sample,
                                   motion_status=status, motor_rad_s=speeds, tcp_error_mm=tcp_mm,
                                   still=dwell.still, extended=extended, tcp_error_deg=angle_deg,
@@ -1512,18 +1513,16 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                 expired = sample >= (200 if extended else 50) or time.monotonic() >= deadline
                 if extended:
                     try:
-                        if status not in (0, 1):
-                            raise RuntimeError(f"Invalid arrival status {status}")
                         if arrival_review.update(final, planned, dwell, speeds):
                             if tcp_mm > 1000 * piper_path.TCP_REOBSERVE_M:
                                 raise RuntimeError("Arrival correction outside TCP review range")
-                            # Discard every pre-correction sample, including firmware arrival.
+                            # Discard all evidence collected before the correction.
                             stable.clear()
                             near.clear()
                             if window is not None:
                                 window = piper_servo.MotorWindow()
                             dwell = piper_servo.EndpointDwell()
-                            dwell.update(reader.joint_time, final, measured_tcp, status, speeds)
+                            dwell.update(reader.joint_time, final, measured_tcp, speeds)
                             arrived = settled = False
                             motion_log.record("arrival_correction", actual=final, tcp_error_mm=tcp_mm)
                     except RuntimeError as exc:
@@ -1569,14 +1568,14 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                                   duration_s=window.times[-1] - window.times[0],
                                                   quiet_ms=dwell.quiet_ms, tcp_error_mm=tcp_mm)
                                 break
-                        issue = "Position stable, waiting for motor and firmware confirmation"
+                        issue = "Position stable, waiting for continuous motor feedback"
                     else:
                         issue = "Endpoint not stable for three consecutive readings"
                 if expired:
                     if settling_review is not None and not settling_review.ready:
                         raise RuntimeError("Insufficient stationary evidence after joint zero")
                     errors = abs(final - planned)
-                    can_reobserve = (final_review and not zero_recovery and dwell.still and status in (0, 1)
+                    can_reobserve = (final_review and not zero_recovery and dwell.still
                                      and tcp_mm <= 1000 * piper_path.TCP_REOBSERVE_M
                                      and np.max(errors[:6]) <= REVIEW_RAD and errors[6] <= .0001)
                     if review:
@@ -1584,9 +1583,9 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                         # the joint index, zero crossing or target pose.
                         # A late correction can leave a valid endpoint with only
                         # part of its dwell at the initial deadline. Keep listening.
-                        pending_dwell = (endpoint_stable and status == 0 and dwell.steady_sample
+                        pending_dwell = (endpoint_stable and dwell.steady_sample
                                          and dwell.pose_since is not None and errors[6] <= .0001)
-                        can_wait = (not extended and status in (0, 1)
+                        can_wait = (not extended
                                     and (dwell.pose_stable or pending_dwell)
                                     and not (settled and can_reobserve))
                         if pause_review:
@@ -1606,8 +1605,6 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                            else "missing or stale feedback")
                         if not dwell.still:
                             reasons.append(motor_issue or "motor speed dwell incomplete")
-                        if not arrived:
-                            reasons.append("firmware arrival dwell incomplete")
                         if np.max(errors[:6]) > (PAUSE_REVIEW_RAD if pause_review else REVIEW_RAD):
                             reasons.append("joint deviation above reobservation limit")
                         if errors[6] > .0001:
@@ -1633,7 +1630,7 @@ def _send_segment(obs, path, driver, live, stop, start, commands, config, *,
                                              f"(motion_status={status}, TCP error {tcp_mm:.3f} mm). "
                                              "Discard route. Confirm arrival before further motion.")
                     if not settled:
-                        issue = (f"Joint/TCP motion or firmware still unsettled "
+                        issue = (f"Joint/TCP or motor feedback still unsettled "
                                  f"(motion_status={frames[0x2A1][4]}). {issue}")
                     if review:
                         issue += (f" {', '.join(reasons)}. TCP {tcp_mm:.3f} mm / {angle_deg:.3f} deg, "

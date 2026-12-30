@@ -64,6 +64,26 @@ def _check_command_cache(driver, connected_at):
         raise RuntimeError("Joint control traffic detected during manual return connection")
 
 
+def _at_home(q, target):
+    # The saved opening is float32. Compare in integer CAN micrometres.
+    return (np.max(abs(np.asarray(q)[:6]-target[:6])) <= .003
+            and abs(arm.jaw_units(q[6])-arm.jaw_units(target[6])) <= 500)
+
+
+def _finish_without_motion(obs, target, stop):
+    """Only report position. This path never authorizes a command or correction."""
+    final = arm.confirm_arrival(obs, np.asarray(obs.q), stop)
+    stop.check()
+    if not _at_home(final, target):
+        raise RuntimeError("Saved home tolerance lost during read-only review")
+    limits = piper_path.joint_limits()
+    if arm.outside_limits(final, limits):
+        motion_log.record("return_position_only", actual=final, target=target, driver_limit=True)
+        return "Home position within tolerance · driver limit warning · no motion sent"
+    motion_log.record("return_verified", actual=final, no_motion=True)
+    return f"Right arm home verified · no motion needed · gripper {final[6]*1000:.2f} mm"
+
+
 def run(identity, target, live, cameras, stop, report, *, collision_check):
     with ExitStack() as stack:
         stack.enter_context(motion_log.session(stop))
@@ -90,6 +110,8 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         obs = _observe(identity, stream)
         current = np.asarray(obs.q)
         motion_log.record("return_home", actual=current, target=target, depth=collision_check)
+        if _at_home(current, target):
+            return _finish_without_motion(obs, target, stop)
         if arm.outside_limits(current, piper_path.joint_limits()):
             if stop.writer.driver is not None:
                 stop.writer.pool.submit(_check_command_cache, stop.writer.driver, connected_at).result()
@@ -133,13 +155,15 @@ def run(identity, target, live, cameras, stop, report, *, collision_check):
         arm.check_limits(obs.q, piper_path.joint_limits(), phase="Returned joints")
         arm.check_pose(obs.q, target, phase="Saved joints", grip_limit=arm.GRIPPER_MAX_M)
         stop.check()
-        if abs(obs.q[6] - target[6]) >= .0001:
+        if not _at_home(obs.q, target):
             report(f"Restoring gripper to {target[6]*1000:.2f} mm…")
             route = piper_path.grip(np.asarray(obs.q), target[6] / arm.GRIPPER_MAX_M)
             arm.execute_route(obs, route, stream, stop, gentle=True, collision_check=collision_check)
             stop.check()
             obs = _observe(identity, stream)
-        arm.check_pose(obs.q, target, phase="Saved home", grip_limit=.0005)
+        arm.check_limits(obs.q, piper_path.joint_limits(), phase="Saved home feedback")
+        if not _at_home(obs.q, target):
+            raise RuntimeError("Saved home joint or gripper tolerance not verified")
         stop.check()
         motion_log.record("return_verified", actual=obs.q)
         return f"Right arm home verified · gripper {obs.q[6]*1000:.2f} mm"

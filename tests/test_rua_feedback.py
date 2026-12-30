@@ -145,9 +145,10 @@ def test_motor_window_requires_independent_stationary_evidence(case):
             q[6] = .0002
         if case == "missing" and i == 70:
             speed = None
-        status = int(case == "moving" and i == 70)
-        dwell.update(t, q, np.eye(4), status, speed)
-        window.update(t, q, status, speed, dwell)
+        if case == "moving":
+            speed = [.04]*6
+        dwell.update(t, q, np.eye(4), speed)
+        window.update(t, q, speed, dwell)
     reason = window.review(dwell.quiet_ms)
     if case == "balanced":
         assert not reason
@@ -246,7 +247,7 @@ def test_idle_zero_needs_full_dwell_before_replan(axis, count):
     assert rx.frames.keys() == FAST
 
 
-@pytest.mark.parametrize("fault", ["speed", "missing", "busy", "position", "jaw",
+@pytest.mark.parametrize("fault", ["speed", "missing", "position", "jaw",
                                     "repeated", "multiple", "persistent", "drift", "early"])
 def test_idle_zero_requires_independent_evidence(fault):
     rx, raw = idle_receiver()
@@ -311,7 +312,7 @@ def test_zero_review_near_boundary(axis):
     assert sample[axis] == 0. and rx.zero_review.restored == pytest.approx(1.015)
 
 
-@pytest.mark.parametrize("fault", ["speed", "position", "busy", "jaw", "missing",
+@pytest.mark.parametrize("fault", ["speed", "position", "jaw", "missing",
                                    "repeated", "multiple", "persistent", "drift"])
 def test_zero_review_rejects_bad_evidence(fault):
     from bimanual_vla.rua import right_arm as arm
@@ -475,3 +476,18 @@ def test_sender_millidegree_review(monkeypatch, case):
     assert sent == ([-34, -38] if case in ("clean", "repeat") else [-34])
     if case in ("clean", "repeat"):
         assert reads[:5] == [0, 0, 1, 1, 1]
+
+
+def test_arrival_flag_cannot_block_idle_or_zero_review():
+    from bimanual_vla.rua import right_arm as arm
+    rx, raw = idle_receiver()
+    review = MotionFeedback("fake")
+    review.monitor_motors = True
+    review.zero_review = arm.ZeroReview(rx.idle_zero.q, 5, 1., arm.RAD_FACTOR, arm.GRIPPER_FACTOR)
+    for k in range(100):
+        q = raw.copy()
+        if k == 45:
+            q[5] = 0
+        idle_cycle(rx, k, q, fault="busy")
+        idle_cycle(review, k, raw, fault="busy")
+    assert rx.idle_zero.settled and review.zero_review.ready

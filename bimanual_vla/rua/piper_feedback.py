@@ -113,7 +113,7 @@ class IdleJ4:
             # The status preceding 2A6 describes the previous cycle.
             when, raw = self.pending
             self.pending = None
-            if not 0 < stamp - when <= .006 or data[4] != int(raw == 0):
+            if not 0 < stamp - when <= .006:
                 self.invalid = f"angle {raw}, status {data[4]}, delay {(stamp-when)*1000:.2f} ms"
             if self.zeros:
                 if self.invalid:
@@ -207,10 +207,7 @@ class IdleZero:
                 self.quiet_since = None
             self.positions[key] = position
         elif key == 0x2A1:
-            if data[4] != 0:
-                self.moving.add(key)
-            else:
-                self.moving.discard(key)
+            pass  # Timestamp continuity only. check_status handles faults and mode.
         elif key == 0x2A8:
             if abs(struct.unpack_from(">i", data)[0] / self.grip_factor - self.q[6]) > ZERO_JAW_M:
                 self.invalid = "gripper changed"
@@ -275,8 +272,7 @@ class ZeroReview:
             if abs(speed) >= ZERO_SPEED_MRAD_S or self.positions.setdefault(key, pos) != pos:
                 raise RuntimeError("Motor moved during joint zero review")
         elif key == 0x2A1:
-            if data[4] != 0:
-                raise RuntimeError("Firmware unsettled during joint zero review")
+            pass  # Arrival flag is diagnostic only.
         elif key == 0x2A8:
             if abs(struct.unpack_from(">i", data)[0]/self.grip_factor-self.reference[6]) > ZERO_JAW_M:
                 raise RuntimeError("Jaw changed during joint zero review")

@@ -31,13 +31,13 @@ class EndpointDwell:
 
     def __init__(self):
         self.previous = None
-        self.since = self.still_since = None
+        self.still_since = None
         self.still = False
         self.pose_since = self.anchor = None
         self.continuous = self.steady_sample = self.pose_stable = False
         self.quiet_ms = 0.
 
-    def update(self, stamp, actual, tcp, status, speeds=None):
+    def update(self, stamp, actual, tcp, speeds=None):
         stable = False
         dt = 0.
         if self.previous is not None:
@@ -60,8 +60,7 @@ class EndpointDwell:
         self.previous = stamp, actual[:6].copy(), tcp.copy()
         self.still_since, self.still = dwell(self.still_since, stamp, stable and motors_quiet(speeds), .2)
         self.quiet_ms = 0. if self.still_since is None else 1000 * (stamp - self.still_since)
-        self.since, ready = dwell(self.since, stamp, stable and status == 0, .2)
-        return ready
+        return self.pose_stable
 
 
 class MotorWindow:
@@ -76,8 +75,8 @@ class MotorWindow:
         self.velocities = []
         self.anchor = None
 
-    def update(self, stamp, actual, status, speeds, dwell):
-        if (status != 0 or not dwell.steady_sample or not np.isfinite(stamp)
+    def update(self, stamp, actual, speeds, dwell):
+        if (not dwell.steady_sample or not np.isfinite(stamp)
                 or (self.times and not 0 < stamp - self.times[-1] <= .025)
                 or (self.anchor is not None and (
                     not np.array_equal(actual[:6], self.anchor[:6])

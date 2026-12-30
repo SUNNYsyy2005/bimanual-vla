@@ -914,7 +914,7 @@ class PiperSession(Session):
     def execute(self, route, gentle, *, waypoint=False, intermediate=False, allow_refresh=False):
         self.stop.check()
         if self.arrival_pending is not None:
-            self.notify(("Read-only · confirming previous arrival before fresh preflight", None))
+            self.notify(("Read-only · checking stopped pose and motor speeds before fresh preflight", None))
             try:
                 arm.confirm_arrival(self.obs, self.arrival_pending, self.stop)
             except (RuntimeError, ValueError) as exc:

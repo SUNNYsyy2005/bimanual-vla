@@ -1580,7 +1580,7 @@ def test_jaw_settling_in_sender(monkeypatch, case):
     if case in ("reported", "late"):
         final = arm._send_segment(*args, collision_check=False)
         assert final[6] == pytest.approx(.04110)
-        assert ticks == (26 if case == "late" else 20)
+        assert ticks == (44 if case == "late" else 22)
     else:
         reason = {"blocked": r"stalled.*Closing.*43.00 mm.*-0.126 N·m.*Holding unknown",
                   "unstable": "not stable", "stop": "Stopped before feedback"}[case]
@@ -1593,10 +1593,10 @@ def test_jaw_settling_in_sender(monkeypatch, case):
     driver.JointCtrl.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["intermediate", "late", "final", "unstable", "moving"])
+@pytest.mark.parametrize("case", ["intermediate", "pending_flag", "late", "final", "unstable", "moving"])
 def test_tcp_settling_keeps_final_precision(monkeypatch, case):
     reader = mock_motion_feedback(monkeypatch)
-    if case == "moving":
+    if case in ("moving", "pending_flag"):
         original = reader.read
 
         def moving():
@@ -1605,6 +1605,8 @@ def test_tcp_settling_keeps_final_precision(monkeypatch, case):
             return frames
 
         reader.read = moving
+        if case == "moving":
+            reader.motor_speeds = lambda: (.03,)*6
     q = np.array(Q)
     route = np.tile(q, (2, 1))
     route[1, 2] += .004
@@ -1638,8 +1640,8 @@ def test_tcp_settling_keeps_final_precision(monkeypatch, case):
         with pytest.raises(arm.SettledTCPMiss, match=r"TCP final endpoint.*0.50 mm.*target.*measured"):
             arm._send_segment(*args, collision_check=False)
     else:
-        arm._send_segment(*args, collision_check=False, intermediate=case == "intermediate")
-        assert ticks in ((22, 23) if case == "intermediate" else (45, 46))
+        arm._send_segment(*args, collision_check=False, intermediate=case in ("intermediate", "pending_flag"))
+        assert ticks in ((22, 23) if case in ("intermediate", "pending_flag") else (45, 46))
     driver.JointCtrl.assert_called_once()
 
 
@@ -2158,6 +2160,9 @@ def test_writer_discards_remainder_after_feedback_pause(monkeypatch, case):
             data[0x2A1] = bytes([1, 0, 1, 0, 1, 0, 0, 0])
         return data
 
+    # Exercise late/stale/STOP using motor evidence, independently of byte 4.
+    reader.motor_speeds = lambda: ((.03,)*6 if case == "busy" or
+                                   (case != "ordinary" and reads < 60) else (0.,)*6)
     reader.read = frames
     start = np.array(Q)
     route = np.tile(start, (4, 1))
@@ -2976,13 +2981,13 @@ def test_idle_j4_resets_dwell_on_recurrence():
     assert watch.settled and watch.zeros == 2
 
 
-def test_idle_j4_rejects_late_status_change():
+def test_idle_j4_ignores_late_arrival_flag():
     watch = arm.IdleJ4()
     for i in range(46):
         _j4_cycle(watch, i, 0 if i == 1 else 304)
     assert watch.settled
-    with pytest.raises(RuntimeError, match="J4 status"):
-        _j4_cycle(watch, 46, 304, status=1)
+    _j4_cycle(watch, 46, 304, status=1)
+    assert watch.settled
 
 
 @pytest.mark.parametrize("case", ["initial", "pulse", "missing", "persistent"])
@@ -3110,7 +3115,9 @@ def test_move_j_unconfirmed_arrival_never_resends(monkeypatch, case):
     def speeds():
         if case == "missing":
             return None
-        moving = case == "moving" or (case == "drift" and samples > 60)
+        if case == "lost":
+            return (.03,)*6
+        moving = case == "moving" or (case == "drift" and samples > 40)
         return (0.,)*5 + (.02 if moving else 0.,)
     reader.motor_speeds = speeds
     monkeypatch.setattr(arm, "feedback", read)
@@ -3125,10 +3132,10 @@ def test_move_j_unconfirmed_arrival_never_resends(monkeypatch, case):
     if case == "pending":
         with pytest.raises(arm.ArrivalPending, match="0.816 mm"):
             send()
-        assert samples == 200
+        assert samples == 50
     elif case == "late":
         np.testing.assert_allclose(send(), measured, atol=1e-6)
-        assert 80 <= samples <= 82
+        assert 21 <= samples <= 23
     else:
         with pytest.raises(RuntimeError) as err:
             send()
@@ -3186,7 +3193,7 @@ def test_arrival_gate_is_read_only(monkeypatch, case):
     stop = SimpleNamespace(check=lambda: None, wait=lambda _: case == "stopped" or reader.joint_time > 1.5)
     if case == "arrived":
         arm.confirm_arrival(obs, expected, stop)
-        assert reader.joint_time >= 1.31
+        assert 1.21 <= reader.joint_time < 1.31
     else:
         with pytest.raises(RuntimeError, match="Stopped during arrival|Arrival drift"):
             arm.confirm_arrival(obs, expected, stop)
@@ -3234,6 +3241,8 @@ def test_arrival_correction_rebuilds_evidence(monkeypatch, case):
             reader.joint_time += .06
         return data
 
+    # Delay acceptance using actual motor pulses rather than the arrival flag.
+    reader.motor_speeds = lambda: ((.02,)*6 if samples in (12, 26, 40, 50) else (0.,)*6)
     reader.read = frames
     monkeypatch.setattr(arm, "feedback", read)
     monkeypatch.setattr(arm.socket, "if_nametoindex", lambda name: ID[2])
@@ -3325,7 +3334,7 @@ def test_noisy_motor_wait_is_read_only(monkeypatch, case):
 
     if case == "balanced":
         np.testing.assert_allclose(send(), measured, atol=1e-6)
-        assert 165 <= samples < 200
+        assert 101 <= samples < 200
     elif case == "late":
         np.testing.assert_allclose(send(), measured, atol=1e-6)
         assert 101 <= samples <= 102
@@ -3457,7 +3466,7 @@ def test_partial_dwell_at_initial_deadline(monkeypatch, case):
         return arm._send_segment(obs, np.array([start, target]), driver, None, stop, start,
                                  [(0, target)], SimpleNamespace(hz=100), collision_check=False)
 
-    if case == "quiet":
+    if case in ("quiet", "unconfirmed"):
         np.testing.assert_allclose(send(), final, atol=1e-6)
         assert 68 <= samples <= 69
     else:
@@ -3605,7 +3614,7 @@ def test_initial_preopen_after_limit_recovery(sim, monkeypatch, preview):
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_startup_wait_requires_actual_firmware_arrival(monkeypatch, pending):
+def test_startup_uses_independent_standstill(monkeypatch, pending):
     from tests.test_rua_return import START
     reader = mock_motion_feedback(monkeypatch)
     monkeypatch.setattr(arm, "binding", lambda: ID)
@@ -3623,13 +3632,8 @@ def test_startup_wait_requires_actual_firmware_arrival(monkeypatch, pending):
     reader.read = frames
     obs = arm.Observation(ID, 1., START, 1, scene())
     stop = SimpleNamespace(check=lambda: None, wait=lambda _: False)
-    if pending:
-        with pytest.raises(RuntimeError, match="Before limit recovery.*motion_status=1"):
-            arm.confirm_arrival(obs, START, stop, recovery=True)
-        assert 3. <= reader.joint_time < 3.02
-    else:
-        arm.confirm_arrival(obs, START, stop, recovery=True)
-        assert 2.4 <= reader.joint_time < 3.
+    arm.confirm_arrival(obs, START, stop, recovery=True)
+    assert 1.21 <= reader.joint_time < 1.3
     reader.expect.assert_not_called()
 
 
